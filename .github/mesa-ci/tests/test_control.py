@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
 import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -56,6 +60,30 @@ class ControlTests(unittest.TestCase):
                 self.assertFalse(gate.passes(needs))
         self.assertFalse(gate.passes({}))
         self.assertFalse(gate.passes(self.needs('false', 'failure')))
+
+class KernelContractTests(unittest.TestCase):
+    def contract(self, run_cwd):
+        return subprocess.run(
+            [sys.executable, str(root / 'kernel-contract.py')],
+            cwd=run_cwd, capture_output=True, text=True)
+
+    def test_committed_contract_fetches_a_pinned_kernel(self):
+        result = self.contract(Path(__file__).resolve().parents[3])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r'^sha=[0-9a-f]{40}\n$')
+
+    def test_unpinned_or_missing_commit_fails_closed(self):
+        key = 'integration_followups_20261024'
+        base = {'kernel_repository': 'https://github.com/omacom/linux-aurora',
+                'kernel_header': 'include/uapi/drm/asahi_drm.h',
+                'kernel_commit': 'a' * 40}
+        with tempfile.TemporaryDirectory() as td:
+            for bad in [{**base, 'kernel_commit': 'v26.0'},
+                        {**base, 'kernel_commit': 'deadbeef'},
+                        {}, ]:
+                Path(td, 'SILICONFOREST-SOURCES.json').write_text(
+                    json.dumps({key: bad}))
+                self.assertNotEqual(self.contract(td).returncode, 0)
 
 if __name__ == '__main__':
     unittest.main()
