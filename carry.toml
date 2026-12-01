@@ -25,3 +25,8 @@ why = "Borealis: restore the native G15 Vulkan capability profile"
 pr = "aurora-silicon/mesa#1465"
 commit = "227e00151afb86195b63e48891d8c805f7028a81"
 why = "OpenCL fp32 at full speed: since fe376944ae1 every mad() takes the FP32 FMA repair, so clpeak fp32 falls about 10x on M1 and M2"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1476"
+commit = "38b967a0e3d130e43d468ab60e1ee63d000eeee8"
+why = "prevent AGX3B (G17P) compute shader and constant-program packer refusals from order-dependent mixed-precision f16/f32 fmul/fadd/ffma modifier and uniform folding"
