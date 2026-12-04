@@ -984,6 +984,44 @@ main(void)
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !dev->dev.bo_cache.size);
 
+   /* A real cached-DEVICE_LOCAL (weights-type) allocation carries
+    * AGX_BO_CACHED on its BO and is refused exportable handles, while
+    * ordinary allocations stay uncached -- including on a device whose
+    * physical-device memory tables were never populated (count 0), where
+    * cached_weights_type == 0 must not alias memory type 0. */
+   pdev->mem_type_count = 3;
+   pdev->mem_types[2].heapIndex = 0;
+   pdev->mem_types[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   pdev->cached_weights_type = 2;
+   fake_available = 64 * 1024 * MIB;
+   before = bo_calls;
+   assert(alloc_type(dev, 4 * MIB, 2, &memory) == VK_SUCCESS);
+   assert(bo_calls == before + 1);
+   struct agx_bo *cw_bo = hk_device_memory_from_handle(memory)->bo;
+   assert(cw_bo->flags & AGX_BO_CACHED);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   const VkExportMemoryAllocateInfo cached_export_info = {
+      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   const VkMemoryAllocateInfo cached_export_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &cached_export_info,
+      .allocationSize = MIB,
+      .memoryTypeIndex = 2,
+   };
+   assert(hk_AllocateMemory(hk_device_to_handle(dev), &cached_export_alloc,
+                            &allocator, &memory) ==
+          VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   /* Ordinary type-0 stays uncached alongside the advertised type. */
+   assert(alloc(dev, MIB, &memory) == VK_SUCCESS);
+   assert(!(hk_device_memory_from_handle(memory)->bo->flags & AGX_BO_CACHED));
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   pdev->mem_type_count = 0;
+   pdev->cached_weights_type = 0;
+   agx_bo_cache_evict_all(&dev->dev);
+   assert(!pinned && !dev->dev.bo_cache.size);
+
    /* An fd import whose object is smaller than allocationSize is refused,
     * releases the object and leaves the fd with the caller. One at least as
     * large is taken and consumes the fd. */
