@@ -202,6 +202,109 @@ run_case(const char *name, bool const_k_bound, uint32_t k_val, uint32_t bound_va
    return true;
 }
 
+/* Verify soft_fault=true versions large (> 450 instrs) bounded compute loops
+ * while leaving small loops unversioned by g16_try_version_bounded_loop(). */
+static bool
+run_soft_fault_threshold_case(const char *name, unsigned extra_alu,
+                              bool expect_versioned)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "%s", name);
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
+   nir_def *k_lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(k_phi, preheader, zero);
+   b.cursor = nir_after_phis(header);
+
+   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *idx = nir_iadd(&b, &k_phi->def, nir_iand_imm(&b, lid, 0x1f));
+   nir_def *blk = nir_ushr_imm(&b, idx, 6);
+   nir_def *blk_off = nir_imul_imm(&b, blk, 144u);
+   nir_def *acc = zero;
+   for (unsigned f = 0; f < 4; f++) {
+      nir_def *off = nir_uadd_sat(&b, blk_off, nir_imm_int(&b, f * 4u));
+      nir_def *v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off, bound,
+                                                    .align_mul = 4);
+      acc = nir_iadd(&b, acc, v);
+   }
+   for (unsigned i = 0; i < extra_alu; i++)
+      acc = nir_ixor(&b, acc, nir_imm_int(&b, i + 1u));
+   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
+
+   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 32u);
+   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
+   nir_instr_insert(nir_before_block(header), &k_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before soft_fault_threshold");
+   bool changed = hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, true);
+   nir_validate_shader(b.shader, "after soft_fault_threshold");
+   if (changed != expect_versioned) {
+      fprintf(stderr, "FAIL %s: changed=%d expected=%d\n",
+              name, changed, expect_versioned);
+      ralloc_free(b.shader);
+      return false;
+   }
+   if (expect_versioned) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_if *guard = NULL;
+      foreach_list_typed(nir_cf_node, cn, node, &impl->body) {
+         if (cn->type == nir_cf_node_if) {
+            guard = nir_cf_node_as_if(cn);
+            break;
+         }
+      }
+      if (!guard) {
+         fprintf(stderr, "FAIL %s: expected guard if\n", name);
+         ralloc_free(b.shader);
+         return false;
+      }
+      unsigned fast_bnd = 0, fast_raw = 0;
+      foreach_list_typed(nir_cf_node, cn, node, &guard->then_list) {
+         nir_foreach_block_in_cf_node(blk_node, cn) {
+            nir_foreach_instr(instr, blk_node) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_op iop = nir_instr_as_intrinsic(instr)->intrinsic;
+               if (iop == nir_intrinsic_load_global_constant_bounded ||
+                   iop == nir_intrinsic_load_global_bounded)
+                  fast_bnd++;
+               else if (iop == nir_intrinsic_load_global_constant ||
+                        iop == nir_intrinsic_load_global)
+                  fast_raw++;
+            }
+         }
+      }
+      if (fast_bnd != 0 || fast_raw != 4) {
+         fprintf(stderr, "FAIL %s: fast loop bounded=%u raw=%u (want 0, 4)\n",
+                 name, fast_bnd, fast_raw);
+         ralloc_free(b.shader);
+         return false;
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -216,8 +319,11 @@ main(void)
    ok &= run_case("high_mask_iand_short_false", true, 2048, 4607, false, true, true, false);
    /* 4. 32-bit wrapping offset (k * 0x10000000 overflows u32) -> must NOT enter fast path! */
    ok &= run_case("wrapping_offset_rejected", true, 2048, 0xffffffffu, true, true, true, false);
+   /* 5. soft_fault=true: small loop skipped; large (> 450 instrs) loop versioned. */
+   ok &= run_soft_fault_threshold_case("soft_fault_small_skipped", 0, false);
+   ok &= run_soft_fault_threshold_case("soft_fault_large_versioned", 460, true);
    if (!ok)
       return 1;
-   printf("PASS: hk_bounded_loop (4/4 cases)\n");
+   printf("PASS: hk_bounded_loop (6/6 cases)\n");
    return 0;
 }

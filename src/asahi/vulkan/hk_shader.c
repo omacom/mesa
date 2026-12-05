@@ -4898,8 +4898,8 @@ g16_version_aligned_robust_loops(
          }
       }
 
-      const unsigned max_loop_instrs = soft_fault ? 1200 : 4000;
-      const unsigned max_total_cloned = soft_fault ? 1500 : 6000;
+      const unsigned max_loop_instrs = 4000;
+      const unsigned max_total_cloned = 6000;
       const unsigned min_saved_checks = soft_fault ? 8 : 4;
       if (instr_count == 0 || instr_count > max_loop_instrs ||
           total_cloned_instrs + instr_count > max_total_cloned ||
@@ -4928,7 +4928,12 @@ g16_version_aligned_robust_loops(
       const bool has_escaping =
          util_dynarray_num_elements(&escaping, nir_def *) > 0;
 
-      if (!soft_fault && !has_escaping && nir->info.stage == MESA_SHADER_COMPUTE &&
+      /* On soft-fault targets, also version large compute loops (> 450 instrs,
+       * such as unrolled quantized matmul kernels) to drop per-load
+       * storage_result_select bounds checks and free GPRs in the hot loop,
+       * while leaving small loops on the fast-path alignment/soft-fault path. */
+      if ((!soft_fault || instr_count > 450) && !has_escaping &&
+          nir->info.stage == MESA_SHADER_COMPUTE &&
           g16_try_version_bounded_loop(nir, impl, loop, loop_blocks)) {
          for (nir_cf_node *p = loop->cf_node.parent; p; p = p->parent) {
             if (p->type == nir_cf_node_loop)
@@ -4937,6 +4942,12 @@ g16_version_aligned_robust_loops(
          total_cloned_instrs += instr_count;
          _mesa_set_destroy(loop_blocks, NULL);
          progress = true;
+         continue;
+      }
+
+      if (soft_fault &&
+          (instr_count > 1200 || total_cloned_instrs + instr_count > 1500)) {
+         _mesa_set_destroy(loop_blocks, NULL);
          continue;
       }
 
