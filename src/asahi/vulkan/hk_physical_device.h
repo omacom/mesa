@@ -71,6 +71,9 @@ struct hk_physical_device {
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
    uint64_t sysmem;
+   /* sysmem came from the kernel's per-client cap, not HK_SYSMEM; the budget
+    * then also honours the system-derived bound. */
+   bool sysmem_kernel;
 
    struct hk_queue_family queue_families[3];
    uint8_t queue_family_count;

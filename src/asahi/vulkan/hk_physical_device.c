@@ -2057,6 +2057,33 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       }
    }
 
+   if (!pdev->sysmem && !pdev->dev.is_virtio) {
+      /* The kernel bounds committed memory per DRM client and reports the
+       * cap in client_memory_limit, already queried into dev->params at
+       * device open. Advertise it as the system-memory budget so
+       * vkAllocateMemory refusals line up with what GEM_CREATE will admit,
+       * whichever way the mem_limit_pct module parameters move it. The heap
+       * is an upper bound, not a promise: the cap is shared with other
+       * clients and kernel-resident memory, so GEM_CREATE can still refuse
+       * below it. Zero means no driver limit; older kernels leave the
+       * optional tail field zero, and the virtio reply tail is not trusted
+       * to be zero-padded. A cap above physical RAM is not trusted either
+       * and falls back to the heuristic. */
+      uint64_t total_ram_B = 0;
+      if (os_get_total_physical_memory(&total_ram_B) &&
+          pdev->dev.params.client_memory_limit &&
+          pdev->dev.params.client_memory_limit <= total_ram_B) {
+         pdev->sysmem = pdev->dev.params.client_memory_limit;
+         pdev->sysmem_kernel = true;
+         /* Resolve the heap percent the way the heuristic path leaves it,
+          * so the budget's system-derived term stays meaningful under the
+          * kernel cap. */
+         os_gpu_heap_size_calculate(total_ram_B,
+                                    instance->drirc.misc.heap_memory_percent,
+                                    &instance->drirc.misc.heap_memory_percent);
+      }
+   }
+
    uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev);
    if (sysmem_size_B == 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
@@ -2280,6 +2307,17 @@ hk_GetPhysicalDeviceMemoryProperties2(
             if (sysmem_budget) {
                budget = MIN2(sysmem_budget + used, heap->size);
                budget = ROUND_DOWN_TO((uint64_t)(budget * percent), 1 << 20);
+               if (pdev->sysmem_kernel) {
+                  /* The kernel cap is a ceiling on committed bytes, not the
+                   * free memory vkAllocateMemory may use; do not advertise
+                   * more than the system-derived budget. */
+                  budget = MIN2(budget,
+                                vk_physical_device_heap_budget_from_system(
+                                   &pdev->vk,
+                                   percent *
+                                      instance->drirc.misc.heap_memory_percent,
+                                   heap->size, used));
+               }
             } else {
                /* Scale the budget the same way the heap was scaled. */
                percent *= instance->drirc.misc.heap_memory_percent;
