@@ -2057,6 +2057,32 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       }
    }
 
+   if (!pdev->sysmem) {
+      /* The kernel bounds committed memory per DRM client and reports the
+       * cap in the client_memory_limit tail field of
+       * drm_asahi_params_global, appended to the UAPI struct after this
+       * driver's vendored copy. Advertise it as the system-memory budget so
+       * vkAllocateMemory refusals line up with what GEM_CREATE will admit,
+       * whichever way the mem_limit_pct module parameters move it. Older
+       * kernels leave the tail field zero (the reply is zero-initialised
+       * and capped at the kernel's struct size); a virtio host may answer
+       * with a shorter payload, so only accept a cap that cannot exceed
+       * physical RAM. */
+      struct {
+         struct drm_asahi_params_global base;
+         __u64 memory_limit;
+         __u64 client_memory_limit;
+      } params = {0};
+
+      uint64_t total_ram_B = 0;
+      if (pdev->dev.ops.get_params(&pdev->dev, &params, sizeof(params)) > 0 &&
+          os_get_total_physical_memory(&total_ram_B) &&
+          params.client_memory_limit &&
+          params.client_memory_limit <= total_ram_B) {
+         pdev->sysmem = params.client_memory_limit;
+      }
+   }
+
    uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev);
    if (sysmem_size_B == 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
