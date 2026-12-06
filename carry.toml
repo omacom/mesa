@@ -20,3 +20,9 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1870"
+commit = "74e523474c556691d9d9c0bdd621cd6e4a306b94"
+commits = ["74e523474c556691d9d9c0bdd621cd6e4a306b94"]
+why = "allow heavy-spilling AGX3B own-scratch cube shaders to use the full 192/184-half hardware register budget (while preserving the optional 576-thread cap for moderate-pressure passes and reserving ms_array_scratch headroom) and tie-break unroll choices by lower spills/scratch"
