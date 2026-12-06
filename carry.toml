@@ -20,3 +20,8 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1943"
+commit = "b9d262ad8a569fca156becad023cbad2a298fa7d"
+why = "fix four post-ordering compiler gaps (PUBLISH_TEXTURE_SCALAR_AGX3 in reconverged MRT tail, ST_TILE spill/reload hoisting, monolithic MRT payload bank sizing, and LSTCOL multi-slot wait retirement) so spilling and textured monolithic 3-8 target MRT fragments compile on AGX3B/AGX3C"
