@@ -20,3 +20,8 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1971"
+commit = "40946be2a2420286e27c39de2334885d09962c31"
+why = "Hoist dynamic soft-fault buffer bounds checks via nir_op_bounds_lt_agx (offset < usub_sat(bound, load_size - 1)), eliminating 43.6% of uadd_sat instructions and cutting shader instructions, spills, and fills on AGX3B/AGX3C."
