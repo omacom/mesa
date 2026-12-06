@@ -20,3 +20,8 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1951"
+commit = "a6700901a384d0bafdab2bfb4a3c26880ee695ca"
+why = "Preserve two-term iadd offset sums (e.g. row * stride + col) in hk_nir_merge_buffer_words() so 2D/strided soft-fault bounded buffer loads merge and share one usub_sat bound."
