@@ -20,3 +20,9 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1988"
+commit = "1d83d3538b4dbc7228ca9c65a02d3bdb9ce93c02"
+why = "fast-path descriptor-set and descriptor-buffer offset rebinds on native AGX3 direct draws with narrow sets-only slices and preamble-VS support (1.6-3.0x faster recording on M4 Pro)"
+note = "builds on aurora-silicon/mesa#1982 (requires next aurora-wip sync)"
