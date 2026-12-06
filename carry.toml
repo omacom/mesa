@@ -23,5 +23,5 @@ why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing 
 
 [[carry]]
 pr = "aurora-silicon/mesa#1946"
-commit = "27a753178943581c7d5495e2767947e0bef47d1a"
+commit = "72dfcfaedef747bded618aa9a192eab1c2b60c22"
 why = "Admit primitive-restart enable, stencil reference, and blend constants through native AGX3 draw-state fast paths (10.2x/7.9x/3.4x faster draw recording on M4 Pro)."
