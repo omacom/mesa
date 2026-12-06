@@ -17,20 +17,25 @@
  *    (including all sibling groups anchored at cmin). The unrolled iterations
  *    of a loop over buf[i], buf[i + 1], ... all index with i.
  *
- * 2. Other offsets X + c (M5 only; skipped when full_u32_range is true), such
- *    as byte buffers addressed by the shader itself or array elements whose
- *    stride is not a power of two (the 18-byte blocks of a quantized matrix,
- *    read 16 bits at a time), indexed in bytes. zext(X + c) = zext(X + c0) +
- *    (c - c0) unless X + c wraps between them; then one of the two offsets is
- *    past 2^32 - 2^16, outside every M5 buffer. When accesses at X + c0 and
- *    X + c run together (one block, nothing between them that ends the
- *    invocation), a shader that executes them on such offsets has undefined
- *    behaviour, so all of them may share the index X + c0 with byte offsets
- *    c - c0.
+ * 2. Other offsets X + c, such as byte buffers addressed by the shader itself
+ *    or array elements whose stride is not a power of two (the 18-byte blocks
+ *    of a quantized matrix, read 16 bits at a time), indexed in bytes. On M5
+ *    (INT32_MAX bindings), zext(X + c) = zext(X + c0) + (c - c0) unless X + c
+ *    wraps between them; then one of the two offsets is past 2^32 - 2^16,
+ *    outside every M5 buffer. When accesses at X + c0 and X + c run together
+ *    (one block, nothing between them that ends the invocation), a shader that
+ *    executes them on such offsets has undefined behaviour, so all of them may
+ *    share the index X + c0 with byte offsets c - c0. On AGX3B (full_u32_range
+ *    = true, UINT32_MAX bindings), fold byte-indexed siblings with a
+ *    zero-extended shared index only when every member is a non-negative
+ *    amul-offset tree (structured buffer derefs with stride >= 2) whose peeled
+ *    constants provably cannot wrap 32-bit unsigned arithmetic.
  */
 
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
+#include "util/hash_table.h"
 #include "util/u_dynarray.h"
 
 #include "agx_nir_linear.h"
@@ -247,9 +252,147 @@ ends_invocation(nir_instr *instr)
    }
 }
 
+/* Validate an index operand inside amul(idx, stride >= 2) under full_u32_range.
+ * Reject any negative constant or subtraction that lin_parse() could peel into
+ * lin.constant. When speculative is true, also require that any peeled positive
+ * constant +c sits directly on an operand whose unsigned upper bound proves
+ * rest + c <= UINT32_MAX, with no enclosing sum/scale that could wrap on a
+ * discarded lane where only a higher-offset sibling executes. */
+static bool
+amul_idx_no_neg_or_wrap(nir_shader *shader, struct hash_table *ranges,
+                        nir_scalar s, bool speculative, unsigned depth,
+                        bool *has_const)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      if ((int32_t)nir_scalar_as_int(s) < 0)
+         return false;
+      *has_const = true;
+      return true;
+   }
+   if (!nir_scalar_is_alu(s))
+      return true;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_isub || op == nir_op_ineg)
+      return false;
+
+   if (op == nir_op_amul || op == nir_op_imul || op == nir_op_ishl) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (op != nir_op_ishl && nir_scalar_is_const(a)) {
+         nir_scalar t = a;
+         a = b;
+         b = t;
+      }
+      if (nir_scalar_is_const(b) && !nir_scalar_is_const(a)) {
+         if (depth == 0)
+            return false;
+         uint32_t k = nir_scalar_as_uint(b);
+         if (op == nir_op_ishl)
+            k = 1u << (k & 31);
+         if ((int32_t)k < 0)
+            return false;
+         bool sub_const = false;
+         if (!amul_idx_no_neg_or_wrap(shader, ranges, a, speculative, depth - 1,
+                                      &sub_const))
+            return false;
+         if (speculative && sub_const)
+            return false;
+         *has_const |= sub_const;
+         return true;
+      }
+      return true;
+   }
+
+   if (op != nir_op_iadd)
+      return true;
+
+   if (depth == 0)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar k = nir_scalar_chase_alu_src(s, i);
+      nir_scalar rest = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+      if (!nir_scalar_is_const(k))
+         continue;
+      const int32_t c = (int32_t)nir_scalar_as_int(k);
+      if (c < 0)
+         return false;
+      bool rest_const = false;
+      if (!amul_idx_no_neg_or_wrap(shader, ranges, rest, speculative, depth - 1,
+                                   &rest_const))
+         return false;
+      if (speculative && (uint32_t)c > 0 &&
+          (rest_const ||
+           nir_unsigned_upper_bound(shader, ranges, rest) >
+              UINT32_MAX - (uint32_t)c))
+         return false;
+      *has_const = true;
+      return true;
+   }
+
+   bool lhs_const = false, rhs_const = false;
+   if (!amul_idx_no_neg_or_wrap(shader, ranges, nir_scalar_chase_alu_src(s, 0),
+                                speculative, depth - 1, &lhs_const) ||
+       !amul_idx_no_neg_or_wrap(shader, ranges, nir_scalar_chase_alu_src(s, 1),
+                                speculative, depth - 1, &rhs_const))
+      return false;
+   if (speculative && (lhs_const || rhs_const))
+      return false;
+   *has_const |= lhs_const || rhs_const;
+   return true;
+}
+
+/* Check that a 32-bit byte offset is an iadd tree of non-negative constants
+ * and amul(idx, stride >= 2) nodes (structured buffer derefs from
+ * nir_lower_explicit_io). Because OpAccessChain offsets into a storage buffer
+ * never wrap 32-bit unsigned arithmetic for valid accesses and every peeled
+ * constant is non-negative (and non-wrapping when speculative), sharing
+ * zext(X + cmin) + (c_k - cmin) stays exact across full 4 GiB bindings. */
+static bool
+is_nonneg_amul_offset_tree(nir_shader *shader, struct hash_table *ranges,
+                           nir_scalar s, bool speculative, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s))
+      return (int32_t)nir_scalar_as_int(s) >= 0;
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_iadd) {
+      return is_nonneg_amul_offset_tree(shader, ranges,
+                                        nir_scalar_chase_alu_src(s, 0),
+                                        speculative, depth - 1) &&
+             is_nonneg_amul_offset_tree(shader, ranges,
+                                        nir_scalar_chase_alu_src(s, 1),
+                                        speculative, depth - 1);
+   }
+   if (op == nir_op_amul) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar stride = nir_scalar_chase_alu_src(s, i);
+         nir_scalar idx = nir_scalar_chase_alu_src(s, 1 - i);
+         if (!nir_scalar_is_const(stride) || nir_scalar_is_const(idx))
+            continue;
+         const uint64_t st = nir_scalar_as_uint(stride);
+         if (st < 2 || st > 0x10000)
+            return false;
+         bool has_const = false;
+         return amul_idx_no_neg_or_wrap(shader, ranges, idx, speculative,
+                                        depth - 1, &has_const);
+      }
+   }
+   return false;
+}
+
 static bool
 fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
-           bool soft_fault, bool full_u32_range)
+           struct hash_table *ranges, bool soft_fault, bool full_u32_range)
 {
    bool progress = false;
    util_dynarray_clear(list);
@@ -391,21 +534,41 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
       }
 
-      /* Byte-indexed siblings rely on offsets staying below 2^31 (when
-       * sign-extended) or 2^32 - 2^16 (when zero-extended), which holds on M5's
-       * 2 GiB binding limit but not on full 4 GiB AGX3B bindings. */
-      if (full_u32_range)
-         continue;
-
-      /* The shared index X + cmin, computed at the first access (i): its
-       * offset value dominates every later one in the block. Sign-extend the
-       * shared index when any member is speculatable so a hoisted earlier
-       * sibling (e.g. X = -1 while X + 1 = 0 executes) cannot wrap the
-       * executed lane past 2^32. */
       bool any_speculative = false;
       for (unsigned k = 0; k < m; ++k)
          any_speculative |=
             (nir_intrinsic_access(acc[members[k]].intr) & ACCESS_CAN_SPECULATE) != 0;
+
+      /* On full 4 GiB AGX3B bindings, byte-indexed siblings cannot be
+       * sign-extended (valid offsets reach >= 2^31) and arbitrary wrapping
+       * byte offsets (x + k) can cross 2^32. Fold them with a zero-extended
+       * shared index only when every member is a non-negative amul-offset
+       * tree (nir_lower_explicit_io struct/array addressing with stride >= 2)
+       * whose peeled constants cannot wrap 32-bit unsigned arithmetic. */
+      if (full_u32_range) {
+         bool ok = (int32_t)cmin >= 0;
+         for (unsigned k = 0; k < m && ok; ++k) {
+            nir_def *cur_base, *cur_off;
+            if (!split_address(address_src(acc[members[k]].intr)->ssa,
+                               &cur_base, &cur_off) ||
+                cur_base != acc[i].base ||
+                acc[members[k]].lin.constant < cmin ||
+                !is_nonneg_amul_offset_tree(b->shader, ranges,
+                                            nir_get_scalar(cur_off, 0),
+                                            any_speculative, 8))
+               ok = false;
+         }
+         if (!ok)
+            continue;
+      }
+
+      /* The shared index X + cmin, computed at the first access (i): its
+       * offset value dominates every later one in the block. On M5 (2 GiB
+       * bindings), sign-extend the shared index when any member is speculatable
+       * so a hoisted earlier sibling (e.g. X = -1 while X + 1 = 0 executes)
+       * cannot wrap the executed lane past 2^32; under full_u32_range, the
+       * tree check above already rules out negative/wrapping terms and keeps
+       * the shared index zero-extended for all 4 GiB offsets. */
       b->cursor = nir_before_instr(&acc[i].intr->instr);
       nir_def *index = nir_iadd_imm(b, acc[i].offset,
                                     (uint32_t)(cmin - acc[i].lin.constant));
@@ -414,7 +577,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          emit_native(b, a->intr, acc[i].base, index,
                      access_bit_size(a->intr) == 8 ? 0
                                                    : AGX_NIR_MEMORY_INDEX_BYTES,
-                     (int32_t)(a->lin.constant - cmin), any_speculative);
+                     (int32_t)(a->lin.constant - cmin),
+                     full_u32_range ? false : any_speculative);
       }
       progress = true;
    }
@@ -435,9 +599,14 @@ agx_nir_fold_m5_offsets_ex(nir_shader *shader, bool soft_fault,
    nir_foreach_function_impl(impl, shader) {
       nir_index_ssa_defs(impl);
       nir_builder b = nir_builder_create(impl);
+      struct hash_table *ranges =
+         full_u32_range ? _mesa_pointer_hash_table_create(NULL) : NULL;
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= fold_block(&b, block, &list, soft_fault, full_u32_range);
+         progress |=
+            fold_block(&b, block, &list, ranges, soft_fault, full_u32_range);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
