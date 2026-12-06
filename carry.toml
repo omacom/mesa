@@ -20,3 +20,8 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1942"
+commit = "3ee35905b8c8a5f4585e29923efafe5a139b4f4f"
+why = "compute rem = usub_sat(bound, X) once per merged 2-4 word soft-fault dynamic buffer load (and across aligned multi-unit records within 255B), eliminating redundant per-word uadd_sat + immediate materializations on AGX3B/AGX3C"
