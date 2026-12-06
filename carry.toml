@@ -12,11 +12,16 @@ repo = "https://github.com/omacom/mesa.git"
 
 [[carry]]
 pr = "aurora-silicon/mesa#415"
-commit = "7bcef61a9f4dde71b061b74caf20bf5632c1fb93"
+commit = "a8f582433b222d5e7bbb014814d9cd0cf3361c09"
 why = "admit the measured 30-core T6034 G15C contract (M3 Max GPU)"
 note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff; not the bot's later c14283bf516d, which deletes AGENTS.md, CLAUDE.md and GEMINI.md"
 
 [[carry]]
 pr = "aurora-silicon/mesa#1788"
-commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
+commit = "a8f582433b222d5e7bbb014814d9cd0cf3361c09"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1955"
+commit = "a8f582433b222d5e7bbb014814d9cd0cf3361c09"
+why = "Fast-path dynamic viewport and scissor updates on native AGX3 via standalone VIEWPORT and DRAW_STATE_SELECTOR PPP records (4.76x faster viewport draw recording on M4 Pro)."
