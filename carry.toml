@@ -20,3 +20,8 @@ note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff
 pr = "aurora-silicon/mesa#1788"
 commit = "778671fd969caae25c8a219dd8c5ca4b41e539d2"
 why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing on AGX3B (M3/M4) (+10.0% llama.cpp tg128 on M4 Pro, -42% ic on mul_mat_vec_q4_k)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#1953"
+commit = "79ac51ea07a4476fae1baa02fd95085d979f41cb"
+why = "Preserve 8/16-bit SSBO element bit size under robustBufferAccess2 (fixing tail-element zeroing and mixed-width narrowing) and merge 8/16-bit soft-fault bounded loads up to 16 B with shared usub_sat bounds."
