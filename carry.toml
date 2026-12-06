@@ -23,6 +23,6 @@ why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing 
 
 [[carry]]
 pr = "aurora-silicon/mesa#1988"
-commit = "1d83d3538b4dbc7228ca9c65a02d3bdb9ce93c02"
+commit = "f64340b7e9994b94c82994d12be7c85f90c82d30"
 why = "fast-path descriptor-set and descriptor-buffer offset rebinds on native AGX3 direct draws with narrow sets-only slices and preamble-VS support (1.6-3.0x faster recording on M4 Pro)"
 note = "builds on aurora-silicon/mesa#1982 (requires next aurora-wip sync)"
