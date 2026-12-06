@@ -23,5 +23,6 @@ why = "enable high-byte u2f32 half-shift lowering and normflt_agx3 byte pairing 
 
 [[carry]]
 pr = "aurora-silicon/mesa#1789"
-commit = "6c50c2c1c54e15bd5682bdc43ac1c416ee24b235"
+commit = "39bb6ba7682921d7afe6b881a2f10007c5128d1c"
+commits = ["6c50c2c1c54e15bd5682bdc43ac1c416ee24b235", "39bb6ba7682921d7afe6b881a2f10007c5128d1c"]
 why = "version large compute loops (> 450 NIR instrs) on soft-fault targets (AGX3B) to drop per-load bounds checks in quantized matmul kernels (+42% llama.cpp pp512 on M4 Pro)"
