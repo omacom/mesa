@@ -238,6 +238,40 @@ TEST_F(AGX3PackBinary, InPlaceNotWaitingOnTwoSlotsPacks)
    EXPECT_FALSE(pack(b).empty());
 }
 
+TEST_F(AGX3PackBinary, BittestSelectRetiresMultiSlotWaits)
+{
+   for (bool negate : {false, true}) {
+      SCOPED_TRACE(negate);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      const agx_index base = agx_register(8, AGX_SIZE_64);
+      const agx_index quad = agx_register(94, AGX_SIZE_32);
+      const agx_index a = agx_register(90, AGX_SIZE_32);
+      const agx_index c = agx_register(92, AGX_SIZE_32);
+      const agx_index dst = agx_register(98, AGX_SIZE_32);
+
+      /* Three coherent device loads stay on distinct scoreboard slots (not
+       * batched), giving bittest_select_agx3 a 3-slot wait that ep 22/27
+       * cannot carry natively without retiring the extra slots. */
+      agx_instr *l0 = agx_device_load_to(b, quad, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l0->coherent = true;
+      agx_instr *l1 = agx_device_load_to(b, a, base, agx_immediate(4),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l1->coherent = true;
+      agx_instr *l2 = agx_device_load_to(b, c, base, agx_immediate(8),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l2->coherent = true;
+      agx_bittest_select_agx3_to(b, dst, quad, negate ? agx_neg(a) : a, c, 1);
+      agx_device_store(b, dst, base, agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      ASSERT_FALSE(pack(b).empty());
+   }
+}
+
 TEST_F(AGX3PackBinary, MeshExportFenceDrainsBothPendingR0Halves)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);

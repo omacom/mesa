@@ -19041,6 +19041,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (s)
                   d.negate[s - 1] = I->src[s].neg;
             }
+            /* The 10-byte G17P isel forms (ep 22 / ep 27) carry at most one
+             * scoreboard wait bit. Retire any extra wait slots through operand
+             * identities before encoding. */
+            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index, I,
+                                         &d.wait_mask))
+               AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ISEL_MAX_LENGTH], len = 0;
             if (!agx3_bittest_encode(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
