@@ -257,14 +257,16 @@ TEST_F(SpillPhiSources, SpilledPhiFoldsUniformMovSource)
    EXPECT_EQ(memory_writes(then), 0u);
 }
 
-/* Multiple spilled phis sharing an unspilled predecessor value or a large
- * rematerializable immediate each spill that source only once. */
+/* Multiple spilled phis sharing an unspilled predecessor value or a
+ * non-foldable remat each spill that source only once, while 32-bit
+ * immediates fold directly onto spilled phis without an entry spill. */
 TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
 {
    b->cursor = agx_after_block(entry);
    agx_index x1 = leaf(1);
    agx_index x2 = leaf(2);
    agx_index big = agx_mov_imm(b, 32, 0x3f800000u);
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
 
    b->cursor = agx_after_block(then);
    agx_index y = leaf(3);
@@ -297,6 +299,16 @@ TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
    phi4->src[0] = big;
    phi4->src[1] = x2;
 
+   agx_index p5 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi5 = agx_phi_to(b, p5, 2);
+   phi5->src[0] = sr;
+   phi5->src[1] = x1;
+
+   agx_index p6 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi6 = agx_phi_to(b, p6, 2);
+   phi6->src[0] = sr;
+   phi6->src[1] = x2;
+
    agx_index m[4];
    for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
       m[i] = leaf(30 + i);
@@ -308,11 +320,20 @@ TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
    agx_unit_test(b, p2);
    agx_unit_test(b, p3);
    agx_unit_test(b, p4);
+   agx_unit_test(b, p5);
+   agx_unit_test(b, p6);
 
    spill();
 
-   /* y is spilled once in then (shared by phi1 & phi2); big is spilled once
-    * at function entry (shared by phi3 & phi4). */
+   /* big folds directly onto phi3 & phi4; sr is spilled once at entry (shared
+    * by phi5 & phi6); y is spilled once in then (shared by phi1 & phi2). */
+   EXPECT_TRUE(phi3->dest[0].memory);
+   EXPECT_EQ(phi3->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi3->src[0].size, AGX_SIZE_32);
+   EXPECT_EQ(phi3->src[0].value, 0x3f800000u);
+   EXPECT_TRUE(phi4->dest[0].memory);
+   EXPECT_EQ(phi4->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi4->src[0].value, 0x3f800000u);
    EXPECT_EQ(memory_writes(then), 1u);
    EXPECT_EQ(memory_writes(entry), 1u);
 }
