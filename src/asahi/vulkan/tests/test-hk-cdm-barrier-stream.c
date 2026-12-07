@@ -906,6 +906,80 @@ test_agx3_war_and_layout_barrier_flushes(void)
       f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
       p_atomic_set(&f.dev.alias_live, 0);
 
+      /* 12. Pure compute-stream SSBO barriers on G17P keep the weak 0x60000160
+       * ordering record when !alias_scope, !cdm_stream_has_images, !gfx_open,
+       * !as_build, and !xfer_pending, while recording pending_ssbo_barrier_end
+       * and an alias patch site; other chips, image-stream, uniform-read,
+       * as_build, fullcdmbarrier, and active-alias cases still emit a strong
+       * flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      util_dynarray_clear(&f.cmd.alias_sites);
+      f.cs.alias_sites = 0;
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      if (chips[ci].chip == AGX_CHIP_G17P) {
+         assert(f.cs.strong_flush_end == NULL);
+         assert(f.cs.app_dispatch_end == NULL);
+         assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
+         assert(f.cmd.alias_sites.size > 0 && f.cs.alias_sites == 1);
+      } else {
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(f.cs.pending_ssbo_barrier_end == NULL);
+      }
+
+      /* Compute + graphics shader stages with storage-only access also stay weak
+       * on G17P when no graphics stream is open. */
+      VkMemoryBarrier2 cs_gfx_raw = cs_raw;
+      cs_gfx_raw.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      cs_gfx_raw.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      const VkDependencyInfo cs_gfx_raw_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cs_gfx_raw,
+      };
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &cs_gfx_raw_dep);
+      if (chips[ci].chip == AGX_CHIP_G17P) {
+         assert(f.cs.strong_flush_end == NULL);
+         assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
+      } else {
+         assert(f.cs.strong_flush_end == f.cs.current);
+      }
+
+      /* Stream with prior image dispatch MUST emit a strong flush and clear
+       * cdm_stream_has_images. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.pending_ssbo_barrier_end == NULL);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      /* UNIFORM_READ MUST emit a strong flush. */
+      VkMemoryBarrier2 cs_ubo_raw = cs_raw;
+      cs_ubo_raw.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
+      const VkDependencyInfo cs_ubo_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cs_ubo_raw,
+      };
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &cs_ubo_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+
+      /* FULLCDMBARRIER override forces a strong flush. */
+      f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      f.dev.perftest &= ~HK_PERF_FULLCDMBARRIER;
+
+      f.dev.host_alias.dynamic = false;
+
       util_dynarray_fini(&f.cmd.alias_sites);
       fixture_fini(&f);
    }
