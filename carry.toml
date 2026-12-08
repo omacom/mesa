@@ -39,3 +39,9 @@ pr = "aurora-silicon/mesa#2132"
 commit = "8a7da346cc55eaf1f197e2a67e3c987d966ffcda"
 why = "narrow D3D12-style CDM SSBO barriers on G17P and separate image writes from reads so read-only texture and SSBO indirect dispatches do not poison subsequent SSBO barriers"
 note = "upstream head 8a7da346cc55 (tag carry-input/2132-8a7da346cc55); 339/342 asahi tests pass under -Db_ndebug=false and verified on J614s (T6040/G17P)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2134"
+commit = "66113f9b5c711697cb097e43069487720b888c07"
+why = "use compact 1..3-channel 32-bit destinations for masked texture_sample, texture_load, and image_load on AGX3B (M4 / M4 Pro / G17P), cutting destination register pressure and split churn across compute and fragment shaders"
+note = "upstream head 66113f9b5c71 (tag carry-input/2134-66113f9b5c71); 339/342 asahi assert tests pass, agx3_fuzz 4096/4096 packed, and verified on J614s (T6040/G17P) compute + fragment hardware non-clobber tests (0/4096 errors each)"
