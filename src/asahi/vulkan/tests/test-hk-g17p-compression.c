@@ -54,36 +54,68 @@ check_g15_unified_gen9(void)
    static const enum agx_chip g15_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
    };
+   const uint64_t g15_full_zls = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    for (unsigned c = 0; c < sizeof(g15_chips) / sizeof(g15_chips[0]); ++c) {
       const enum agx_chip chip = g15_chips[c];
-      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &base));
-      CHECK(!hk_hal200_compression_eligible(chip, 0, 1, &base));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &base, 0));
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 1, &base, 0));
 
       VkImageCreateInfo i = base;
       i.mipLevels = 2;
-      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &i));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &i, 0));
       i = base;
       i.arrayLayers = 2;
-      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &i));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &i, 0));
       i = base;
       i.samples = VK_SAMPLE_COUNT_4_BIT;
-      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &i));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &i, 0));
       i = base;
       i.tiling = VK_IMAGE_TILING_LINEAR;
-      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &i));
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &i, 0));
       i = base;
       i.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &i));
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &i, 0));
 
       const VkImageCreateInfo depth =
          image(VK_FORMAT_D32_SFLOAT, 1920, 1080, 1,
                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_SAMPLED_BIT);
-      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &depth));
+      /* Single-sample, single-layer depth compresses on both legacy G15 and
+       * 27.2 G15 (COMPUTE_TI_SPILL_LAUNCH). */
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &depth, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &depth, g15_full_zls));
+      VkImageCreateInfo d16 = depth;
+      d16.format = VK_FORMAT_D16_UNORM;
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &d16, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &d16, g15_full_zls));
+
+      /* D32_SFLOAT_S8_UINT: plane 0 compresses on both; plane 1 (S8) stays
+       * plain on legacy G15 and compresses on 27.2 G15. */
       VkImageCreateInfo ds = depth;
       ds.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
-      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &ds));
-      CHECK(hk_hal200_compression_eligible(chip, 0, 1, &ds));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &ds, 0));
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 1, &ds, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &ds, g15_full_zls));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 1, &ds, g15_full_zls));
+
+      /* 2x/4x MSAA depth and layered depth stay plain on legacy G15 and
+       * compress on 27.2 G15. */
+      VkImageCreateInfo dms = depth;
+      dms.samples = VK_SAMPLE_COUNT_2_BIT;
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &dms, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &dms, g15_full_zls));
+      dms.samples = VK_SAMPLE_COUNT_4_BIT;
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &dms, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &dms, g15_full_zls));
+      VkImageCreateInfo darr = depth;
+      darr.arrayLayers = 2;
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &darr, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &darr, g15_full_zls));
+      darr.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 0, &darr, 0));
+      CHECK(!hk_hal200_compression_eligible(chip, 0, 1, &darr, 0));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 0, &darr, g15_full_zls));
+      CHECK(hk_hal200_compression_eligible(chip, 0, 1, &darr, g15_full_zls));
    }
 }
 
@@ -110,11 +142,11 @@ check_formats(void)
       VkImageCreateInfo i = image((VkFormat)f, 64, 64, 1, color_usage);
       CHECK(ELIGIBLE(i) == (c || c16 || d));
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i, 0) == (c || c16 || d));
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i, 0) == (c || c16 || d));
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i, 0) == (c || c16 || d));
    }
    CHECK(color == 46);
    CHECK(color16 == 3);
@@ -151,20 +183,20 @@ check_shape_for_chip(VkFormat format, bool is_depth, uint32_t chip_id)
                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
    const VkImageCreateInfo base = image(format, 2408, 1508, 1, usage);
 #define CHIP_ELIGIBLE(i)                                                       \
-   hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 0, &(i))
+   hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 0, &(i), 0)
    CHECK(CHIP_ELIGIBLE(base));
 
    /* Chip and plane. */
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_hal200_compression_eligible((enum agx_chip)chip, chip_id, 0,
-                                           &base) ==
+                                           &base, 0) ==
             agx_chip_native_agx3((enum agx_chip)chip));
    /* Plane 1 is the stencil plane of D32_SFLOAT_S8_UINT alone. */
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 1, &base) ==
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 1, &base, 0) ==
          (format == VK_FORMAT_D32_SFLOAT_S8_UINT));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 2, &base));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 0, NULL));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 1, NULL));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 2, &base, 0));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 0, NULL, 0));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, chip_id, 1, NULL, 0));
 
    /* Usage: only texture/PBE/ZLS usages are admitted. */
    VkImageUsageFlags allowed =
@@ -1070,66 +1102,74 @@ check_g16g_hal200_compression(void)
                           hk_g17p_compression_color_format_16b(fmt) ||
                           hk_g17p_compression_depth_format(fmt);
       VkImageCreateInfo i = image(fmt, 64, 64, 1, color_usage);
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &i) ==
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &i, 0) ==
             expect);
       CHECK(hk_g17p_compression_eligible(AGX_CHIP_G16G, 0, &i) == expect);
       /* All native AGX3B / Gen9 parts (G15*, G16G, G17P) share the same Gen9
        * compression policy; M5 (HAL300/Gen10), G18G, and AGX2 do not. */
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &i) == expect);
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &i) == expect);
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15C, 0, 0, &i) == expect);
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17G, 0, 0, &i));
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17S, 0, 0, &i));
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17C, 0, 0, &i));
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G18G, 0, 0, &i));
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G14G, 0, 0, &i));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &i, 0) ==
+            expect);
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &i, 0) ==
+            expect);
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15C, 0, 0, &i, 0) ==
+            expect);
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17G, 0, 0, &i, 0));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17S, 0, 0, &i, 0));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17C, 0, 0, &i, 0));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G18G, 0, 0, &i, 0));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G14G, 0, 0, &i, 0));
    }
 
    /* Depth (1x and 2x/4x MSAA, single-layer and single-level arrays). */
+   const uint64_t g15_full_zls = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    for (unsigned f = 0; f < sizeof(depth_formats) / sizeof(depth_formats[0]); ++f) {
       VkImageCreateInfo d = image(depth_formats[f], 1920, 1080, 1, depth_usage);
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &d) ==
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d, 0));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &d, 0) ==
             (depth_formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
       /* Single-level depth arrays (shadow maps / cascades). */
       VkImageCreateInfo arr = d;
       arr.arrayLayers = 4;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &arr));
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &arr) ==
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &arr, 0));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &arr, 0) ==
             (depth_formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
       arr.mipLevels = 2;
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &arr));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &arr, 0));
 
       for (unsigned s = 2; s <= 4; s <<= 1) {
          d.samples = (VkSampleCountFlagBits)s;
-         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
-         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d, 0));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d, 0));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d, 0));
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d,
+                                              g15_full_zls));
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d,
+                                              g15_full_zls));
          /* Stencil plane stays plain at 2x/4x MSAA. */
-         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &d));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &d, 0));
 
          VkImageCreateInfo x = d;
          x.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x, 0));
          /* Zink's feedback-loop usage and sample-location flag on every
           * depth attachment leave the depth plane's storage unchanged. */
          x = d;
          x.usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
-         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x));
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x, 0));
          x.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
-         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x));
-         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &x));
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x, 0));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &x, 0));
          x = d;
          x.arrayLayers = 4;
-         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x));
-         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &x));
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x, 0));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &x, 0));
          x = d;
          x.mipLevels = 2;
-         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &x, 0));
       }
 
       d.samples = VK_SAMPLE_COUNT_8_BIT;
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d, 0));
    }
 
    /* 16-byte colour targets (rgba32f / rgba32u / rgba32i): single-sample 2D,
@@ -1139,27 +1179,27 @@ check_g16g_hal200_compression(void)
         f < sizeof(color_16b_formats) / sizeof(color_16b_formats[0]); ++f) {
       VkImageCreateInfo c16 =
          image(color_16b_formats[f], 1920, 1080, 1, color_usage);
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c16));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c16, 0));
       c16.mipLevels = 8;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c16));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c16, 0));
       c16.arrayLayers = 4;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c16));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c16, 0));
       VkImageCreateInfo cube =
          image(color_16b_formats[f], 256, 256, 4, color_usage);
       cube.arrayLayers = 6;
       cube.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &cube));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &cube, 0));
 
       VkImageCreateInfo bad =
          image(color_16b_formats[f], 1920, 1080, 1, color_usage);
       bad.samples = VK_SAMPLE_COUNT_2_BIT;
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad, 0));
       bad.samples = VK_SAMPLE_COUNT_4_BIT;
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad, 0));
       bad = image(color_16b_formats[f], 64, 64, 1, color_usage);
       bad.imageType = VK_IMAGE_TYPE_3D;
       bad.extent.depth = 4;
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad, 0));
    }
 
    /* 1-8 byte MRT/colour targets: 1x, 2x/4x MSAA, layered, cube, 3D, and input
@@ -1167,47 +1207,47 @@ check_g16g_hal200_compression(void)
     * storage stay plain on both. */
    for (unsigned f = 0; f < sizeof(mrt4_formats) / sizeof(mrt4_formats[0]); ++f) {
       VkImageCreateInfo c = image(mrt4_formats[f], 1920, 1080, 1, color_usage);
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c, 0));
       c.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c, 0));
       c.samples = VK_SAMPLE_COUNT_2_BIT;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c, 0));
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO,
-                                           0, &c));
+                                           0, &c, 0));
       c.samples = VK_SAMPLE_COUNT_4_BIT;
       c.arrayLayers = 4;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c, 0));
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO,
-                                           0, &c));
+                                           0, &c, 0));
       c.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &c, 0));
       CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO,
-                                            0, &c));
+                                            0, &c, 0));
 
       VkImageCreateInfo vol = image(mrt4_formats[f], 64, 64, 1, color_usage);
       vol.imageType = VK_IMAGE_TYPE_3D;
       vol.extent.depth = 8;
-      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &vol));
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &vol, 0));
    }
    VkImageCreateInfo r11 =
       image(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1920, 1080, 1, color_usage);
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &r11));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &r11, 0));
 
    /* Classic-submission non-attachment crossover on G16G: textures never used as
     * attachments stay plain below HK_CLASSIC_MIP_PBE_MIN_TEXELS (1 << 20 =
     * 1024x1024) and compress at or above it; attachments compress at any size
     * >= 16x16. */
    VkImageCreateInfo tex = image(VK_FORMAT_R8G8B8A8_UNORM, 512, 256, 1, texture_usage);
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex));
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO, 0, &tex));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex, 0));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO, 0, &tex, 0));
    tex.extent.width = 768;
    tex.extent.height = 768;
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex, 0));
    tex.extent.width = 1024;
    tex.extent.height = 1024;
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex, 0));
    tex = image(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, color_usage);
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &tex, 0));
 
    /* Shared DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED contract on G16G. */
    VkImageCreateInfo shared =

@@ -1931,6 +1931,18 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
       }
    }
 
+   /* Legacy G15 kernels reject compressed depth whenever the render command's
+    * layers != 1 or samples != 1. Pre-decompress a private compressed depth
+    * attachment before binding a layered or multisampled framebuffer. */
+   if (agx_dev_g15_legacy_zls_compression_restricted(dev) &&
+       state->zsbuf.texture &&
+       (util_framebuffer_get_num_layers(state) > 1 ||
+        util_framebuffer_get_num_samples(state) > 1)) {
+      struct agx_resource *zs = agx_resource(state->zsbuf.texture);
+      if (!agx_resource_is_shared(zs) && zs->layout.compressed)
+         agx_decompress(ctx, zs, "Legacy G15 ZLS compression limit");
+   }
+
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    ctx->g17g_mrt_spills_known = false;
    ctx->g17g_mrt_resident_known = false;

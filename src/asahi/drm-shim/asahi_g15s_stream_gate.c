@@ -35,6 +35,20 @@ refuse(const char *what)
 #define G15S_COMPUTE_KNOWN sizeof(struct drm_asahi_cmd_compute_with_prior)
 
 bool
+asahi_g15_render_zls_validate(const struct drm_asahi_cmd_render *render,
+                              uint64_t features)
+{
+   if (features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH)
+      return true;
+   if (render->stencil.comp_base || render->stencil.comp_stride)
+      return refuse("compressed stencil on legacy G15");
+   if (render->depth.comp_base &&
+       (render->layers != 1 || render->samples != 1))
+      return refuse("multisampled or layered compressed depth on legacy G15");
+   return true;
+}
+
+bool
 asahi_g15s_render_packet_validate(const struct drm_asahi_cmd_render *render,
                                   const void *payload, size_t size,
                                   uint64_t features)

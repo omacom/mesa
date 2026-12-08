@@ -40,7 +40,12 @@
  *    R11G11B10F attachment has to keep it, so they stay plain.
  *  - Depth: D16_UNORM, D32_SFLOAT and both planes of D32_SFLOAT_S8_UINT,
  *    one level, one sample (single-layer or arrays), plus the depth plane at
- *    2x and 4x (one level, plane 0 only, single-layer or arrays). Multisampled
+ *    2x and 4x (one level, plane 0 only, single-layer or arrays). On legacy
+ *    G15 kernels (RTKit 2419 / 14.x firmware, without
+ *    DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH), only single-sample,
+ *    single-layer depth (plane 0) is compressed; stencil (plane 1), 2x/4x
+ *    MSAA depth, and layered depth stay plain to match the kernel's ZLS
+ *    validation. Multisampled
  *    depth goes through ZLS rather than the colour tilebuffer's background
  *    reload program, so it is unaffected by
  *    AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT. The 2x/4x depth plane excludes
@@ -208,7 +213,8 @@ hk_format_mutable_class_always_compatible(VkFormat format)
  * debug flag) still apply. */
 static inline bool
 hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
-                               unsigned plane, const VkImageCreateInfo *info)
+                               unsigned plane, const VkImageCreateInfo *info,
+                               uint64_t kernel_features)
 {
    if (!agx_chip_native_agx3(chip) || !info ||
        (plane != 0 && !(plane == 1 &&
@@ -292,6 +298,22 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    const bool multisampled = info->samples != VK_SAMPLE_COUNT_1_BIT;
    const bool three_d = info->imageType == VK_IMAGE_TYPE_3D;
    if (!color) {
+      /* Legacy G15 kernels (g15 on M3 Pro/Max and m3 on M3 base, running
+       * RTKit 2419 / 14.x firmware — native G15 without
+       * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) reject compressed stencil
+       * (stencil.comp_base/comp_stride != 0) and reject compressed depth
+       * whenever layers != 1 or samples != 1 (EOPNOTSUPP / ENOTSUPP). Keep
+       * plane 1 (S8), multisampled depth, and layered depth plain on those
+       * kernels while retaining single-sample, single-layer compressed depth
+       * (D16, D32, and plane 0 of D32S8). G15 on 27.2 firmware (the g16
+       * runtime, which reports COMPUTE_TI_SPILL_LAUNCH) and all other native
+       * AGX3B chips accept all Gen9 ZLS compression layouts. */
+      const bool legacy_g15_zls =
+         agx_chip_native_g15(chip) &&
+         !(kernel_features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
+      if (legacy_g15_zls && plane != 0)
+         return false;
+
       /* 2x/4x depth goes through ZLS (agx_pack_zls_control), sampled texture
        * reads/resolves, and graphics copies (hk_copy_requires_gfx), never the
        * colour tilebuffer's background reload program, so it is unaffected by
@@ -307,7 +329,7 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
        * read samples the plane through the texture unit, which already reads
        * compressed 2x/4x depth. Input attachments stay excluded. */
       const bool depth_ms =
-         plane == 0 &&
+         !legacy_g15_zls && plane == 0 &&
          (info->samples == VK_SAMPLE_COUNT_2_BIT ||
           info->samples == VK_SAMPLE_COUNT_4_BIT) &&
          depth && !(info->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
@@ -318,7 +340,7 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
        * texture and PBE descriptors. The graphics copies, uploads and blits
        * split into single-layer passes (hk_cmd_meta.c). */
       const bool depth_array =
-         (info->samples == VK_SAMPLE_COUNT_1_BIT || depth_ms) &&
+         !legacy_g15_zls && (info->samples == VK_SAMPLE_COUNT_1_BIT || depth_ms) &&
          info->mipLevels == 1 && depth;
       if (info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
           !info->arrayLayers || (info->arrayLayers != 1 && !depth_array) ||
@@ -394,7 +416,7 @@ static inline bool
 hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
                              const VkImageCreateInfo *info)
 {
-   return hk_hal200_compression_eligible(chip, 0, plane, info);
+   return hk_hal200_compression_eligible(chip, 0, plane, info, 0);
 }
 
 /* Whether an AGX3 chip shares single-level colour images compressed through

@@ -232,6 +232,17 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
       return NULL;
    }
 
+   /* On legacy G15 kernels, compressed shared Z/S imports cannot be
+    * decompressed in place if bound for depth/stencil rendering (stencil or
+    * layered/MSAA depth would trip EOPNOTSUPP/ENOTSUPP). Reject
+    * PIPE_BIND_DEPTH_STENCIL at import while preserving sample-only imports. */
+   if (agx_dev_g15_legacy_zls_compression_restricted(dev) &&
+       rsc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
+       (templat->bind & PIPE_BIND_DEPTH_STENCIL)) {
+      FREE(rsc);
+      return NULL;
+   }
+
    prsc = &rsc->base.b;
 
    *prsc = *templat;
@@ -492,7 +503,11 @@ agx_twiddled_allowed(const struct agx_resource *pres)
  * including the separated Z32_FLOAT plane of Z32F_S8 and Z24S8. Single-layer
  * 1x/2x/4x 2D targets and single-sample 2D arrays are admitted across chips
  * with AGX_CAP_GEN9_2D_COMPRESSION (where layered ZLS, Gen9 compressed 2D
- * textures, and per-layer compressed 2D PBE paths are qualified).
+ * textures, and per-layer compressed 2D PBE paths are qualified), except on
+ * legacy G15 kernels (without DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH),
+ * which reject compressed depth whenever layers != 1 or samples != 1
+ * (EOPNOTSUPP / ENOTSUPP) and therefore keep multisampled and multi-layer
+ * depth plain.
  *
  * The width0/height0 >= 16 check is intentionally in pixels (stricter than
  * ail_can_compress(), which measures in samples at 2x/4x) so sub-16px
@@ -503,12 +518,15 @@ static bool
 agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
                                            const struct pipe_resource *templ)
 {
+   const bool legacy_g15_zls =
+      agx_dev_g15_legacy_zls_compression_restricted(dev);
    const bool target_ok =
       (templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1 &&
-       (templ->nr_samples <= 1 || templ->nr_samples == 2 ||
-        templ->nr_samples == 4)) ||
-      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
-       templ->nr_samples <= 1);
+       (templ->nr_samples <= 1 ||
+        (!legacy_g15_zls &&
+         (templ->nr_samples == 2 || templ->nr_samples == 4)))) ||
+      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->nr_samples <= 1 &&
+       (legacy_g15_zls ? templ->array_size == 1 : templ->array_size >= 1));
 
    return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
           target_ok && templ->depth0 == 1 && templ->last_level == 0 &&

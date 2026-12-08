@@ -3784,10 +3784,13 @@ main(void)
    }
 
    /* Verify private Gen9 2D depth compression follows AGX_CAP_GEN9_2D_COMPRESSION
-    * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B. */
+    * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B,
+    * keeping 2x/4x MSAA and 2D-array depth plain on legacy G15 kernels. */
    if (agx_chip_native_agx3(dev->chip)) {
       const bool want_depth_comp =
          agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION);
+      const bool legacy_g15_zls =
+         agx_dev_g15_legacy_zls_compression_restricted(dev);
       const struct {
          enum pipe_texture_target target;
          enum pipe_format format;
@@ -3822,11 +3825,17 @@ main(void)
             status = 1;
             continue;
          }
-         if (agx_resource(dr)->layout.compressed != want_depth_comp) {
+         const bool want_case_comp =
+            want_depth_comp &&
+            (!legacy_g15_zls ||
+             ((depth_cases[i].target == PIPE_TEXTURE_2D ||
+               depth_cases[i].target == PIPE_TEXTURE_2D_ARRAY) &&
+              depth_cases[i].samples <= 1 && depth_cases[i].layers <= 1));
+         if (agx_resource(dr)->layout.compressed != want_case_comp) {
             fprintf(stderr,
                     "depth case %u compressed=%d on %s (want %d)\n", i,
                     agx_resource(dr)->layout.compressed,
-                    agx_chip_name(dev->chip), want_depth_comp);
+                    agx_chip_name(dev->chip), want_case_comp);
             status = 1;
          }
          pipe_resource_reference(&dr, NULL);
