@@ -5,7 +5,7 @@ series = "7.3"
 [upstream]
 repo = "https://github.com/aurora-silicon/mesa.git"
 ref = "aurora-wip"
-intake = "68898c6140ac5d6957ae88b5085874a78477ab66"
+intake = "cfe9e407875ad98e7257f638e819789843c812b6"
 
 [inputs]
 repo = "https://github.com/omacom/mesa.git"
@@ -32,10 +32,4 @@ note = "clean rebase of approved upstream head 910ed2fcbb94 onto aurora-wip 6f5f
 pr = "aurora-silicon/mesa#2126"
 commit = "4b8eed2ec380240f2787a03409a2d12e7adb49af"
 why = "gate legacy G15 ZLS compression to 1x single-layer depth so M3/M3 Pro/M3 Max on legacy pre-27.2 kernels (aurora-7.3) stop hitting VK_ERROR_DEVICE_LOST / EOPNOTSUPP on compressed stencil, MSAA depth, and layered depth in Borealis Vulkan (omacom/omarchy#22108) and Gallium OpenGL"
-note = "upstream head 4b8eed2ec380 (tag carry-input/2126-4b8eed2ec380), cherry-picks cleanly onto aurora-wip 68898c6140a"
-
-[[carry]]
-pr = "aurora-silicon/mesa#2141"
-commit = "45219e5fcfb091eb64110f1132fa5ae7d52b689b"
-why = "extend aurora-silicon/mesa#2130 compute device-load hoisting, explicit-LOD texture/image read hoisting, and same-base compute load-order tracking to AGX3B (M4 / M4 Pro / G17P) with occupancy-tier preservation across remat_cap trials"
-note = "upstream head 45219e5fcfb0 (tag carry-input/2141-45219e5fcfb0); 339/342 asahi assert tests pass, agx3_fuzz 4096/4096 packed, and 781/781 Vulkan shaders compile with 0 occupancy regressions"
+note = "upstream head 4b8eed2ec380 (tag carry-input/2126-4b8eed2ec380), cherry-picks cleanly onto aurora-wip cfe9e407875a"
