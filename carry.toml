@@ -51,3 +51,9 @@ pr = "aurora-silicon/mesa#2140"
 commit = "03b6eda6240376fa86f7537b9478a90ac618edea"
 why = "allow pure AGX_OPCODE_RCP and RGB10A2 pack/unpack ops in AGX3 spill repeat reloads, cutting 708 spills and 766 fills (-1,474 scratch memory ops) across 781 Vulkan shaders with zero occupancy regressions"
 note = "upstream head 03b6eda62403 (tag carry-input/2140-03b6eda62403); 339/342 asahi assert tests pass and agx3_fuzz 4096/4096 packed"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2141"
+commit = "45219e5fcfb091eb64110f1132fa5ae7d52b689b"
+why = "extend aurora-silicon/mesa#2130 compute device-load hoisting, explicit-LOD texture/image read hoisting, and same-base compute load-order tracking to AGX3B (M4 / M4 Pro / G17P) with occupancy-tier preservation across remat_cap trials"
+note = "upstream head 45219e5fcfb0 (tag carry-input/2141-45219e5fcfb0); 339/342 asahi assert tests pass, agx3_fuzz 4096/4096 packed, and 781/781 Vulkan shaders compile with 0 occupancy regressions"
