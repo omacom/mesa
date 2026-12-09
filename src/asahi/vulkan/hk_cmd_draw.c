@@ -5136,13 +5136,15 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
    if (!hk_pass_merge_layout_proof_supported(chip))
       return false;
 
-   const VkRenderingAttachmentInfo *ds[] = {info->pDepthAttachment,
-                                            info->pStencilAttachment};
-   for (unsigned i = 0; i < ARRAY_SIZE(ds); ++i) {
-      if (ds[i] && ds[i]->imageView &&
-          !hk_m5_layout_excludes_descriptors(ds[i]->imageLayout))
-         return false;
-   }
+   if (info->pDepthAttachment && info->pDepthAttachment->imageView &&
+       !hk_pass_merge_depth_excludes_descriptor_hazard(
+          info->pDepthAttachment->imageLayout, info->pDepthAttachment->loadOp))
+      return false;
+   if (info->pStencilAttachment && info->pStencilAttachment->imageView &&
+       !hk_pass_merge_stencil_excludes_descriptor_hazard(
+          info->pStencilAttachment->imageLayout,
+          info->pStencilAttachment->loadOp))
+      return false;
    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
       if (att->imageView && !hk_m5_layout_excludes_descriptors(att->imageLayout))

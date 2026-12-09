@@ -202,3 +202,62 @@ hk_m5_barrier_makes_att_visible(VkPipelineStageFlags2 src_stages,
       VK_ACCESS_2_MEMORY_WRITE_BIT;
    return (src_stages & att_stages) != 0 && (src_access & att_access) != 0;
 }
+
+static inline bool
+hk_pass_merge_layout_excludes_descriptors(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+hk_pass_merge_depth_excludes_descriptor_hazard(VkImageLayout layout,
+                                               VkAttachmentLoadOp load_op)
+{
+   if (hk_pass_merge_layout_excludes_descriptors(layout) ||
+       layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)
+      return true;
+
+   if (load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+      return false;
+
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+hk_pass_merge_stencil_excludes_descriptor_hazard(VkImageLayout layout,
+                                                 VkAttachmentLoadOp load_op)
+{
+   if (hk_pass_merge_layout_excludes_descriptors(layout) ||
+       layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL)
+      return true;
+
+   if (load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+      return false;
+
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}

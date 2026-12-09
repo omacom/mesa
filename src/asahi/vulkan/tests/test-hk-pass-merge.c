@@ -103,5 +103,22 @@ main(void)
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 4, 8));
 
    printf("hk_pass_merge policy: %u checks passed\n", checks);
+   assert(hk_pass_merge_depth_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_ATTACHMENT_LOAD_OP_LOAD));
+   assert(hk_pass_merge_depth_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_ATTACHMENT_LOAD_OP_LOAD));
+   assert(hk_pass_merge_depth_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_ATTACHMENT_LOAD_OP_CLEAR));
+   assert(!hk_pass_merge_depth_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_ATTACHMENT_LOAD_OP_CLEAR));
+   assert(!hk_pass_merge_depth_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE));
+   assert(hk_pass_merge_stencil_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, VK_ATTACHMENT_LOAD_OP_LOAD));
+   assert(!hk_pass_merge_stencil_excludes_descriptor_hazard(
+      VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, VK_ATTACHMENT_LOAD_OP_CLEAR));
+
    return 0;
 }
