@@ -45,3 +45,8 @@ pr = "aurora-silicon/mesa#2193"
 commit = "314d140ef7e62b570194407e6c93933e25c19ccb"
 why = "admit VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT in AGX3/M5 compression policies so capture/replay layers (GFXReconstruct, RenderDoc) preserve Gen9/Gen10 lossless compression instead of forcing every non-swapchain image uncompressed"
 note = "clean rebase of upstream head 16920e212e6f onto aurora-wip cfe9e407875a (tag carry-input/2193-314d140ef7e6); stacks cleanly after #2190; upstream commit passes 341/341 asahi assert tests"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2198"
+commit = "84a0a2d6c1a2308083d9b968b2053d1f4185a9d4"
+why = "Edge needs AGX_INDEX_UNDEF phi-source preservation and same-block duplicate-phi deduplication to eliminate redundant stack stores and cut scratch footprints in heavy spilling compute shaders until upstream merges #2198."
