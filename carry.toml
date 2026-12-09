@@ -55,3 +55,13 @@ why = "Edge needs AGX_INDEX_UNDEF phi-source preservation and same-block duplica
 pr = "aurora-silicon/mesa#2199"
 commit = "8780e5627bf313e099f0baf5e50e243f6d5a8545"
 why = "Edge needs read-only LOAD depth/stencil attachments admitted in pass-merge layout_proof so deferred/read-only-depth render passes with bound descriptors merge cleanly into a single tile pass until upstream merges #2199."
+
+[[carry]]
+pr = "aurora-silicon/mesa#2207"
+commit = "7974d2294605add403ee653e65a90e7c23700338"
+why = "Edge loses AGX3B/AGX3C funnel-extract register preservation for immediate lo/hi operands, causing agx3_pack_program() shader refusals when small constants feed extr_agx."
+
+[[carry]]
+pr = "aurora-silicon/mesa#2208"
+commit = "93f9c8b69565c1349a77ff7d8d270b975fd62fa6"
+why = "Edge loses agx_nir_opt_bcsel_guard redundant predicated-select folding on AGX3 (-5.1% instrs, -7.5% spills, -9.1% fills, -4.9% scratch, +36 occupancy tiers on 570-shader compute corpus)."
