@@ -1422,6 +1422,7 @@ void agx_lower_agx3_immediates(agx_context *ctx);
 bool agx3_merge_m5_word_loads(agx_context *ctx);
 bool agx_lower_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
+bool agx_opt_dedup_phis(agx_context *ctx);
 bool agx_opt_collect_split(agx_context *ctx);
 void agx_opt_cse_pressure(agx_context *ctx);
 bool agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs);

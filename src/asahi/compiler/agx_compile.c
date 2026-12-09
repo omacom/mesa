@@ -11320,7 +11320,10 @@ agx_emit_phi_deferred(agx_context *ctx, agx_block *block, agx_instr *I)
       unsigned i = agx_predecessor_index(block, pred);
       assert(i < I->nr_srcs);
 
-      I->src[i] = agx_src_index(&src->src);
+      if (nir_def_instr(src->src.ssa)->type == nir_instr_type_undef)
+         I->src[i] = agx_undef(I->dest[0].size);
+      else
+         I->src[i] = agx_src_index(&src->src);
    }
 }
 
@@ -17825,6 +17828,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       /* CSE before eliminating dead destinations so that subdivision is
        * optimized properly.
        */
+      AGX_PASS(ctx, agx_opt_dedup_phis);
       AGX_PASS(ctx, agx_opt_cse);
       AGX_PASS(ctx, agx_opt_agx3_normflt_byte_pairs);
 
@@ -17994,6 +17998,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       !ctx->is_preamble;
    if ((agx3_cse || bounded_cse) &&
        !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      AGX_PASS(ctx, agx_opt_dedup_phis);
       /* AGX2, AGX3B, and AGX3C main programs use bounded pressure-aware CSE so
        * uniform-source copies can merge without exceeding the shader's
        * existing peak register pressure. */

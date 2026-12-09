@@ -430,3 +430,161 @@ agx_instrs_equal_for_cse(const agx_instr *i1, const agx_instr *i2)
 {
    return instrs_equal(i1, i2);
 }
+
+static inline agx_index
+normalize_phi_src(agx_index src)
+{
+   src.kill = false;
+   src.cache = false;
+   src.discard = false;
+   src.has_reg = false;
+   return src;
+}
+
+static uint32_t
+hash_phi(const void *data)
+{
+   const agx_instr *I = (const agx_instr *)data;
+   uint64_t h = ((uint64_t)I->nr_srcs << 16) |
+                ((uint64_t)I->dest[0].type << 8) |
+                ((uint64_t)I->dest[0].size << 4) |
+                ((uint64_t)I->dest[0].channels_m1 << 1) |
+                (uint64_t)I->dest[0].memory;
+
+   STATIC_ASSERT(sizeof(agx_index) == 8);
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      agx_index src = normalize_phi_src(I->src[s]);
+      uint64_t w;
+      memcpy(&w, &src, sizeof(w));
+      h = hash_mix64(h, w);
+   }
+
+   return hash_finalize(h);
+}
+
+static bool
+phis_equal(const void *_a, const void *_b)
+{
+   const agx_instr *a = _a, *b = _b;
+   if (a->nr_srcs != b->nr_srcs)
+      return false;
+   if (a->dest[0].type != b->dest[0].type ||
+       a->dest[0].size != b->dest[0].size ||
+       a->dest[0].channels_m1 != b->dest[0].channels_m1 ||
+       a->dest[0].memory != b->dest[0].memory)
+      return false;
+
+   for (unsigned s = 0; s < a->nr_srcs; ++s) {
+      agx_index sa = normalize_phi_src(a->src[s]);
+      agx_index sb = normalize_phi_src(b->src[s]);
+      if (memcmp(&sa, &sb, sizeof(sa)) != 0)
+         return false;
+   }
+
+   return true;
+}
+
+static agx_index
+resolve_phi_repl(const agx_index *replacement, agx_index idx)
+{
+   while (idx.type == AGX_INDEX_NORMAL && !agx_is_null(replacement[idx.value])) {
+      idx = agx_replace_index(idx, replacement[idx.value]);
+   }
+   return idx;
+}
+
+/*
+ * Deduplicate identical same-block phis and fold trivial SSA phis to a
+ * fixpoint. agx_opt_cse skips phis because they cannot reorder, leaving
+ * identical phis (for example after undef-to-AGX_INDEX_UNDEF lowering or
+ * constant/copy folding) that inflate register pressure, stack frame size,
+ * and spill traffic.
+ */
+bool
+agx_opt_dedup_phis(agx_context *ctx)
+{
+   if (!ctx->alloc || list_is_singular(&ctx->blocks))
+      return false;
+
+   struct set *phi_set = _mesa_set_create(NULL, hash_phi, phis_equal);
+   agx_index *replacement = calloc(ctx->alloc, sizeof(*replacement));
+   bool changed = false;
+
+   for (;;) {
+      bool progress = false;
+
+      agx_foreach_block(ctx, block) {
+         _mesa_set_clear(phi_set, NULL);
+
+         agx_foreach_phi_in_block_safe(block, phi) {
+            if (phi->nr_dests != 1 || phi->dest[0].type != AGX_INDEX_NORMAL)
+               continue;
+
+            agx_foreach_ssa_src(phi, s) {
+               if (!agx_is_null(replacement[phi->src[s].value])) {
+                  agx_replace_src(phi, s,
+                                  resolve_phi_repl(replacement, phi->src[s]));
+                  changed = true;
+               }
+            }
+
+            /* Fold trivial SSA phis whose non-self sources are all one SSA def. */
+            agx_index same = agx_null();
+            bool trivial = true;
+            agx_foreach_src(phi, s) {
+               agx_index src = phi->src[s];
+               if (src.type != AGX_INDEX_NORMAL ||
+                   src.memory != phi->dest[0].memory ||
+                   src.size != phi->dest[0].size ||
+                   src.channels_m1 != phi->dest[0].channels_m1 ||
+                   src.abs || src.neg) {
+                  trivial = false;
+                  break;
+               }
+               if (agx_is_equiv(src, phi->dest[0]) || agx_is_equiv(src, same))
+                  continue;
+               if (!agx_is_null(same)) {
+                  trivial = false;
+                  break;
+               }
+               same = src;
+            }
+            if (trivial && !agx_is_null(same)) {
+               replacement[phi->dest[0].value] = same;
+               agx_remove_instruction(phi);
+               progress = true;
+               changed = true;
+               continue;
+            }
+
+            bool found;
+            struct set_entry *entry =
+               _mesa_set_search_or_add(phi_set, phi, &found);
+            if (found) {
+               agx_instr *match = (agx_instr *)entry->key;
+               replacement[phi->dest[0].value] = match->dest[0];
+               agx_remove_instruction(phi);
+               progress = true;
+               changed = true;
+            }
+         }
+      }
+
+      if (!progress)
+         break;
+   }
+
+   if (changed) {
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_src(I, s) {
+            if (!agx_is_null(replacement[I->src[s].value])) {
+               agx_replace_src(I, s, resolve_phi_repl(replacement, I->src[s]));
+            }
+         }
+      }
+   }
+
+   free(replacement);
+   _mesa_set_destroy(phi_set, NULL);
+   return changed;
+}
