@@ -356,3 +356,56 @@ TEST_F(SpillPhiSources, PredPhiSpillReusedByLiveInSEntry)
    /* y must be spilled only once in then, not a second time for merge->S_entry. */
    EXPECT_EQ(memory_writes(then), 1u);
 }
+
+/* An undefined incoming phi source stays AGX_INDEX_UNDEF through spilling and
+ * emits no edge copy or stack store on its incoming edge. */
+TEST_F(SpillPhiSources, SpilledPhiKeepsUndefSourceAndSkipsEdgeCopy)
+{
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_TRUE(phi->src[1].memory);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+
+   /* Register allocation and parallel-copy lowering must skip the undef edge
+    * completely rather than emitting a mov_imm/stack_store in `then`. */
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned then_instrs = 0;
+   agx_foreach_instr_in_block(then, I)
+      then_instrs++;
+   EXPECT_EQ(then_instrs, 0u);
+}
+
+TEST_F(SpillPhiSources, GprPhiUndefSourceEmitsNoEdgeCopy)
+{
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   b->cursor = agx_after_block(entry);
+   agx_index x = leaf(1);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, p, 2);
+   phi->src[0] = agx_undef(AGX_SIZE_32);
+   phi->src[1] = x;
+   agx_unit_test(b, p);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned then_instrs = 0;
+   agx_foreach_instr_in_block(then, I)
+      then_instrs++;
+   EXPECT_EQ(then_instrs, 0u);
+}

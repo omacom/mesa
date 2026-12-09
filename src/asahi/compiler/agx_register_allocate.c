@@ -3516,6 +3516,9 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          agx_index dest = phi->dest[0];
          agx_index src = phi->src[pred_index];
 
+         if (src.type == AGX_INDEX_UNDEF)
+            continue;
+
          if (src.type == AGX_INDEX_IMMEDIATE)
             src.size = dest.size;
 
@@ -3572,7 +3575,7 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
                continue;
 
             bool touched = false;
-            for (unsigned j = 0; j < nr_phi && !touched; ++j) {
+            for (unsigned j = 0; j < i && !touched; ++j) {
                const unsigned w = agx_size_align_16(copies[j].src.size);
                if (!copies[j].dest_mem && copies[j].dest < reg + 2 &&
                    copies[j].dest + w > reg)
@@ -3590,7 +3593,8 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          }
       }
 
-      agx_emit_parallel_copies_temp(&b, copies, nr_phi, temp);
+      if (i > 0)
+         agx_emit_parallel_copies_temp(&b, copies, i, temp);
 
       free(copies);
    }
