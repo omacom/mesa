@@ -50,3 +50,8 @@ note = "clean rebase of upstream head 16920e212e6f onto aurora-wip cfe9e407875a 
 pr = "aurora-silicon/mesa#2198"
 commit = "84a0a2d6c1a2308083d9b968b2053d1f4185a9d4"
 why = "Edge needs AGX_INDEX_UNDEF phi-source preservation and same-block duplicate-phi deduplication to eliminate redundant stack stores and cut scratch footprints in heavy spilling compute shaders until upstream merges #2198."
+
+[[carry]]
+pr = "aurora-silicon/mesa#2199"
+commit = "8780e5627bf313e099f0baf5e50e243f6d5a8545"
+why = "Edge needs read-only LOAD depth/stencil attachments admitted in pass-merge layout_proof so deferred/read-only-depth render passes with bound descriptors merge cleanly into a single tile pass until upstream merges #2199."
