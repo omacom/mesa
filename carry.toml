@@ -33,3 +33,9 @@ pr = "aurora-silicon/mesa#2126"
 commit = "4b8eed2ec380240f2787a03409a2d12e7adb49af"
 why = "gate legacy G15 ZLS compression to 1x single-layer depth so M3/M3 Pro/M3 Max on legacy pre-27.2 kernels (aurora-7.3) stop hitting VK_ERROR_DEVICE_LOST / EOPNOTSUPP on compressed stencil, MSAA depth, and layered depth in Borealis Vulkan (omacom/omarchy#22108) and Gallium OpenGL"
 note = "upstream head 4b8eed2ec380 (tag carry-input/2126-4b8eed2ec380), cherry-picks cleanly onto aurora-wip cfe9e407875a"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2190"
+commit = "969e32d77bea8072b0fdb38528e2784ea3dddf90"
+why = "bridge 1-word holes in 32-bit hk_nir_merge_buffer_words() vector loads (cuts -3,341 bounded loads, -2,157 compute instructions, -35 spills/fills across 1,603 AGX3B shaders)"
+note = "clean rebase of upstream head 2bd3500a8cc5 onto aurora-wip cfe9e407875a (tag carry-input/2190-969e32d77bea); upstream commit passes 341/341 asahi assert tests"
