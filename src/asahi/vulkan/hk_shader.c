@@ -1601,8 +1601,8 @@ m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count)
 
    const uint32_t elem_B = r[0].load->def.bit_size / 8;
    const uint32_t c0 = r[0].offset.constant;
-   const uint32_t span = elem_B * (count - 1);
-   const uint32_t total_B = elem_B * count;
+   const uint32_t span = r[count - 1].offset.constant - c0;
+   const uint32_t total_B = span + elem_B;
    const bool is_const = !r[0].offset.term.def || r[0].offset.scale == 0;
 
    /* Constant-offset robust loads whose exclusive end exceeds UINT32_MAX
@@ -1939,16 +1939,41 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   max_count = align >= 4 ? 16 : (align >= 2 ? 8 : 4);
 
                unsigned count = 1;
-               while (i + count < g_end && count < max_count &&
-                      m5_word_reads_adjacent(&r[i + count - 1], &r[i + count]))
+               while (i + count < g_end && count < max_count) {
+                  if (bit_size == 32) {
+                     const uint32_t c0 = r[i].offset.constant;
+                     const uint32_t prev = r[i + count - 1].offset.constant;
+                     const uint32_t cj = r[i + count].offset.constant;
+                     if (cj <= prev || cj - c0 > 12u || ((cj - c0) & 3u) != 0)
+                        break;
+                  } else if (!m5_word_reads_adjacent(&r[i + count - 1],
+                                                     &r[i + count])) {
+                     break;
+                  }
                   count++;
+               }
 
                unsigned load_bits = bit_size, load_comps = 1;
-               if (count > 1)
-                  g16_choose_load_shape(bit_size, align, &count, &load_bits,
-                                        &load_comps);
+               if (count > 1) {
+                  if (bit_size == 32) {
+                     load_bits = 32;
+                     load_comps =
+                        (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+                  } else {
+                     g16_choose_load_shape(bit_size, align, &count, &load_bits,
+                                           &load_comps);
+                  }
+               }
 
                while (count > 1) {
+                  if (bit_size == 32) {
+                     load_comps =
+                        (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+                     if (load_comps - count > 1u) {
+                        count--;
+                        continue;
+                     }
+                  }
                   unsigned first = i, last = i;
                   for (unsigned j = i + 1; j < i + count; j++) {
                      if (r[j].load->instr.index < r[first].load->instr.index)
@@ -1960,7 +1985,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                       m5_bounded_can_move(&r[first].load->instr, &r[last].load->instr))
                      break;
                   count--;
-                  if (count > 1)
+                  if (count > 1 && bit_size != 32)
                      g16_choose_load_shape(bit_size, align, &count, &load_bits,
                                            &load_comps);
                }
@@ -1991,7 +2016,9 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   if (count < 2)
                      continue;
                   const uint32_t delta = r[i].offset.constant - r[g].offset.constant;
-                  if (delta <= 255u - elem_B * count &&
+                  const uint32_t unit_B =
+                     (r[i + count - 1].offset.constant - r[i].offset.constant) + elem_B;
+                  if (delta <= 255u - unit_B &&
                       m5_word_read_delta_no_wrap(&r[g], delta)) {
                      need_rem_min = true;
                      break;
@@ -2028,9 +2055,18 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
                unsigned load_bits = bit_size, load_comps = count;
-               g16_choose_load_shape(bit_size, align, &count, &load_bits,
-                                     &load_comps);
-               assert(count == units[u][1]);
+               unsigned unpack_count = count;
+               if (bit_size == 32) {
+                  load_bits = 32;
+                  load_comps =
+                     (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+                  unpack_count = load_comps;
+               } else {
+                  g16_choose_load_shape(bit_size, align, &count, &load_bits,
+                                        &load_comps);
+                  assert(count == units[u][1]);
+                  unpack_count = count;
+               }
 
                nir_def *x = nir_iadd_imm(&b, x_min, delta);
                nir_def *addr = nir_iadd(&b, r[i].base, nir_u2u64(&b, x));
@@ -2038,12 +2074,14 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                                                  load_bits, addr, align_mul,
                                                  align_offset, access);
                nir_def *elems[16];
-               g16_unpack_elements(&b, v, load_bits, bit_size, count, elems);
+               g16_unpack_elements(&b, v, load_bits, bit_size, unpack_count, elems);
 
+               const uint32_t unit_B =
+                  (r[i + count - 1].offset.constant - r[i].offset.constant) + elem_B;
                nir_def *rem = NULL;
                uint32_t rem_base = 0;
                if (r[i].bound && !is_const) {
-                  if (rem_min && delta <= 255u - elem_B * count &&
+                  if (rem_min && delta <= 255u - unit_B &&
                       m5_word_read_delta_no_wrap(&r[g], delta)) {
                      rem = rem_min;
                      rem_base = delta;
@@ -2052,15 +2090,17 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   }
                }
                for (unsigned j = 0; j < count; j++) {
-                  nir_def *val = elems[j];
+                  const uint32_t byte_off =
+                     r[i + j].offset.constant - r[i].offset.constant;
+                  nir_def *val = elems[byte_off / elem_B];
                   if (rem) {
                      val = bounds_check(
-                        &b, val, nir_imm_int(&b, rem_base + elem_B * (j + 1)),
+                        &b, val, nir_imm_int(&b, rem_base + byte_off + elem_B),
                         rem);
                   } else if (r[i].bound) {
                      val = bounds_check(
                         &b, val,
-                        nir_imm_int(&b, r[i].offset.constant + elem_B * (j + 1)),
+                        nir_imm_int(&b, r[i + j].offset.constant + elem_B),
                         r[i].bound);
                   }
                   struct m5_word_replace rep = {
