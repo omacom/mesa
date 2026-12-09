@@ -1347,6 +1347,128 @@ test_cleanup_amul_ushr_mask(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_merge_32bit_one_hole_gap_bridging(void)
+{
+   /* Case 1: [x+0, x+8] on 16B-aligned x -> 1 vec3 load_global */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_0_8");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w0, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "gap_bridge_0_8");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 3);
+      CHECK(c.bounds_agx == 2);
+      CHECK(c.usub_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: [x+0, x+4, x+12] on 16B-aligned x -> 1 vec4 load_global */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_0_4_12");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w1 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 4), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w3 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w1, w3));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "gap_bridge_0_4_12");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.bounds_agx == 3);
+      CHECK(c.usub_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: 2-hole pair [x+0, x+12] stays separate */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_2hole_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w3 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w0, w3));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 4: wrapping 1-hole pair [x+8, x+16] on 16B-aligned x stays separate */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_wrap_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w4 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 16), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w2, w4));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1369,6 +1491,7 @@ main(void)
    test_merge_narrow_16bit_and_8bit_bounded_loads();
    test_pre_lower_vectorize_preserves_robust_ssbo_granularity();
    test_cleanup_amul_ushr_mask();
+   test_merge_32bit_one_hole_gap_bridging();
    glsl_type_singleton_decref();
    return 0;
 }
