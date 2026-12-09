@@ -65,3 +65,8 @@ why = "Edge loses AGX3B/AGX3C funnel-extract register preservation for immediate
 pr = "aurora-silicon/mesa#2208"
 commit = "93f9c8b69565c1349a77ff7d8d270b975fd62fa6"
 why = "Edge loses agx_nir_opt_bcsel_guard redundant predicated-select folding on AGX3 (-5.1% instrs, -7.5% spills, -9.1% fills, -4.9% scratch, +36 occupancy tiers on 570-shader compute corpus)."
+
+[[carry]]
+pr = "aurora-silicon/mesa#2216"
+commit = "f045e3e412b7d7a06bc7587a138854226e9ef048"
+why = "Fold redundant fmulz zero guards (x*x, finite partners under nsz, non-negative fmin_agx operands) and open-coded signed-zero fmin/fmax tiebreakers on AGX3; cuts -4.23% compute and -5.55% fragment instructions plus -2,284 spills / -2,454 fills across 1,029 AGX3B shaders."
