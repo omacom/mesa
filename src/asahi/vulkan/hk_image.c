@@ -587,6 +587,9 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    vk_foreach_struct_const(stype, ext, info->pNext) {
       if (stype == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
          format_list = true;
+      else if (stype ==
+               VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
+         continue;
       else if (stype != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO ||
                ((const VkExternalMemoryImageCreateInfo *)ext)->handleTypes)
          chain_ok = false;
