@@ -1432,6 +1432,8 @@ bool hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
 
 /* Lower bounded SSBO stores directly to vector store_global before
  * nir_lower_explicit_io scalarizes them into per-component branches. */
+bool hk_nir_merge_bounded_scalar_stores(nir_shader *nir);
+
 bool hk_nir_lower_bounded_ssbo_vector_stores(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    nir_address_format addr_format);
