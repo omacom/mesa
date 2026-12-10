@@ -786,10 +786,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
           * BDA buffer occupies the last suballocation (Firefox/Zink). */
          size_t size = align64(buffer->vk.size, 16384);
 
-         /* Lower mapping: read-write */
+         /* Lower mapping: read-write, plus the cached-leaf flag when the
+          * memory's BO carries it (the pure DEVICE_LOCAL weights type). */
          int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
                                size, pBindInfos[i].memoryOffset,
-                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                                  ((mem->bo->flags & AGX_BO_CACHED)
+                                      ? DRM_ASAHI_BIND_CACHED
+                                      : 0));
          if (ret)
             return VK_ERROR_UNKNOWN;
 

@@ -2157,6 +2157,12 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
    uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
+   /* Images never take the cached weights type: host image copies reach
+    * planes[].map with the CPU, which the cached GPU mappings do not
+    * snoop. Weights are buffers, so excluding it here covers every host
+    * access path with one mask. */
+   if (pdev->cached_weights_type < pdev->mem_type_count)
+      memory_types &= ~(1u << pdev->cached_weights_type);
    bool sparse =
       image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);

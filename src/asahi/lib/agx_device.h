@@ -211,6 +211,9 @@ struct agx_device {
    /* VM handle */
    uint32_t vm_id;
 
+   /* Suppress expected EOPNOTSUPP/EINVAL stderr logs during capability probes. */
+   bool quiet_vm_bind_errors;
+
    /* Global queue handle */
    uint32_t queue_id;
    /* Watchdog allowance of the compute commands of the queues this device

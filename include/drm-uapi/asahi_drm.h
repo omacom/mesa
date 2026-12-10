@@ -1036,6 +1036,21 @@ enum drm_asahi_bind_flags {
 	 * only anchors the mapping. Requires DRM_ASAHI_FEATURE_SPARSE_TILES.
 	 */
 	DRM_ASAHI_BIND_SPARSE_TILE = (1L << 4),
+	/**
+	 * @DRM_ASAHI_BIND_CACHED: Map BO with cacheable GPU translation entries.
+	 *
+	 * User GPU mappings default to uncached translation entries, which caps
+	 * the GPU's DRAM read rate far below the SoC's memory bandwidth. A
+	 * cached mapping lets the GPU-side ASC cache hold the data, at the cost
+	 * of losing coherence with later CPU writes: a BO bound with this flag
+	 * must be populated by the GPU (or before its first GPU read), and never
+	 * written by the CPU again while bound.
+	 *
+	 * Only firmware that qualifies a cache teardown accepts the flag
+	 * (T8152/module 1134: the PTEs are downgraded to uncached before unmap).
+	 * Elsewhere the bind fails with EOPNOTSUPP.
+	 */
+	DRM_ASAHI_BIND_CACHED = (1L << 5),
 };
 
 /**

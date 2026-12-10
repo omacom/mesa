@@ -258,6 +258,11 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                    (uint64_t)ops[i].offset, ops[i].flags, ret);
    }
    if (ret) {
+      if (dev->quiet_vm_bind_errors &&
+          (saved_errno == EOPNOTSUPP || saved_errno == EINVAL)) {
+         errno = saved_errno;
+         return ret;
+      }
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
               strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
       for (uint32_t i = 0; i < count; ++i) {
@@ -476,6 +481,9 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY)) {
       bind |= DRM_ASAHI_BIND_WRITE;
+   }
+   if (flags & AGX_BO_CACHED) {
+      bind |= DRM_ASAHI_BIND_CACHED;
    }
 
    ret = agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0, bind);
