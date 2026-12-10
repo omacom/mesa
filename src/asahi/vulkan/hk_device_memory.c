@@ -212,6 +212,12 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+      /* The cached weights type refuses external handles at allocate time;
+       * advertising it here would send device-local-first allocators into
+       * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
+      if (pdev->cached_weights_type < pdev->mem_type_count &&
+          t == pdev->cached_weights_type)
+         continue;
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -487,6 +493,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    const unsigned flags = hk_memory_type_flags(type, handle_types);
 
+   /* The cached DEVICE_LOCAL type binds with DRM_ASAHI_BIND_CACHED: its
+    * pages may live in the GPU-side cache where CPU stores do not snoop.
+    * External handles let another client CPU-write them, so they are
+    * refused on this type. */
+   const bool cached_binds =
+      pdev->cached_weights_type < pdev->mem_type_count &&
+      pAllocateInfo->memoryTypeIndex == pdev->cached_weights_type;
+   if (cached_binds && handle_types)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "cached DEVICE_LOCAL memory is not exportable");
+
    uint32_t alignment = 16384; /* Apple page size */
 
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
@@ -605,6 +622,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
+      if (cached_binds)
+         flags |= AGX_BO_CACHED;
 
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =
@@ -633,7 +652,6 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
             kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
       }
-
       if (capture_replay && !mem_rejected) {
          /* Capture/replay memory has one address, in the capture/replay
           * region and the captured one on replay. Buffers and images bound
@@ -845,6 +863,11 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    const VkDeviceSize offset = pMemoryMapInfo->offset;
    const VkDeviceSize size = vk_device_memory_range(
       &mem->vk, pMemoryMapInfo->offset, pMemoryMapInfo->size);
+
+   /* A CPU store on a cached mapping never reaches the GPU-side cache. */
+   if (mem->bo && (mem->bo->flags & AGX_BO_CACHED))
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "cached DEVICE_LOCAL memory is not host visible");
 
    void *fixed_addr = NULL;
    if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
