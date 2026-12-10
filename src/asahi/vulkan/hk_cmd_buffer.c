@@ -313,6 +313,29 @@ hk_device_patch_alias_sites(struct hk_device *dev)
    return patched;
 }
 
+unsigned
+hk_device_patch_linear_image_sites(struct hk_device *dev)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   if (!list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
+                               &dev->host_alias.cmd_buffers, alias_link) {
+         if (!cmd->linear_img_deferred_ro_tex)
+            continue;
+         hk_cmd_buffer_patch_alias_sites(cmd);
+         list_del(&cmd->alias_link);
+         /* After the words: a reset that sees 0 may release them. */
+         p_atomic_set(&cmd->alias_registered, 0);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
 void
 hk_device_alias_began(struct hk_device *dev, enum hk_alias_cause cause)
 {
@@ -2212,6 +2235,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       (src_kinds & HK_SYNC_XFER) &&
       (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
       hk_sync_xfer_pending(&cmd->sync);
+   /* On wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419,
+    * agx_chip_cdm_wide_visibility()), deferring flushes past same-layout image
+    * barriers or retired command-buffer transfers tripped GPU firmware
+    * recovery on compute sync workloads; keep the conservative pre-narrowing
+    * barrier checks there while keeping the refinements on HAL200 / HAL300. */
+   const bool wide_vis_cdm = agx_chip_cdm_wide_visibility(dev->dev.chip);
+   const bool xfer_blocks_weak =
+      wide_vis_cdm ? hk_sync_xfer_pending(&cmd->sync)
+                   : ((cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx);
    const bool pure_ssbo_weak =
       agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
@@ -2219,9 +2251,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       !cmd->state.cs.cdm_stream_has_images &&
       !cmd->copy_pending.batch.count &&
       (!cs || !cs->imm_writes.size) &&
-      (!cs || !cs->has_unflushed_xfer_write) &&
-      !xfer_forgets_to_gfx &&
-      hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo, !init);
+      !xfer_blocks_weak &&
+      hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
+                                              !init && !wide_vis_cdm);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak;
    const bool weak_scope_ok =

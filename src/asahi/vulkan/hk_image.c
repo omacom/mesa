@@ -2082,14 +2082,14 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       }
    }
 
-   if ((pCreateInfo->usage &
+   if (((image->vk.usage | image->vk.stencil_usage) &
         (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
        (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
         (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
          image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
       if (p_atomic_xchg(&dev->had_linear_shader_image, 1) == 0 &&
           dev->host_alias.dynamic)
-         hk_device_patch_alias_sites(dev);
+         hk_device_patch_linear_image_sites(dev);
    }
 
    *pImage = hk_image_to_handle(image);

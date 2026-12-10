@@ -706,6 +706,11 @@ hk_cdm_caches_pending(const struct hk_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 
+/* Writes the patch sites only of executable command buffers that deferred an
+ * SSBO visibility flush across a read-only optimal texture dispatch
+ * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
+unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
+
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,

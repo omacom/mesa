@@ -2156,8 +2156,16 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
 
    /* Optimal 1D/2D/3D/Cube texture reads cannot legally observe bytes written
     * via a VkBuffer SSBO store; only linear shader images can share memory
-    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF. */
+    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF.
+    *
+    * On wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419,
+    * agx_chip_cdm_wide_visibility()), keep the wide-visibility flush before
+    * any texture/image consumer so the firmware never sees an un-flushed
+    * cross-unit transition. */
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_cdm_wide_visibility(dev->dev.chip))
+      return true;
+
    if (p_atomic_read(&dev->had_linear_shader_image))
       return true;
 
