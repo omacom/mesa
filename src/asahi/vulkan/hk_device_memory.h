@@ -50,6 +50,18 @@ struct hk_device_memory {
     * lifetime (hk_device_alias_get()). */
    bool alias_fd;
 
+   /* True on any opaque-fd or dma-buf import (used by image aliasing checks
+    * even when fd_alias_tracked defers HK_ALIAS_CAUSE_FD). */
+   bool is_fd_import;
+
+   /* An fd/dma-buf import tracked dynamically in dev->sparse_alias under
+    * hk_disjoint_fd_imports. */
+   bool fd_alias_tracked;
+
+   /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
+    * binding has been counted in its BO's direct_bind_count. */
+   bool sparse_direct_bind_counted;
+
    /* Atomic flags tracking whether an image or buffer has ever been bound to
     * this memory object. Used by exact-alias dependency tracking so optimal
     * placed images in image-only heaps do not force HK_SYNC_GFX_MEM. */

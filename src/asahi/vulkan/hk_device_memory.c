@@ -383,9 +383,14 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    simple_mtx_lock(&dev->host_alias.lock);
    const int began = hk_host_imports_add(&dev->host_alias.imports, &import);
    bool first = false;
+   bool fd_first = false;
    if (began > 0) {
       p_atomic_add(&dev->va_alias_resources, (int32_t)began);
       first = hk_device_alias_add(dev, (uint32_t)began);
+   }
+   if (began >= 0 && dev->sparse_alias.initialized) {
+      fd_first = hk_sparse_alias_set_host_imports_active(
+         dev, dev->host_alias.imports.count > 0);
    }
    simple_mtx_unlock(&dev->host_alias.lock);
    const uint32_t ext_count = import.extent_count;
@@ -396,6 +401,8 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    mem->host_alias_tracked = true;
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_IMPORT);
+   if (fd_first)
+      hk_device_alias_began(dev, HK_ALIAS_CAUSE_FD);
 
    if (dev->host_alias.trace)
       fprintf(stderr, "M5_HOST_ALIAS import %p+%#" PRIx64 " writes=%u maps=%u "
@@ -416,6 +423,10 @@ hk_host_import_untrack(struct hk_device *dev, struct hk_device_memory *mem)
    if (stopped > 0) {
       p_atomic_add(&dev->va_alias_resources, -(int32_t)stopped);
       hk_device_alias_put(dev, stopped);
+   }
+   if (dev->sparse_alias.initialized) {
+      (void)hk_sparse_alias_set_host_imports_active(
+         dev, dev->host_alias.imports.count > 0);
    }
    simple_mtx_unlock(&dev->host_alias.lock);
    mem->host_alias_tracked = false;
@@ -549,7 +560,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          goto fail_alloc;
       }
       assert(!(flags & ~mem->bo->flags));
-      mem->alias_import = true;
+      mem->is_fd_import = true;
+      const struct hk_instance *instance = hk_physical_device_instance(pdev);
+      if (dev->host_alias.dynamic && dev->sparse_alias.initialized &&
+          instance->drirc.misc.disjoint_fd_imports)
+         mem->fd_alias_tracked = true;
+      else
+         mem->alias_import = true;
    } else if (host_info && host_info->handleType) {
       /* The pointer and the size are multiples of
        * minImportedHostPointerAlignment (VUID-VkImportMemoryHostPointerInfoEXT-
@@ -703,8 +720,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * the memory-scoped flush that ends every command; brought back into this
     * device it is an import, which counts here. */
    if (fd_info && fd_info->handleType) {
-      mem->alias_fd = true;
-      hk_device_alias_get(dev, 1, HK_ALIAS_CAUSE_FD);
+      if (mem->fd_alias_tracked) {
+         hk_sparse_alias_fd_import_add(dev, mem);
+      } else {
+         mem->alias_fd = true;
+         hk_device_alias_get(dev, 1, HK_ALIAS_CAUSE_FD);
+      }
    }
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
@@ -822,8 +843,14 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    /* No work that may still run reaches this memory any more. */
    hk_host_import_untrack(dev, mem);
-   if (mem->alias_fd)
-      hk_device_alias_put(dev, 1);
+   if (mem->fd_alias_tracked) {
+      hk_sparse_alias_fd_import_remove(dev, mem);
+   } else {
+      if (mem->alias_fd)
+         hk_device_alias_put(dev, 1);
+      if (p_atomic_read(&dev->sparse_alias.active_objects))
+         hk_sparse_alias_memory_free(dev, mem);
+   }
 
    agx_bo_unreference(&dev->dev, mem->bo);
 

@@ -1135,6 +1135,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
+   hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
    dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
       (pdev->dev.debug & AGX_DBG_HKTRACE);
@@ -1519,6 +1520,7 @@ fail_dev:
 fail_fd:
    close(dev->dev.fd);
 fail_init:
+   hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -1619,6 +1621,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
+   hk_sparse_alias_fini(&dev->sparse_alias);
    hk_host_imports_fini(&dev->host_alias.imports);
    simple_mtx_destroy(&dev->host_alias.lock);
    simple_mtx_destroy(&dev->host_alias.cmd_lock);

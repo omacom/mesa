@@ -44,6 +44,14 @@ def declare_options():
           "through no host import, so on the M5 the extension does not keep "
           "compute barriers from skipping the write-back to memory",
           c_name="host_memory_import_read_only"),
+        B("hk_disjoint_fd_imports", False,
+          "Assume distinct imported opaque-fd and dma-buf GEM objects back "
+          "disjoint physical pages on VA-tagged cache chips (G17P / M5). "
+          "Borealis still dynamically escalates to memory-scoped compute "
+          "barriers on duplicate GEM handle imports, coexistence with "
+          "VK_EXT_external_memory_host imports, sparse-to-direct mixed "
+          "bindings, or multi-VA sparse double-mapping of the same BO page",
+          c_name="disjoint_fd_imports"),
         B("hk_d3d_nearest_mip", False,
           "Round a nearest mip selection halfway between levels up, as "
           "Direct3D does, rather than down, as Vulkan does",

@@ -1124,6 +1124,11 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 {
    VK_FROM_HANDLE(hk_buffer, buffer, bind->buffer);
 
+   bool deferred_alias_drop = false;
+   if (buffer->sparse_alias_tracked) {
+      hk_sparse_alias_bind_buffer(device, buffer, bind, &deferred_alias_drop);
+   }
+
    struct hk_bind_builder b =
       hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL);
 
@@ -1137,7 +1142,17 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
                   bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
    }
 
-   return hk_bind_builder_finish(&b);
+   VkResult result = hk_bind_builder_finish(&b);
+
+   if (buffer->sparse_alias_tracked) {
+      if (result == VK_SUCCESS) {
+         if (deferred_alias_drop)
+            hk_sparse_alias_commit_drop(device);
+      } else {
+         hk_sparse_alias_mark_overflow(device);
+      }
+   }
+   return result;
 }
 
 static VkResult

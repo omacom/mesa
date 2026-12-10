@@ -4941,7 +4941,7 @@ hk_image_has_external_va(const struct hk_image *image)
       return true;
    for (unsigned p = 0; p < image->plane_count; ++p) {
       const struct hk_device_memory *mem = image->planes[p].mem;
-      if (!mem || mem->alias_import || mem->alias_fd ||
+      if (!mem || mem->alias_import || mem->alias_fd || mem->is_fd_import ||
           mem->vk.export_handle_types != 0)
          return true;
    }
@@ -4962,7 +4962,7 @@ hk_image_mem_may_alias_buffer(const struct hk_image *image)
       return false;
    for (unsigned p = 0; p < image->plane_count; ++p) {
       const struct hk_device_memory *mem = image->planes[p].mem;
-      if (!mem || mem->alias_import || mem->alias_fd ||
+      if (!mem || mem->alias_import || mem->alias_fd || mem->is_fd_import ||
           mem->vk.export_handle_types != 0 ||
           p_atomic_read(&mem->has_buffer_binding))
          return true;

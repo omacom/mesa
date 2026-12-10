@@ -585,11 +585,17 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    /* Bound memory is reached through this buffer's own address as well as
     * the memory's, or other resources' (hk_cdm_alias_scope()). It counts
     * before memory can be bound to it. */
-   if (buffer->va)
-      hk_device_va_alias_get(dev, (buffer->vk.create_flags &
-                                   VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
-                                     ? HK_ALIAS_CAUSE_SPARSE
-                                     : HK_ALIAS_CAUSE_CAPTURE_REPLAY);
+   if (buffer->va) {
+      if (dev->host_alias.dynamic && hk_buffer_single_va_sparse(dev, buffer)) {
+         buffer->sparse_alias_tracked = true;
+         p_atomic_inc(&dev->sparse_alias.active_objects);
+      } else {
+         hk_device_va_alias_get(dev, (buffer->vk.create_flags &
+                                      VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+                                        ? HK_ALIAS_CAUSE_SPARSE
+                                        : HK_ALIAS_CAUSE_CAPTURE_REPLAY);
+      }
+   }
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
@@ -659,7 +665,12 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
-      hk_device_va_alias_put(dev);
+      if (buffer->sparse_alias_tracked) {
+         hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
+         p_atomic_dec(&dev->sparse_alias.active_objects);
+      } else {
+         hk_device_va_alias_put(dev);
+      }
    }
    hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
 
@@ -801,6 +812,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          if (ret)
             return VK_ERROR_UNKNOWN;
       } else {
+         VK_FROM_HANDLE(hk_device, dev, device);
          assert(buffer->vk.device_address == 0);
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
@@ -809,6 +821,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
             buffer->storage_backing_handle = mem->bo->handle;
             buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
          }
+         if (p_atomic_read(&dev->sparse_alias.active_objects))
+            hk_sparse_alias_note_direct_bind(dev, mem);
       }
 
       VK_FROM_HANDLE(hk_device, dev, device);
@@ -880,5 +894,7 @@ hk_buffer_address_sparse_ro(const struct hk_buffer *buffer, uint64_t offset)
    /* Sparse resident buffers read through the read-only shadow mapping so
     * non-resident pages return zeroes. */
    assert(buffer->va != NULL);
+   if (hk_buffer_single_va_sparse(dev, buffer))
+      return vk_buffer_address(&buffer->vk, offset);
    return agx_rw_addr_to_ro(&dev->dev, vk_buffer_address(&buffer->vk, offset));
 }

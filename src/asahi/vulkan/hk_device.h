@@ -27,6 +27,7 @@
 #include "hk_descriptor_table.h"
 #include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
+#include "hk_sparse_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
 #include "hk_m5_rt.h"
@@ -202,6 +203,9 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Exact per-page sparse-buffer and disjoint fd-import VA-alias tracker
+    * (lock order: host_alias.lock -> sparse_alias.lock). */
+   struct hk_sparse_alias sparse_alias;
    /* Monotonic generation counter bumped on vkEndCommandBuffer and when a
     * command buffer's alias/sparse patch sites are rewritten; validates
     * per-queue cached packed compute submissions by (pointer, pack_gen). */

@@ -2454,6 +2454,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
       }
+      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
+         hk_sparse_alias_note_direct_bind(dev, mem);
+      }
    }
 
    return true;

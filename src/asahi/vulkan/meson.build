@@ -48,6 +48,8 @@ hk_files = files(
   'hk_memory_budget.h',
   'hk_host_alias.c',
   'hk_host_alias.h',
+  'hk_sparse_alias.c',
+  'hk_sparse_alias.h',
   'hk_event.c',
   'hk_event.h',
   'hk_format.c',
@@ -1107,6 +1109,14 @@ if with_tests
   )
   test('hk_sparse_alias', executable('hk_sparse_alias_test',
     files('tests/test-hk-sparse-alias.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=__vk_errorf']),
+    suite : ['asahi'])
+  test('hk_sparse_alias_live', executable('hk_sparse_alias_live_test',
+    files('tests/test-hk-sparse-alias-live.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
