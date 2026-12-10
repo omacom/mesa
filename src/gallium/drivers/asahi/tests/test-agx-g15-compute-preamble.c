@@ -7,12 +7,15 @@
  * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH (agx_dev_native_compute_preamble /
  * agx_dev_native_graphics_preamble / agx_dev_g15_spill_launch), while keeping
  * legacy G15 launches without preambles unchanged. */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/lib/agx_g17p_draw_state_upload.h"
@@ -20,10 +23,14 @@
 #include "asahi/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "asahi/lib/agx_vdm_state_core.h"
 #include "compiler/nir/nir_builder.h"
+#include "drm-uapi/asahi_drm.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "frontend/winsys_handle.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/driconf.h"
+#include "util/format/u_format.h"
 #include "util/hash_table.h"
 #include "util/u_inlines.h"
 #include "util/xmlconfig.h"
@@ -37,6 +44,66 @@
          exit(1);                                                              \
       }                                                                        \
    } while (0)
+
+/* Observe submitted DRM_IOCTL_ASAHI_SUBMIT render packets across agx_flush(). */
+static uint64_t test_submits_ok = 0;
+static uint64_t test_submits_err = 0;
+static uint64_t test_render_cmds = 0;
+static uint32_t test_last_render_layers = 0;
+static uint64_t test_last_render_depth_comp = 0;
+static uint64_t test_last_render_stencil_comp = 0;
+
+int
+drmIoctl(int fd, unsigned long request, void *arg)
+{
+   int ret;
+   do {
+      ret = ioctl(fd, request, arg);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+
+   if (request == DRM_IOCTL_ASAHI_SUBMIT && arg) {
+      if (ret == 0) {
+         test_submits_ok++;
+         const struct drm_asahi_submit *sub = arg;
+         const uint8_t *cmdbuf = (const void *)(uintptr_t)sub->cmdbuf;
+         size_t cur = 0;
+         while (cur + sizeof(struct drm_asahi_cmd_header) <= sub->cmdbuf_size) {
+            const struct drm_asahi_cmd_header *hdr =
+               (const void *)(cmdbuf + cur);
+            const size_t step = sizeof(*hdr) + hdr->size;
+            if (step > sub->cmdbuf_size - cur)
+               break;
+            if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER) {
+               struct drm_asahi_cmd_render r = {0};
+               memcpy(&r, hdr + 1, MIN2(sizeof(r), hdr->size));
+               test_render_cmds++;
+               test_last_render_layers = r.layers;
+               test_last_render_depth_comp = r.depth.comp_base;
+               test_last_render_stencil_comp = r.stencil.comp_base;
+            }
+            cur += step;
+         }
+      } else {
+         test_submits_err++;
+      }
+   }
+   return ret;
+}
+
+static int test_prime_fd = -1;
+static uint32_t test_prime_handle = 0;
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd;
+   if (prime_fd >= 0 && prime_fd == test_prime_fd && test_prime_handle) {
+      *handle = test_prime_handle;
+      return 0;
+   }
+   errno = ENOENT;
+   return -1;
+}
 
 static nir_shader *
 build_ubo_ssbo_cs(void)
@@ -519,6 +586,198 @@ main(void)
                                 gfx_batch->vdm.current, large_fs, expect_spill);
 
    pctx->flush(pctx, NULL, 0);
+
+   /* Verify legacy G15 depth compression admission across 1x/2x/4x 2D and
+    * 1L/2L 2D-array Z32F/Z16 targets, submitting a real render for each Z32F
+    * shape through the drm-shim ZLS gate. */
+   CHECK(agx_dev_g15_legacy_zls_compression_restricted(dev) == !expect_spill);
+   pctx->bind_fs_state(pctx, fs_cso);
+   const struct {
+      enum pipe_texture_target target;
+      enum pipe_format format;
+      unsigned samples;
+      unsigned layers;
+   } depth_cases[] = {
+      {PIPE_TEXTURE_2D, PIPE_FORMAT_Z32_FLOAT, 1, 1},
+      {PIPE_TEXTURE_2D, PIPE_FORMAT_Z16_UNORM, 1, 1},
+      {PIPE_TEXTURE_2D, PIPE_FORMAT_Z32_FLOAT, 2, 1},
+      {PIPE_TEXTURE_2D, PIPE_FORMAT_Z32_FLOAT, 4, 1},
+      {PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_Z32_FLOAT, 1, 1},
+      {PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_Z32_FLOAT, 1, 2},
+      {PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_Z16_UNORM, 1, 2},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(depth_cases); ++i) {
+      struct pipe_resource dt = {
+         .target = depth_cases[i].target,
+         .format = depth_cases[i].format,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 1,
+         .array_size = depth_cases[i].layers,
+         .nr_samples = depth_cases[i].samples,
+         .nr_storage_samples = depth_cases[i].samples,
+         .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *dr = screen->resource_create(screen, &dt);
+      CHECK(dr);
+      const bool single_1x =
+         depth_cases[i].samples <= 1 && depth_cases[i].layers <= 1;
+      CHECK(agx_resource(dr)->layout.compressed == (single_1x || expect_spill));
+
+      if (depth_cases[i].format == PIPE_FORMAT_Z32_FLOAT) {
+         struct pipe_framebuffer_state zfb = {
+            .width = 64,
+            .height = 64,
+            .layers = depth_cases[i].layers,
+            .samples = depth_cases[i].samples,
+            .zsbuf = {
+               .texture = dr,
+               .format = PIPE_FORMAT_Z32_FLOAT,
+               .first_layer = 0,
+               .last_layer = depth_cases[i].layers - 1,
+            },
+         };
+         const uint64_t submits_before = test_submits_ok;
+         const uint64_t errors_before = test_submits_err;
+         const uint64_t renders_before = test_render_cmds;
+         pctx->set_framebuffer_state(pctx, &zfb);
+         const union pipe_color_union zero_col = {0};
+         pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+         pctx->flush(pctx, NULL, 0);
+         CHECK(test_submits_ok > submits_before &&
+               test_submits_err == errors_before);
+         CHECK(test_render_cmds > renders_before);
+         CHECK(test_last_render_layers == depth_cases[i].layers);
+         CHECK((test_last_render_depth_comp != 0) ==
+               (single_1x || expect_spill));
+         CHECK(test_last_render_stencil_comp == 0);
+      }
+      pipe_resource_reference(&dr, NULL);
+   }
+
+   /* Binding a 1-layer compressed Z32F attachment alongside a 2-layer colour
+    * attachment must pre-decompress depth on legacy G15 so layers=2 submits
+    * cleanly with depth.comp_base == 0. */
+   struct pipe_resource z1_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource c2_templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 2,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *z1 = screen->resource_create(screen, &z1_templ);
+   struct pipe_resource *c2 = screen->resource_create(screen, &c2_templ);
+   CHECK(z1 && c2 && agx_resource(z1)->layout.compressed);
+   struct pipe_framebuffer_state mixed_fb = {
+      .width = 64,
+      .height = 64,
+      .nr_cbufs = 1,
+      .cbufs[0] = {
+         .texture = c2,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .first_layer = 0,
+         .last_layer = 1,
+      },
+      .zsbuf = {
+         .texture = z1,
+         .format = PIPE_FORMAT_Z32_FLOAT,
+         .first_layer = 0,
+         .last_layer = 0,
+      },
+   };
+   const uint64_t mix_submits = test_submits_ok;
+   const uint64_t mix_errors = test_submits_err;
+   const uint64_t mix_renders = test_render_cmds;
+   pctx->set_framebuffer_state(pctx, &mixed_fb);
+   CHECK(agx_resource(z1)->layout.compressed == expect_spill);
+   pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(test_submits_ok > mix_submits && test_submits_err == mix_errors);
+   CHECK(test_render_cmds > mix_renders && test_last_render_layers == 2);
+   CHECK((test_last_render_depth_comp != 0) == expect_spill);
+   struct pipe_framebuffer_state empty_fb = {0};
+   pctx->set_framebuffer_state(pctx, &empty_fb);
+   pipe_resource_reference(&c2, NULL);
+   pipe_resource_reference(&z1, NULL);
+
+   /* On legacy G15, GPU_TILED_COMPRESSED dma-buf imports bound for
+    * depth/stencil reject stencil and layered or multisampled depth, while
+    * single-sample, single-layer depth and sample-only imports stay
+    * compressed; 27.2 G15 stays unchanged. */
+   FILE *tmp = tmpfile();
+   CHECK(tmp);
+   int prime_fd = fileno(tmp);
+   CHECK(ftruncate(prime_fd, 65536) == 0);
+   const enum pipe_format import_fmts[] = {
+      PIPE_FORMAT_S8_UINT,
+      PIPE_FORMAT_Z32_FLOAT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(import_fmts); ++i) {
+      const unsigned stride = util_format_get_stride(import_fmts[i], 64);
+      struct drm_asahi_gem_create gem_ds = {.size = 65536};
+      CHECK(!drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gem_ds));
+      test_prime_fd = prime_fd;
+      test_prime_handle = gem_ds.handle;
+      struct winsys_handle wh = {
+         .type = WINSYS_HANDLE_TYPE_FD,
+         .handle = (unsigned)prime_fd,
+         .stride = stride,
+         .modifier = DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      };
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = import_fmts[i],
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *ds_imp =
+         screen->resource_from_handle(screen, &templ, &wh, 0);
+      if (expect_spill || import_fmts[i] == PIPE_FORMAT_Z32_FLOAT) {
+         CHECK(ds_imp && agx_resource(ds_imp)->layout.compressed);
+         pipe_resource_reference(&ds_imp, NULL);
+      } else {
+         CHECK(!ds_imp);
+         struct drm_gem_close close_req = {.handle = gem_ds.handle};
+         drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_req);
+      }
+
+      if (!expect_spill && import_fmts[i] == PIPE_FORMAT_Z32_FLOAT) {
+         struct pipe_resource layered = templ, msaa = templ;
+         layered.target = PIPE_TEXTURE_2D_ARRAY;
+         layered.array_size = 2;
+         msaa.nr_samples = msaa.nr_storage_samples = 4;
+         CHECK(!screen->resource_from_handle(screen, &layered, &wh, 0));
+         CHECK(!screen->resource_from_handle(screen, &msaa, &wh, 0));
+      }
+
+      struct drm_asahi_gem_create gem_s = {.size = 65536};
+      CHECK(!drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gem_s));
+      test_prime_handle = gem_s.handle;
+      templ.bind = PIPE_BIND_SAMPLER_VIEW;
+      struct pipe_resource *sampled =
+         screen->resource_from_handle(screen, &templ, &wh, 0);
+      CHECK(sampled && agx_resource(sampled)->layout.compressed);
+      pipe_resource_reference(&sampled, NULL);
+      test_prime_fd = -1;
+      test_prime_handle = 0;
+   }
+   fclose(tmp);
+
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
    pctx->bind_rasterizer_state(pctx, NULL);

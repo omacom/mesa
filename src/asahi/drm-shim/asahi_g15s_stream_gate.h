@@ -36,6 +36,12 @@ struct asahi_g15s_gate_stats {
    unsigned links;
 };
 
+/* Legacy G15/M3 ZLS compression admission (g15/command.rs:517-522 and
+ * m3/m3_submit.rs:565-571): without DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH,
+ * compressed stencil and multisampled/layered compressed depth are refused. */
+bool asahi_g15_render_zls_validate(const struct drm_asahi_cmd_render *render,
+                                   uint64_t features);
+
 /* Kernel payload rules for one command. features is the advertised feature
  * word; size is header.size. Returns false and prints the reason on
  * refusal. */

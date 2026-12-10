@@ -46,4 +46,25 @@ if with_tests
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_g15_zls_gate_test = executable(
+    'asahi-g15-zls-gate', 'test-g15-zls-gate.c',
+    include_directories : [inc_include],
+    dependencies : [dep_libdrm],
+  )
+  foreach chip : ['g15g', 'g15s', 'g15c']
+    foreach mode : ['legacy', '27_2']
+      test(
+        'asahi-' + chip + '-zls-gate-' + mode, prog_python,
+        args : [files('../../gallium/drivers/asahi/tests/run-shim.py'),
+                libasahi_noop_drm_shim, asahi_g15_zls_gate_test],
+        env : ['ASAHI_SHIM_CHIP=' + chip,
+               (chip == 'g15g' ? 'ASAHI_SHIM_G15G_TI_SPILL_LAUNCH='
+                               : 'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=') +
+               (mode == '27_2' ? '1' : '0'),
+               'ASAHI_TEST_EXPECT_FULL_ZLS=' + (mode == '27_2' ? '1' : '0')],
+        suite : ['asahi'],
+      )
+    endforeach
+  endforeach
 endif

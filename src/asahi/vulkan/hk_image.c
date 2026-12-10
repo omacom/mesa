@@ -1483,7 +1483,7 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                                          dev->params.features) ||
       m5_storage ||
       hk_hal200_compression_eligible(dev->chip, dev->params.chip_id, plane,
-                                     info) ||
+                                     info, dev->params.features) ||
       g17p_shared ||
       hk_m5_color_compression_eligible(dev->chip, plane, info) ||
       hk_m5_depth_compression_eligible(dev->chip, plane, info);
