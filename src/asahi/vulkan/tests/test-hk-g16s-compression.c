@@ -13,7 +13,7 @@
 static bool
 g16s_eligible(enum agx_chip chip, unsigned plane, const VkImageCreateInfo *info)
 {
-   return hk_hal200_compression_eligible(chip, 0x6040, plane, info);
+   return hk_hal200_compression_eligible(chip, 0x6040, plane, info, 0);
 }
 
 static unsigned checks;
@@ -762,13 +762,13 @@ static bool
 m4_max_eligible(enum agx_chip chip, unsigned plane,
                 const VkImageCreateInfo *info)
 {
-   return hk_hal200_compression_eligible(chip, 0x6041, plane, info);
+   return hk_hal200_compression_eligible(chip, 0x6041, plane, info, 0);
 }
 
 static bool
 neo_eligible(enum agx_chip chip, unsigned plane, const VkImageCreateInfo *info)
 {
-   return hk_hal200_compression_eligible(chip, 0x8140, plane, info);
+   return hk_hal200_compression_eligible(chip, 0x8140, plane, info, 0);
 }
 
 static bool (*volatile runtime_m4_max)(enum agx_chip, unsigned,
@@ -839,19 +839,23 @@ check_m4_max(void)
    d.arrayLayers = 4;
    CHECK(M4_MAX(d) && NEO(d));
 
-   /* Native AGX3B / Gen9 (G15*, G16G, G17P) compress colour and 1x/2x/4x
-    * depth; AGX2, M5 HAL300 (Gen10), and G18G stay out of the Gen9 policy. */
+   /* Native AGX3B / Gen9 (G15*, G16G, G17P) compress colour and 1x depth;
+    * 2x/4x MSAA depth compresses on G16G/G17P and on 27.2 G15
+    * (COMPUTE_TI_SPILL_LAUNCH), while legacy G15 keeps MSAA depth plain. */
+   const uint64_t g15_full_zls = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    CHECK(!runtime_m4_max(AGX_CHIP_G14G, 0, &c));
    d = image(VK_FORMAT_D32_SFLOAT, 1920, 1080, 1, ds);
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d, 0));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d, 0));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d, 0));
    d.samples = VK_SAMPLE_COUNT_2_BIT;
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d, 0));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d, 0));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d, g15_full_zls));
    d.samples = VK_SAMPLE_COUNT_4_BIT;
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d, 0));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d, 0));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d, g15_full_zls));
 }
 
 static void

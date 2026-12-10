@@ -429,38 +429,57 @@ main(int argc, char **argv)
    const uint64_t bit = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    struct agx_device dev;
 
-   /* G15G: legacy firmware has no preamble; the spill-carrying launch
-    * turns both compute and graphics preambles on, whatever the HAL generation
-    * reports. */
+   /* G15G: legacy firmware has no preamble and restricts ZLS compression to
+    * single-sample, single-layer depth; the spill-carrying launch (27.2 / g16
+    * runtime) turns both preambles and full Gen9 ZLS compression on, whatever
+    * the HAL generation reports. */
    device(&dev, AGX_CHIP_G15G, 0, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(!agx_dev_g15_spill_launch(&dev) && !agx_dev_native_compute_preamble(&dev) &&
+   CHECK(!agx_dev_g15_spill_launch(&dev) &&
+         agx_dev_g15_legacy_zls_compression_restricted(&dev) &&
+         !agx_dev_native_compute_preamble(&dev) &&
          !agx_dev_native_graphics_preamble(&dev));
    device(&dev, AGX_CHIP_G15G, 0, DRM_ASAHI_GPU_HAL_200);
-   CHECK(!agx_dev_g15_spill_launch(&dev) && !agx_dev_native_compute_preamble(&dev) &&
+   CHECK(!agx_dev_g15_spill_launch(&dev) &&
+         agx_dev_g15_legacy_zls_compression_restricted(&dev) &&
+         !agx_dev_native_compute_preamble(&dev) &&
          !agx_dev_native_graphics_preamble(&dev));
    device(&dev, AGX_CHIP_G15G, bit, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(agx_dev_g15_spill_launch(&dev) && agx_dev_native_compute_preamble(&dev) &&
+   CHECK(agx_dev_g15_spill_launch(&dev) &&
+         !agx_dev_g15_legacy_zls_compression_restricted(&dev) &&
+         agx_dev_native_compute_preamble(&dev) &&
          agx_dev_native_graphics_preamble(&dev));
 
    /* The other G15 parts follow the same firmware fact. */
    device(&dev, AGX_CHIP_G15S, 0, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(!agx_dev_native_compute_preamble(&dev) &&
+   CHECK(agx_dev_g15_legacy_zls_compression_restricted(&dev) &&
+         !agx_dev_native_compute_preamble(&dev) &&
          !agx_dev_native_graphics_preamble(&dev));
    device(&dev, AGX_CHIP_G15S, bit, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(agx_dev_native_compute_preamble(&dev) &&
+   CHECK(!agx_dev_g15_legacy_zls_compression_restricted(&dev) &&
+         agx_dev_native_compute_preamble(&dev) &&
          agx_dev_native_graphics_preamble(&dev));
+   device(&dev, AGX_CHIP_G15C, 0, DRM_ASAHI_GPU_HAL_LEGACY);
+   CHECK(agx_dev_g15_legacy_zls_compression_restricted(&dev));
+   device(&dev, AGX_CHIP_G15C, bit, DRM_ASAHI_GPU_HAL_LEGACY);
+   CHECK(!agx_dev_g15_legacy_zls_compression_restricted(&dev));
 
-   /* Qualified chips keep their preamble without the bit; the bit means
-    * nothing off G15. */
+   /* Qualified chips keep their preamble and full Gen9 ZLS compression
+    * without the bit; the bit means nothing off G15. */
    device(&dev, AGX_CHIP_G16G, 0, DRM_ASAHI_GPU_HAL_200);
    CHECK(agx_dev_native_compute_preamble(&dev) &&
-         agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+         agx_dev_native_graphics_preamble(&dev) &&
+         !agx_dev_g15_spill_launch(&dev) &&
+         !agx_dev_g15_legacy_zls_compression_restricted(&dev));
    device(&dev, AGX_CHIP_G17P, bit, DRM_ASAHI_GPU_HAL_200);
    CHECK(agx_dev_native_compute_preamble(&dev) &&
-         agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+         agx_dev_native_graphics_preamble(&dev) &&
+         !agx_dev_g15_spill_launch(&dev) &&
+         !agx_dev_g15_legacy_zls_compression_restricted(&dev));
    device(&dev, AGX_CHIP_G14G, bit, DRM_ASAHI_GPU_HAL_LEGACY);
    CHECK(!agx_dev_native_compute_preamble(&dev) &&
-         !agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+         !agx_dev_native_graphics_preamble(&dev) &&
+         !agx_dev_g15_spill_launch(&dev) &&
+         !agx_dev_g15_legacy_zls_compression_restricted(&dev));
 
    /* Packers accept a constant program on every native AGX3B chip. */
    CHECK(agx_chip_supports_cprog(AGX_CHIP_G15G) &&

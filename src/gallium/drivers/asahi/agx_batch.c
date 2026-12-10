@@ -2220,6 +2220,27 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
       }
    }
 
+   /* Legacy G15 kernels reject compressed stencil and reject compressed depth
+    * whenever layers != 1 or samples != 1. Private attachments are
+    * pre-decompressed in agx_set_framebuffer_state() and unsupported
+    * compressed Z/S imports are rejected at import; fail closed here if an
+    * un-decompressable resource still reaches render submission (e.g. a
+    * single-layer depth import bound into a layered framebuffer). */
+   if (render && !batch->native_rejected &&
+       agx_dev_g15_legacy_zls_compression_restricted(dev) &&
+       (render->stencil.comp_base || render->stencil.comp_stride ||
+        (render->depth.comp_base &&
+         (render->layers != 1 || render->samples != 1)))) {
+      mesa_loge("aurora: dropping render batch %u with unsupported legacy G15 "
+                "compressed ZLS (layers=%u samples=%u depth_comp=%#llx "
+                "stencil_comp=%#llx/%#x)",
+                agx_batch_idx(batch), render->layers, render->samples,
+                (unsigned long long)render->depth.comp_base,
+                (unsigned long long)render->stencil.comp_base,
+                render->stencil.comp_stride);
+      batch->native_rejected = true;
+   }
+
    if (batch->native_rejected) {
       batch_debug(batch, "DROP");
       mesa_loge("aurora: dropping work: batch %u used state with no proven "

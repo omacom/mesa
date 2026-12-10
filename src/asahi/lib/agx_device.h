@@ -738,6 +738,20 @@ agx_dev_g15_spill_launch(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
 }
 
+/* Legacy G15 kernels (g15 on M3 Pro/Max and m3 on M3 base, running RTKit
+ * 2419 / 14.x firmware — native G15 without
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) reject compressed stencil
+ * (stencil.comp_base/comp_stride != 0) and reject compressed depth whenever
+ * layers != 1 or samples != 1 (EOPNOTSUPP / ENOTSUPP), admitting only
+ * single-sample, single-layer compressed depth. G15 on 27.2 firmware (the g16
+ * runtime, which reports COMPUTE_TI_SPILL_LAUNCH) and all other native AGX3B
+ * chips (G16G, G17P) accept all Gen9 ZLS compression layouts. */
+static inline bool
+agx_dev_g15_legacy_zls_compression_restricted(const struct agx_device *dev)
+{
+   return agx_chip_native_g15(dev->chip) && !agx_dev_g15_spill_launch(dev);
+}
+
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
  * firmware takes the spill-carrying compute launch. */

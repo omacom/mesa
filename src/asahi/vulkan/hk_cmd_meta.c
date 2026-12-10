@@ -2303,7 +2303,8 @@ hk_meta_copy_get_image_properties(struct hk_image *img, struct hk_device *dev,
    const bool aspect_views =
       g17p && hk_split_depth_stencil(img->vk.format) &&
       (img->vk.samples == VK_SAMPLE_COUNT_1_BIT ||
-       msaa_depth_stencil_aspect_views || img->planes[0].layout.compressed);
+       msaa_depth_stencil_aspect_views || img->planes[0].layout.compressed ||
+       agx_dev_g15_legacy_zls_compression_restricted(&dev->dev));
    /* Keep the existing multisample render-target formats: G17P's native
     * multisample tile path does not support these integer aliases yet. */
    g17p &= img->vk.samples == VK_SAMPLE_COUNT_1_BIT;

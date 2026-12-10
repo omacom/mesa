@@ -28,6 +28,7 @@ static unsigned precomp_dispatches;
 static unsigned agx2_compute_dispatches;
 static unsigned agx2_bind_gfx_calls;
 static unsigned vk_meta_copy_image_gfx_calls;
+static struct vk_meta_copy_image_properties last_copy_image_dst_props;
 static unsigned vk_meta_copy_buf2img_gfx_calls;
 static unsigned vk_meta_resolve_calls;
 static unsigned vk_meta_blit_calls;
@@ -144,7 +145,8 @@ __wrap_vk_meta_copy_image(struct vk_command_buffer *cmd,
    (void)meta;
    (void)info;
    (void)src_props;
-   (void)dst_props;
+   if (dst_props)
+      last_copy_image_dst_props = *dst_props;
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
       vk_meta_copy_image_gfx_calls++;
 }
@@ -337,6 +339,9 @@ init_cmd(struct hk_cmd_buffer *cmd, struct hk_cmd_pool *pool,
    cmd->vk.pool = &pool->vk;
    cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    cmd->vk.record_result = VK_SUCCESS;
+   cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations =
+      &cmd->state.gfx._dynamic_sl;
    list_inithead(&cmd->control_streams);
 }
 
@@ -1589,6 +1594,120 @@ test_copy_image_3d_dispatch(enum agx_chip chip)
    free(pdev);
 }
 
+static void
+test_g15_legacy_msaa_color_to_stencil_copy(bool full_zls)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = AGX_CHIP_G15S;
+   pdev->dev.params.features =
+      full_zls ? DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH : 0;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.framebufferColorSampleCounts = 1 | 2 | 4;
+   pdev->vk.properties.framebufferDepthSampleCounts = 1 | 2 | 4;
+   pdev->vk.properties.framebufferStencilSampleCounts = 1 | 2 | 4;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   VkDevice device = hk_device_to_handle(dev);
+
+   VkImageCreateInfo src_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8_UINT,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_4_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImageCreateInfo dst_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_4_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage src_handle = VK_NULL_HANDLE, dst_handle = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &src_info, NULL, &src_handle) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &dst_info, NULL, &dst_handle) == VK_SUCCESS);
+   struct hk_image *src = hk_image_from_handle(src_handle);
+   struct hk_image *dst = hk_image_from_handle(dst_handle);
+   assert(src->planes[0].layout.compressed);
+   assert(dst->planes[0].layout.compressed == full_zls);
+   assert(!dst->planes[1].layout.compressed);
+   src->planes[0].addr = 0x20000000ull;
+   dst->planes[0].addr = 0x30000000ull;
+   dst->planes[1].addr = 0x31000000ull;
+
+   VkImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .layerCount = 1,
+      },
+      .dstSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
+         .layerCount = 1,
+      },
+      .extent = { 64, 64, 1 },
+   };
+   VkCopyImageInfo2 copy_info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = src_handle,
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = dst_handle,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+
+   memset(&last_copy_image_dst_props, 0, sizeof(last_copy_image_dst_props));
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(vk_meta_copy_image_gfx_calls == 1);
+   assert(last_copy_image_dst_props.depth_stencil_aspect_views);
+   assert(last_copy_image_dst_props.stencil.view_format == VK_FORMAT_R8_UINT);
+   assert(last_copy_image_dst_props.stencil.component_mask == BITFIELD_BIT(0));
+
+   hk_DestroyImage(device, dst_handle, NULL);
+   hk_DestroyImage(device, src_handle, NULL);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -1612,6 +1731,8 @@ main(void)
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
    test_zero_init_compressed_transition(AGX_CHIP_G17S);
    test_copy_image_3d_dispatch(AGX_CHIP_G17P);
+   test_g15_legacy_msaa_color_to_stencil_copy(false);
+   test_g15_legacy_msaa_color_to_stencil_copy(true);
 
    return 0;
 }
