@@ -5,6 +5,12 @@
 
 #include <vector>
 #include "agx_test.h"
+extern "C" {
+#include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
+#include "agx_nir.h"
+#include "agx3_matrix_core.h"
+}
 
 #include <gtest/gtest.h>
 
@@ -820,4 +826,818 @@ TEST_F(Agx3bComputeOccupancySchedule, OccupancyCliffPressureSchedulePromotesTier
 
    EXPECT_LE(after_peak, 100);
    EXPECT_LT(after_peak, before_peak);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineLoadHoistRespectsRaStepClamp)
+{
+   /* Straight-line AGX3B compute block near the 128-half (832-thread) step
+    * with < AGX_ILP_M5_LOAD_HEADROOM (16 halves) left in the step. Without
+    * the RA-size occupancy step clamp on AGX3B, dynamic load hoisting grows
+    * across the 128-half occupancy cliff into a lower-occupancy tier. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 50; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32, 0xf,
+                         0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   for (agx_index h : held)
+      acc = agx_fadd(b, acc, h);
+   agx_unit_test(b, acc);
+
+   agx_validate(ctx, "before straight-line agx3b step clamp");
+   const int before = block_peak_halves(ctx, blk);
+   ASSERT_LE(before, 124);
+   ASSERT_GT(before, 108);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after straight-line agx3b step clamp");
+
+   const int after = block_peak_halves(ctx, blk);
+   EXPECT_LE(after, 124);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, SpillingComputeSkipsZeroGrowthLoadHoist)
+{
+   /* When an AGX3B compute shader already exceeds its dynamic register budget
+    * (ilp_dynamic_growth() == 0), agx_ilp_schedule() must not run a
+    * zero-growth load-hoisting pass that perturbs pressure-scheduled blocks
+    * and widens live ranges into extra spills. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *blk = agx_test_block(ctx);
+   agx_block_add_successor(entry, blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> peak_vals;
+   for (unsigned i = 0; i < 96; ++i)
+      peak_vals.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+   agx_index entry_acc = agx_mov_imm(b, 32, 0);
+   for (agx_index v : peak_vals)
+      entry_acc = agx_fadd(b, entry_acc, v);
+   agx_unit_test(b, entry_acc);
+
+   std::vector<agx_index> blk_live_in;
+   for (unsigned i = 0; i < 20; ++i)
+      blk_live_in.push_back(agx_mov_imm(b, 32, i + 1));
+
+   b->cursor = agx_after_block(blk);
+   /* Establish a local peak from live-ins at the top of blk, then compute a
+    * dependent index so the subsequent load chain sits in a lower-pressure
+    * tail where a zero-growth ilp_schedule_block() pass still hoists loads. */
+   agx_index idx = agx_mov_imm(b, 32, 0);
+   for (agx_index v : blk_live_in)
+      idx = agx_iadd(b, idx, v, 0);
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index off = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   agx_validate(ctx, "before spilling agx3b ilp");
+   ASSERT_GT(block_peak_halves(ctx, entry), 192);
+
+   std::vector<agx_instr *> before_order;
+   agx_foreach_instr_in_block(blk, I)
+      before_order.push_back(I);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after spilling agx3b ilp");
+
+   std::vector<agx_instr *> after_order;
+   agx_foreach_instr_in_block(blk, I)
+      after_order.push_back(I);
+   EXPECT_EQ(after_order, before_order);
+}
+
+static void
+build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
+{
+   b->shader->info.workgroup_size[0] = 32;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_def *base_addr = agx_test_load_preamble(b, 1, 64, 0);
+   nir_def *count = agx_test_load_preamble(b, 1, 32, 4);
+   nir_def *tid = nir_channel(b, nir_load_local_invocation_id(b), 0);
+
+   /* Keep nr_live non-rematable loads live through the loop plus 6 distinct
+    * non-minifloat 32-bit constants (hoisted across the loop by NIR/LICM) so
+    * the initial compile lands in 105..120 halves (960/896T), while remat_cap
+    * rematerializes the constants to reach <= 104 halves (1024T) with 0 spills
+    * and identical scoreboard drains/carriers. */
+   std::vector<nir_def *> live;
+   live.reserve(nr_live);
+   for (unsigned i = 0; i < nr_live; ++i) {
+      nir_def *off = nir_imul_imm(b, nir_iadd_imm(b, tid, i * 17), 4);
+      nir_def *ld =
+         nir_load_global(b, 1, 32, nir_iadd(b, base_addr, nir_u2u64(b, off)));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 4, 0);
+      live.push_back(ld);
+   }
+
+   nir_def *consts[6];
+   for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+      consts[k] = nir_imm_int(b, 0x3f800123u + k * 0x101u);
+
+   nir_variable *acc_var =
+      nir_local_variable_create(b->impl, glsl_float_type(), "acc");
+   nir_variable *iter_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+   nir_def *init_acc = nir_imm_float(b, 0.0f);
+   for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+      init_acc = nir_ffma(b, init_acc, consts[k], live[k]);
+   nir_store_var(b, acc_var, init_acc, 1);
+   nir_store_var(b, iter_var, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iter_var);
+      nir_push_if(b, nir_uge(b, i, count));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *acc = nir_load_var(b, acc_var);
+      if (with_tex) {
+         nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+         tex->op = nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1,
+                                           nir_vec2(b, tid, i));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(b, &tex->instr);
+         nir_def *s0 = nir_fadd(b, nir_channel(b, &tex->def, 0),
+                                nir_channel(b, &tex->def, 1));
+         nir_def *s1 = nir_fadd(b, nir_channel(b, &tex->def, 2),
+                                nir_channel(b, &tex->def, 3));
+         acc = nir_fadd(b, acc, nir_fadd(b, s0, s1));
+      } else {
+         nir_def *off = nir_imul_imm(b, nir_iadd(b, tid, i), 16);
+         nir_def *vec =
+            nir_load_global(b, 4, 32, nir_iadd(b, base_addr, nir_u2u64(b, off)));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(vec), 16, 0);
+         nir_intrinsic_set_access(nir_def_as_intrinsic(vec), ACCESS_NON_WRITEABLE);
+         nir_def *s0 = nir_fadd(b, nir_channel(b, vec, 0), nir_channel(b, vec, 1));
+         nir_def *s1 = nir_fadd(b, nir_channel(b, vec, 2), nir_channel(b, vec, 3));
+         acc = nir_fadd(b, acc, nir_fadd(b, s0, s1));
+      }
+      for (unsigned k = 0; k < live.size(); ++k)
+         acc = nir_ffma(b, acc, consts[k % ARRAY_SIZE(consts)], live[k]);
+      nir_store_var(b, acc_var, acc, 1);
+      nir_store_var(b, iter_var, nir_iadd_imm(b, i, 1), 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_def *res = nir_load_var(b, acc_var);
+   for (unsigned k = 0; k < live.size(); ++k)
+      res = nir_ffma(b, res, consts[k % ARRAY_SIZE(consts)], live[k]);
+
+   nir_def *dst =
+      nir_iadd(b, base_addr, nir_u2u64(b, nir_imul_imm(b, tid, 4)));
+   nir_intrinsic_instr *st = nir_store_global(b, res, dst);
+   nir_intrinsic_set_align(st, 4, 0);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
+{
+   /* Non-spilling AGX3B compute shaders that land within 16 halves of the next
+    * occupancy tier retry under remat_cap to reach that tier with zero scratch
+    * (and zero extra memory loads for buffer-only kernels). */
+   auto compile = [](unsigned nr_live, bool with_tex,
+                     struct agx_shader_info *info_out) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_tier_lift");
+      build_near_tier_loop_compute(&b, nr_live, with_tex);
+      agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      *info_out = part.info;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return ok;
+   };
+
+   struct agx_shader_info tex_info = {};
+   ASSERT_TRUE(compile(41, true, &tex_info));
+   EXPECT_GT(tex_info.stats.texture_operations, 0u);
+   EXPECT_EQ(tex_info.stats.spills, 0u);
+   EXPECT_EQ(tex_info.stats.fills, 0u);
+   EXPECT_EQ(tex_info.scratch_size, 0u);
+   EXPECT_LE(tex_info.nr_gprs, 112u);
+
+   struct agx_shader_info buf_info = {};
+   ASSERT_TRUE(compile(41, false, &buf_info));
+   EXPECT_EQ(buf_info.stats.texture_operations, 0u);
+   EXPECT_EQ(buf_info.stats.spills, 0u);
+   EXPECT_EQ(buf_info.stats.fills, 0u);
+   EXPECT_EQ(buf_info.scratch_size, 0u);
+   EXPECT_LE(buf_info.nr_gprs, 112u);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
+{
+   /* A non-spilling fragment shader on AGX3B that lands within 16 halves of
+    * the next occupancy tier retries under remat_cap to reach that tier with
+    * zero scratch. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_fs_tier_lift");
+   nir_def *base_addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *count = agx_test_load_preamble(&b, 1, 32, 4);
+
+   std::vector<nir_def *> live;
+   for (unsigned i = 0; i < 38; ++i) {
+      nir_def *ld = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, base_addr, 64 * i));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 4, 0);
+      live.push_back(ld);
+   }
+
+   nir_def *consts[10];
+   for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+      consts[k] = nir_imm_int(&b, 0x3f800123u + k * 0x101u);
+
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_variable *iter_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_def *init_acc = nir_imm_float(&b, 0.0f);
+   for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+      init_acc = nir_ffma(&b, init_acc, consts[k], live[k]);
+   nir_store_var(&b, acc_var, init_acc, 1);
+   nir_store_var(&b, iter_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iter_var);
+      nir_push_if(&b, nir_uge(&b, i, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *acc = nir_load_var(&b, acc_var);
+      nir_def *off = nir_imul_imm(&b, i, 16);
+      nir_def *vec =
+         nir_load_global(&b, 4, 32, nir_iadd(&b, base_addr, nir_u2u64(&b, off)));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(vec), 16, 0);
+      nir_intrinsic_set_access(nir_def_as_intrinsic(vec), ACCESS_NON_WRITEABLE);
+      nir_def *s0 = nir_fadd(&b, nir_channel(&b, vec, 0), nir_channel(&b, vec, 1));
+      nir_def *s1 = nir_fadd(&b, nir_channel(&b, vec, 2), nir_channel(&b, vec, 3));
+      acc = nir_fadd(&b, acc, nir_fadd(&b, s0, s1));
+      for (unsigned k = 0; k < live.size(); ++k)
+         acc = nir_ffma(&b, acc, consts[k % ARRAY_SIZE(consts)], live[k]);
+      nir_store_var(&b, acc_var, acc, 1);
+      nir_store_var(&b, iter_var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *res = nir_load_var(&b, acc_var);
+   for (unsigned k = 0; k < live.size(); ++k)
+      res = nir_ffma(&b, res, consts[k % ARRAY_SIZE(consts)], live[k]);
+
+   nir_def *v = nir_f2f16(&b, res);
+   agx_test_store_local_pixel_agx(
+      &b, nir_vec4(&b, v, v, v, v), nir_imm_intN_t(&b, 0xff, 16),
+      nir_undef(&b, 2, 16), 0, 0xf, PIPE_FORMAT_R16_FLOAT);
+   b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   agx_preprocess_nir(b.shader);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   key.fs.nr_samples = 1;
+   BITSET_SET(key.g17p_tile_partitions, 0);
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.stats.fills, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   EXPECT_LE(part.info.nr_gprs, 104u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
+{
+   /* The 184-half (576-thread) to 160-half (640-thread) occupancy step spans
+    * 24 halves. A non-spilling texture-sampling compute shader landing in
+    * 177..184 halves must still retry under remat_cap = 160 and reach <= 160
+    * halves with zero scratch. */
+   auto compile = [](bool with_tex, struct agx_shader_info *info_out) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_tier_lift_184_160");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base_addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *count = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      std::vector<nir_def *> live;
+      for (unsigned i = 0; i < 62; ++i) {
+         nir_def *off = nir_imul_imm(&b, nir_iadd_imm(&b, tid, i * 17), 4);
+         nir_def *ld = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, base_addr, nir_u2u64(&b, off)));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 4, 0);
+         live.push_back(ld);
+      }
+
+      nir_def *consts[18];
+      for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+         consts[k] = nir_imm_int(&b, 0x3f800123u + k * 0x101u);
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_variable *iter_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_def *init_acc = nir_imm_float(&b, 0.0f);
+      for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+         init_acc = nir_ffma(&b, init_acc, consts[k], live[k]);
+      nir_store_var(&b, acc_var, init_acc, 1);
+      nir_store_var(&b, iter_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iter_var);
+         nir_push_if(&b, nir_uge(&b, i, count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *acc = nir_load_var(&b, acc_var);
+         if (with_tex) {
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+            tex->op = nir_texop_txf;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1,
+                                              nir_vec2(&b, tid, i));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            nir_def *s0 = nir_fadd(&b, nir_channel(&b, &tex->def, 0),
+                                   nir_channel(&b, &tex->def, 1));
+            nir_def *s1 = nir_fadd(&b, nir_channel(&b, &tex->def, 2),
+                                   nir_channel(&b, &tex->def, 3));
+            acc = nir_fadd(&b, acc, nir_fadd(&b, s0, s1));
+         } else {
+            nir_def *off = nir_imul_imm(&b, nir_iadd(&b, tid, i), 16);
+            nir_def *vec = nir_load_global(
+               &b, 4, 32, nir_iadd(&b, base_addr, nir_u2u64(&b, off)));
+            nir_intrinsic_set_align(nir_def_as_intrinsic(vec), 16, 0);
+            nir_intrinsic_set_access(nir_def_as_intrinsic(vec),
+                                       ACCESS_NON_WRITEABLE);
+            nir_def *s0 = nir_fadd(&b, nir_channel(&b, vec, 0),
+                                   nir_channel(&b, vec, 1));
+            nir_def *s1 = nir_fadd(&b, nir_channel(&b, vec, 2),
+                                   nir_channel(&b, vec, 3));
+            acc = nir_fadd(&b, acc, nir_fadd(&b, s0, s1));
+         }
+         for (unsigned k = 0; k < live.size(); ++k) {
+            if (k < ARRAY_SIZE(consts))
+               acc = nir_ffma(&b, acc, consts[k], live[k]);
+            else
+               acc = nir_fadd(&b, acc, live[k]);
+         }
+         for (unsigned pass = 0; pass < 10; ++pass) {
+            for (unsigned k = 0; k < live.size(); ++k)
+               acc = nir_ffma(&b, acc, live[k], live[(k + pass + 1) % live.size()]);
+         }
+         nir_store_var(&b, acc_var, acc, 1);
+         nir_store_var(&b, iter_var, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *res = nir_load_var(&b, acc_var);
+      for (unsigned k = 0; k < live.size(); ++k) {
+         if (k < ARRAY_SIZE(consts))
+            res = nir_ffma(&b, res, consts[k], live[k]);
+         else
+            res = nir_fadd(&b, res, live[k]);
+      }
+
+      nir_def *dst =
+         nir_iadd(&b, base_addr, nir_u2u64(&b, nir_imul_imm(&b, tid, 4)));
+      nir_intrinsic_instr *st = nir_store_global(&b, res, dst);
+      nir_intrinsic_set_align(st, 4, 0);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      *info_out = part.info;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return ok;
+   };
+
+   struct agx_shader_info tex_info = {};
+   ASSERT_TRUE(compile(true, &tex_info));
+   EXPECT_GT(tex_info.stats.texture_operations, 0u);
+   EXPECT_EQ(tex_info.stats.spills, 0u);
+   EXPECT_EQ(tex_info.stats.fills, 0u);
+   EXPECT_EQ(tex_info.scratch_size, 0u);
+   EXPECT_LE(tex_info.nr_gprs, 160u);
+
+   struct agx_shader_info buf_info = {};
+   ASSERT_TRUE(compile(false, &buf_info));
+   EXPECT_EQ(buf_info.stats.texture_operations, 0u);
+   EXPECT_GT(buf_info.nr_gprs, 176u);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, M5NonMatmadLoopKeepsZeroGrowthLoadIlp)
+{
+   /* When a full-budget AGX3C (M5) compute shader exceeds budget - slack
+    * (ilp_dynamic_growth() == 0), a non-MATMAD compute loop block (such as a
+    * Q4_K dequant loop before its barrier) still runs zero-growth load/ALU
+    * interleaving so independent loads hoist ahead of earlier consumers
+    * without raising raw or modeled RA register pressure. */
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 128);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   loop->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> peak_vals;
+   for (unsigned i = 0; i < 126; ++i)
+      peak_vals.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+   agx_index entry_acc = agx_mov_imm(b, 32, 0);
+   for (agx_index v : peak_vals)
+      entry_acc = agx_fadd(b, entry_acc, v);
+   agx_unit_test(b, entry_acc);
+
+   b->cursor = agx_after_block(loop);
+   std::vector<agx_index> local_peak;
+   for (unsigned i = 0; i < 20; ++i)
+      local_peak.push_back(agx_mov_imm(b, 32, i + 1));
+   agx_index idx = agx_mov_imm(b, 32, 0);
+   for (agx_index v : local_peak)
+      idx = agx_iadd(b, idx, v, 0);
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index off = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, entry_acc);
+
+   agx_validate(ctx, "before m5 non-matmad loop ilp");
+   ASSERT_GT(block_peak_halves(ctx, entry), 240);
+   const int loop_peak_before = block_peak_halves(ctx, loop);
+
+   auto loads_before_first_fadd = [](agx_block *blk) {
+      unsigned count = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            count++;
+      }
+      return count;
+   };
+   ASSERT_EQ(loads_before_first_fadd(loop), 1u);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after m5 non-matmad loop ilp");
+
+   EXPECT_GE(loads_before_first_fadd(loop), 2u);
+   EXPECT_LE(block_peak_halves(ctx, loop), loop_peak_before);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, M5MatmadLoopSkipsZeroGrowthLoadHoist)
+{
+   /* Unlike pure dequant loops, an M5 compute loop containing NAX MATMAD
+    * instructions (both 16x16 and 8x8 forms) is already hand-pipelined with
+    * its operand loads; skipping zero-growth load hoisting when
+    * ilp_dynamic_growth() == 0 preserves its schedule and avoids stalling the
+    * matrix unit. */
+   for (bool use_matmad16 : {true, false}) {
+      struct agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 128);
+      agx_context *ctx = b->shader;
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      std::vector<agx_index> peak_vals;
+      for (unsigned i = 0; i < 126; ++i)
+         peak_vals.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+      agx_index entry_acc = agx_mov_imm(b, 32, 0);
+      for (agx_index v : peak_vals)
+         entry_acc = agx_fadd(b, entry_acc, v);
+      agx_unit_test(b, entry_acc);
+
+      b->cursor = agx_after_block(loop);
+      std::vector<agx_index> local_peak;
+      for (unsigned i = 0; i < 20; ++i)
+         local_peak.push_back(agx_mov_imm(b, 32, i + 1));
+      agx_index idx = agx_mov_imm(b, 32, 0);
+      for (agx_index v : local_peak)
+         idx = agx_iadd(b, idx, v, 0);
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = agx_fadd(b, acc, sp->dest[c]);
+      }
+
+      const unsigned bf16_type =
+         AGX3_MATRIX_INPUT_BF16 | (AGX3_MATRIX_INPUT_BF16 << 4) |
+         AGX3_MATRIX_ZERO_ACCUM;
+      const unsigned in_ch = use_matmad16 ? 8u : 2u;
+      const unsigned out_ch = use_matmad16 ? 8u : 2u;
+      std::vector<agx_index> a_elems, b_elems;
+      for (unsigned c = 0; c < in_ch; ++c)
+         a_elems.push_back(agx_mov_imm(b, 16, 0x3f80u + c));
+      agx_index mat_a = agx_vec_temp(ctx, AGX_SIZE_16, in_ch);
+      agx_instr *col_a = agx_collect_to(b, mat_a, in_ch);
+      for (unsigned c = 0; c < in_ch; ++c)
+         col_a->src[c] = a_elems[c];
+      for (unsigned c = 0; c < in_ch; ++c)
+         b_elems.push_back(agx_mov_imm(b, 16, 0x3f80u + c));
+      agx_index mat_b = agx_vec_temp(ctx, AGX_SIZE_16, in_ch);
+      agx_instr *col_b = agx_collect_to(b, mat_b, in_ch);
+      for (unsigned c = 0; c < in_ch; ++c)
+         col_b->src[c] = b_elems[c];
+
+      agx_index mm_dst = agx_vec_temp(ctx, AGX_SIZE_32, out_ch);
+      if (use_matmad16) {
+         agx_matmad16_agx3_to(b, mm_dst, mat_a, mat_b, agx_null(), bf16_type);
+      } else {
+         agx_matmad8_agx3_to(b, mm_dst, mat_a, mat_b, agx_null(), bf16_type);
+      }
+      agx_instr *mm_sp = agx_split(b, out_ch, mm_dst);
+      for (unsigned c = 0; c < out_ch; ++c)
+         mm_sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, mm_sp->dest[0]);
+      agx_unit_test(b, acc);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, entry_acc);
+
+      agx_validate(ctx, "before m5 matmad loop ilp");
+      ASSERT_GT(block_peak_halves(ctx, entry), 240);
+
+      std::vector<agx_instr *> before_order;
+      agx_foreach_instr_in_block(loop, I)
+         before_order.push_back(I);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after m5 matmad loop ilp");
+
+      std::vector<agx_instr *> after_order;
+      agx_foreach_instr_in_block(loop, I)
+         after_order.push_back(I);
+      EXPECT_EQ(after_order, before_order)
+         << (use_matmad16 ? "MATMAD16_AGX3" : "MATMAD8_AGX3");
+   }
+}
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       M5NonMatmadLoopSkipsZeroGrowthIlpOnRaBudgetCut)
+{
+   /* When RA explicitly cuts the register file on a retry (ctx->ra_budget_cut),
+    * agx_ilp_effective_register_budget() bypasses the sampled cap and returns
+    * the physical budget; the full-budget M5 loop exception must stay disabled
+    * so the retry keeps its pressure schedule. */
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 128);
+   agx_context *ctx = b->shader;
+   ctx->ra_budget_cut = true;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   loop->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> peak_vals;
+   for (unsigned i = 0; i < 126; ++i)
+      peak_vals.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+   agx_index entry_acc = agx_mov_imm(b, 32, 0);
+   for (agx_index v : peak_vals)
+      entry_acc = agx_fadd(b, entry_acc, v);
+   agx_unit_test(b, entry_acc);
+
+   b->cursor = agx_after_block(loop);
+   std::vector<agx_index> local_peak;
+   for (unsigned i = 0; i < 20; ++i)
+      local_peak.push_back(agx_mov_imm(b, 32, i + 1));
+   agx_index idx = agx_mov_imm(b, 32, 0);
+   for (agx_index v : local_peak)
+      idx = agx_iadd(b, idx, v, 0);
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index off = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, entry_acc);
+
+   agx_validate(ctx, "before m5 ra_budget_cut loop");
+   ASSERT_GT(block_peak_halves(ctx, entry), 240);
+
+   std::vector<agx_instr *> before_order;
+   agx_foreach_instr_in_block(loop, I)
+      before_order.push_back(I);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after m5 ra_budget_cut loop");
+
+   std::vector<agx_instr *> after_order;
+   agx_foreach_instr_in_block(loop, I)
+      after_order.push_back(I);
+   EXPECT_EQ(after_order, before_order);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       M5NonMatmadLoopZeroGrowthPreservesRaDemand)
+{
+   /* Zero growth in raw SSA liveness must not accept a schedule that increases
+    * power-of-two-rounded allocator demand across the register budget (for
+    * example, hoisting vec3 loads whose 6-half SSA vectors occupy 8-half RA
+    * slots over a high live-through baseline). */
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 128);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   loop->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> live_through;
+   for (unsigned i = 0; i < 104; ++i)
+      live_through.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+
+   b->cursor = agx_after_block(loop);
+   std::vector<agx_index> local_peak;
+   for (unsigned i = 0; i < 15; ++i)
+      local_peak.push_back(agx_mov_imm(b, 32, i + 1));
+   agx_index idx = agx_mov_imm(b, 32, 0);
+   for (agx_index v : local_peak)
+      idx = agx_iadd(b, idx, v, 0);
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index off = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 3);
+      agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0x7, 0, false);
+      agx_instr *sp = agx_split(b, 3, v);
+      for (unsigned c = 0; c < 3; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 3; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_index exit_acc = agx_mov_imm(b, 32, 0);
+   for (agx_index v : live_through)
+      exit_acc = agx_fadd(b, exit_acc, v);
+   agx_unit_test(b, exit_acc);
+
+   agx_validate(ctx, "before m5 vec3 near-budget loop");
+
+   auto block_ra_peak = [](agx_context *c, agx_block *blk) {
+      agx_compute_liveness(c);
+      std::vector<uint8_t> ra_sz(MAX2(c->alloc, 1u), 0);
+      agx_foreach_instr_global(c, I) {
+         agx_foreach_ssa_dest(I, d)
+            ra_sz[I->dest[d].value] = util_next_power_of_two(agx_index_size_16(I->dest[d]));
+      }
+      std::vector<bool> live(MAX2(c->alloc, 1u), false);
+      int out = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&blk->live_out, v) {
+         live[v] = true;
+         out += ra_sz[v];
+      }
+      int pressure = 0, peak = 0;
+      agx_foreach_instr_in_block_rev(blk, I) {
+         int delta = 0;
+         agx_foreach_ssa_dest(I, d) {
+            if (live[I->dest[d].value])
+               delta -= ra_sz[I->dest[d].value];
+         }
+         agx_foreach_ssa_src(I, s) {
+            bool dupe = false;
+            for (unsigned i = 0; i < s; ++i) {
+               if (agx_is_equiv(I->src[i], I->src[s])) {
+                  dupe = true;
+                  break;
+               }
+            }
+            if (!dupe && !live[I->src[s].value])
+               delta += ra_sz[I->src[s].value];
+         }
+         pressure += delta;
+         peak = MAX2(peak, pressure);
+         agx_foreach_ssa_dest(I, d)
+            live[I->dest[d].value] = false;
+         agx_foreach_ssa_src(I, s)
+            live[I->src[s].value] = true;
+      }
+      return out + peak;
+   };
+
+   const int raw_before = block_peak_halves(ctx, loop);
+   const int ra_before = block_ra_peak(ctx, loop);
+   ASSERT_GT(raw_before, 240);
+   ASSERT_LE(ra_before, 248);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after m5 vec3 near-budget loop");
+
+   EXPECT_LE(block_peak_halves(ctx, loop), raw_before);
+   EXPECT_LE(block_ra_peak(ctx, loop), ra_before);
 }

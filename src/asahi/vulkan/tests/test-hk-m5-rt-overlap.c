@@ -162,8 +162,8 @@ fixture_fini(struct fixture *f)
 }
 
 static size_t
-dispatch_delta_B(struct fixture *f, bool is_rt, uint32_t scratch_size,
-                 uint64_t trace_rays_addr)
+dispatch_grid_delta_B(struct fixture *f, struct agx_grid grid, bool is_rt,
+                      uint32_t scratch_size, uint64_t trace_rays_addr)
 {
    f->shader.b.info.uses_ray_traversal = is_rt;
    f->shader.b.info.ray_traversal_depth_nonzero = is_rt;
@@ -172,10 +172,18 @@ dispatch_delta_B(struct fixture *f, bool is_rt, uint32_t scratch_size,
    f->linked.b.agx3_spectpr_scratch_size = scratch_size;
    f->cmd->state.cs.descriptors.root.cs.trace_rays_addr = trace_rays_addr;
    uint8_t *before = (uint8_t *)f->cs.current;
-   hk_dispatch_m5_native(f->cmd, &f->cs, &f->shader, agx_1d(1),
+   hk_dispatch_m5_native(f->cmd, &f->cs, &f->shader, grid,
                          (struct agx_workgroup){32, 1, 1});
    assert(!vk_command_buffer_has_error(&f->cmd->vk));
    return (size_t)((uint8_t *)f->cs.current - before);
+}
+
+static size_t
+dispatch_delta_B(struct fixture *f, bool is_rt, uint32_t scratch_size,
+                 uint64_t trace_rays_addr)
+{
+   return dispatch_grid_delta_B(f, agx_1d(1), is_rt, scratch_size,
+                                trace_rays_addr);
 }
 
 int
@@ -186,6 +194,10 @@ main(void)
 
    const size_t full = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE;
    const size_t elided = full - AGX3_CDM_BARRIER_SIZE;
+   /* M5 indirect-groups launch: 6-word header+addr + 3 local-size words + barrier. */
+   const size_t indirect_full =
+      AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE + 12u + AGX3_CDM_BARRIER_SIZE;
+   const size_t indirect_elided = indirect_full - AGX3_CDM_BARRIER_SIZE;
 
    /* 1. non-RT -> non-RT, non-RT -> RT, RT -> non-RT, and RT -> RT elide weak barrier. */
    assert(dispatch_delta_B(&f, false, 0, 0) == full);
@@ -221,6 +233,37 @@ main(void)
    assert(dispatch_delta_B(&f, true, HK_M5_OVERLAP_MAX_SCRATCH_B * 2, 0) == full);
    assert(!f.cs.app_dispatch_end);
    assert(dispatch_delta_B(&f, false, 0, 0) == full);
+
+   /* 5. Ordinary meta dispatches stay isolated. */
+   f.cmd->in_meta = true;
+   f.cmd->state.as_build_recording = false;
+   assert(dispatch_delta_B(&f, false, 0, 0) == full);
+   assert(!f.cs.app_dispatch_end);
+   assert(dispatch_delta_B(&f, false, 0, 0) == full);
+   assert(!f.cs.app_dispatch_end);
+
+   /* 6. Acceleration-structure build dispatches (direct and indirect) overlap
+    * within a phase, and explicit BVH phase barriers stop elision. */
+   f.cmd->state.as_build_recording = true;
+   assert(dispatch_delta_B(&f, false, 0, 0) == full);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(dispatch_delta_B(&f, false, 0, 0) == elided);
+   assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2000), false, 0, 0) ==
+          indirect_elided);
+   assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2010), false, 0, 0) ==
+          indirect_elided);
+   assert(dispatch_delta_B(&f, false, 0, 0) == elided);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(f.cmd),
+                          &(VkDependencyInfo){
+                             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                             .memoryBarrierCount = 1,
+                             .pMemoryBarriers = &mb,
+                          });
+   assert(!f.cs.app_dispatch_end);
+   assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2020), false, 0, 0) ==
+          indirect_full);
+   f.cmd->state.as_build_recording = false;
+   f.cmd->in_meta = false;
 
    fixture_fini(&f);
    return 0;

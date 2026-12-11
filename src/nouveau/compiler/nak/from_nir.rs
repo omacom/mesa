@@ -3,8 +3,8 @@
 
 #![allow(non_upper_case_globals)]
 
-use crate::api::GetDebugFlags;
 use crate::api::DEBUG;
+use crate::api::GetDebugFlags;
 use crate::builder::*;
 use crate::ir::*;
 use crate::sph::{OutputTopology, PixelImap};
@@ -15,6 +15,7 @@ use compiler::bindings::*;
 use compiler::cfg::CFGBuilder;
 use compiler::nir::*;
 use compiler::nir_instr_printer::NirInstrPrinter;
+use mesa_util::format::pipe_format::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::cmp::max;
 use std::ops::Index;
@@ -42,6 +43,16 @@ fn init_info_from_nir(
             point_mode: info_tess.point_mode(),
             ccw: info_tess.ccw(),
         };
+    let uses_ttu = nir.info.ray_queries > 0
+        || matches!(
+            nir.info.stage(),
+            MESA_SHADER_RAYGEN
+                | MESA_SHADER_ANY_HIT
+                | MESA_SHADER_CLOSEST_HIT
+                | MESA_SHADER_MISS
+                | MESA_SHADER_INTERSECTION
+                | MESA_SHADER_CALLABLE
+        );
     ShaderInfo {
         max_warps_per_sm: 0,
         num_gprs: 0,
@@ -58,6 +69,7 @@ fn init_info_from_nir(
         writes_global_mem: false,
         // TODO: handle this.
         uses_fp64: false,
+        uses_ttu,
         stage: match nir.info.stage() {
             MESA_SHADER_COMPUTE => {
                 ShaderStageInfo::Compute(ComputeShaderInfo {
@@ -74,12 +86,20 @@ fn init_info_from_nir(
             }),
             MESA_SHADER_FRAGMENT => {
                 let info_fs = unsafe { &nir.info.__bindgen_anon_1.fs };
+                let (z_min_bounded, z_max_bounded) = match info_fs.depth_layout
+                {
+                    FRAG_DEPTH_LAYOUT_GREATER => (true, false),
+                    FRAG_DEPTH_LAYOUT_LESS => (false, true),
+                    _ => (false, false),
+                };
                 ShaderStageInfo::Fragment(FragmentShaderInfo {
                     uses_kill: false,
-                    does_interlock: false,
+                    reads_interlock_ticket: false,
                     post_depth_coverage: info_fs.post_depth_coverage(),
                     early_fragment_tests: info_fs.early_fragment_tests(),
                     uses_sample_shading: info_fs.uses_sample_shading(),
+                    z_min_bounded,
+                    z_max_bounded,
                 })
             }
             MESA_SHADER_GEOMETRY => {
@@ -366,6 +386,30 @@ enum SyncType {
     Sync,
     Brk,
     Cont,
+}
+
+/// On SM20-SM6x, the CRS stack (SSY/SYNC, PBK/BRK, PCNT/CONT) only exists to
+/// reconverge threads that took different paths.  When divergence analysis
+/// proves that every active thread takes the same path, a plain BRA is
+/// enough and the stack operations are pure overhead.  This mirrors what
+/// nak_nir_lower_cf() does with BSSY/BSYNC on SM70+.
+///
+/// This reads the divergence of the condition's definition, while
+/// nak_nir_lower_cf() uses nir_src_is_divergent() at the use.  The two agree
+/// because nak_postprocess_nir() runs nir_convert_to_lcssa() before the final
+/// divergence analysis: a value defined in a loop is only used outside it
+/// through an LCSSA phi, so a condition is never used outside the loop that
+/// defines it.  Keep that pass if this changes.
+fn if_needs_crs(ni: &nir_if) -> bool {
+    ni.condition.as_def().divergent
+}
+
+/// A loop only needs PBK/PCNT when a break or continue may be taken by a
+/// subset of the active threads.  Uniform breaks and continues become plain
+/// branches.  Both entries are kept together so that a BRK still unwinds the
+/// PCNT entry.
+fn loop_needs_crs(nl: &nir_loop) -> bool {
+    nl.divergent_break || nl.divergent_continue
 }
 
 struct ShaderFromNir<'a> {
@@ -1209,6 +1253,8 @@ impl<'a> ShaderFromNir<'a> {
                         srcs: [srcs(0), srcs(1)],
                         min: (alu.op == nir_op_fmin).into(),
                         ftz: self.float_ctl.fp32.ftz,
+                        nan: false,
+                        xorsign: false,
                     });
                 } else if alu.def.bit_size() == 16 {
                     dst = b.alloc_ssa_vec(RegFile::GPR, 1);
@@ -1220,12 +1266,27 @@ impl<'a> ShaderFromNir<'a> {
                         ],
                         min: (alu.op == nir_op_fmin).into(),
                         ftz: self.float_ctl.fp16.ftz,
+                        nan: false,
+                        xorsign: false,
                     });
                 } else {
                     panic!("Unsupported float type: f{}", alu.def.bit_size());
                 }
                 dst
             }
+            nir_op_fclamp_nv => match alu.def.bit_size() {
+                32 => {
+                    b.fclamp(srcs(0), srcs(1), self.float_ctl.fp32.ftz).into()
+                }
+                16 => b
+                    .hclamp2(
+                        restrict_f16v2_src(srcs(0)),
+                        restrict_f16v2_src(srcs(1)),
+                        self.float_ctl.fp16.ftz,
+                    )
+                    .into(),
+                bit_size => panic!("Unsupported float type: f{bit_size}"),
+            },
             nir_op_fmul | nir_op_fmul_rtz => {
                 let ftype = FloatType::from_bits(alu.def.bit_size().into());
                 let dst;
@@ -1571,6 +1632,16 @@ impl<'a> ShaderFromNir<'a> {
             nir_op_imul_2x32_64 | nir_op_umul_2x32_64 => {
                 let signed = alu.op == nir_op_imul_2x32_64;
                 b.imul_2x32_64(srcs(0), srcs(1), signed)
+            }
+            nir_op_umad_2x32_64 => {
+                assert!(self.sm.sm() >= 70);
+                let dst = b.alloc_ssa_vec(RegFile::GPR, 2);
+                b.push_op(OpIMad64 {
+                    dst: dst.clone().into(),
+                    srcs: [srcs(0), srcs(1), srcs(2)],
+                    signed: false,
+                });
+                dst.into()
             }
             nir_op_imul_high | nir_op_umul_high => {
                 let signed = alu.op == nir_op_imul_high;
@@ -2939,8 +3010,12 @@ impl<'a> ShaderFromNir<'a> {
                 let out_of_bounds = self.get_src(&srcs[2]);
 
                 let data = self.get_src(&srcs[3]);
+
+                let comps = intrin.num_components;
+                assert!(srcs[3].bit_size() == 32);
+                assert!(comps == 1 || comps == 2 || comps == 4);
                 let image_access =
-                    ImageAccess::Formatted(ChannelMask::new(0xf));
+                    ImageAccess::Formatted(ChannelMask::for_comps(comps));
 
                 let flags = intrin.flags();
                 let offset_mode = match flags {
@@ -3200,7 +3275,9 @@ impl<'a> ShaderFromNir<'a> {
                     if flags.per_primitive() {
                         let ShaderStageInfo::Mesh(stage) = &mut self.info.stage
                         else {
-                            panic!("isberd_nv per primitive attributes can only be used for mesh shaders");
+                            panic!(
+                                "isberd_nv per primitive attributes can only be used for mesh shaders"
+                            );
                         };
 
                         // Per primitive always imply output
@@ -3261,7 +3338,9 @@ impl<'a> ShaderFromNir<'a> {
                     if flags.per_primitive() {
                         let ShaderStageInfo::Mesh(stage) = &mut self.info.stage
                         else {
-                            panic!("isbewr_nv per primitives attributes can only be used for mesh shaders");
+                            panic!(
+                                "isbewr_nv per primitives attributes can only be used for mesh shaders"
+                            );
                         };
 
                         // Per primitive always imply output
@@ -3310,6 +3389,14 @@ impl<'a> ShaderFromNir<'a> {
                 assert!(u32::from(size_B) <= intrin.align());
                 let order = if intrin.access() & ACCESS_CAN_REORDER != 0 {
                     MemOrder::Constant
+                } else if self.sm.sm() < 70
+                    && intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)
+                        == 0
+                {
+                    // Before Volta, only coherent loads need to bypass L1;
+                    // other loads may use it and acquire barriers
+                    // invalidate it.
+                    MemOrder::Weak
                 } else {
                     MemOrder::Strong(MemScope::GPU)
                 };
@@ -3502,6 +3589,19 @@ impl<'a> ShaderFromNir<'a> {
             }
             nir_intrinsic_load_sysval_nv => {
                 let idx = u8::try_from(intrin.base()).unwrap();
+
+                if idx == NAK_SV_ORDERING_TICKET {
+                    if let ShaderStageInfo::Fragment(info) =
+                        &mut self.info.stage
+                    {
+                        info.reads_interlock_ticket = true;
+                    } else {
+                        panic!(
+                            "Ordering ticket is only available in fragment shaders"
+                        );
+                    }
+                }
+
                 debug_assert!(intrin.def.num_components == 1);
                 debug_assert!(
                     intrin.def.bit_size == 32 || intrin.def.bit_size == 64
@@ -3680,7 +3780,13 @@ impl<'a> ShaderFromNir<'a> {
                     };
                     b.push_op(OpMemBar { scope: mem_scope });
                 }
-                if (modes & nir_var_mem_global) != 0
+                // Before Volta, SSBO and image loads may also hit the
+                // non-coherent L1, so acquires on them must invalidate it.
+                let mut global_modes = nir_var_mem_global;
+                if self.sm.sm() < 70 {
+                    global_modes |= nir_var_mem_ssbo | nir_var_image;
+                }
+                if (modes & global_modes) != 0
                     && (semantics & NIR_MEMORY_ACQUIRE) != 0
                 {
                     b.push_op(OpCCtl {
@@ -4138,6 +4244,41 @@ impl<'a> ShaderFromNir<'a> {
 
                 self.set_dst(&intrin.def, dst);
             }
+            nir_intrinsic_ttuopen_nv => {
+                let flags = intrin.flags();
+                debug_assert!(flags == 0 || flags == 1);
+
+                b.push_op(OpTtuOpen { dual: flags != 0 });
+            }
+            nir_intrinsic_ttust_nv => {
+                let data_low = self.get_src(&srcs[0]);
+                let data_high = self.get_src(&srcs[1]);
+                let offset = u16::try_from(intrin.base()).unwrap();
+
+                b.push_op(OpTtuSt {
+                    srcs: [data_low, data_high],
+                    offset,
+                });
+            }
+            nir_intrinsic_ttuld_nv => {
+                let dst = b.alloc_ssa_vec(RegFile::GPR, 4);
+                let offset = u16::try_from(intrin.base()).unwrap();
+                let flags = intrin.flags();
+                debug_assert!(flags == 0 || flags == 1);
+
+                b.push_op(OpTtuLd {
+                    dsts: [
+                        SSARef::try_from(&dst[0..2]).unwrap().into(),
+                        SSARef::try_from(&dst[2..4]).unwrap().into(),
+                    ],
+                    offset,
+                    close: flags != 0,
+                });
+                self.set_dst(&intrin.def, dst);
+            }
+            nir_intrinsic_ttugo_nv => {
+                b.push_op(OpTtuGo {});
+            }
             _ => panic!(
                 "Unsupported intrinsic instruction: {}",
                 intrin.info().name()
@@ -4364,7 +4505,7 @@ impl<'a> ShaderFromNir<'a> {
 
         if self.sm.sm() < 70
             && nb.cf_node.prev().is_none()
-            && nb.parent().as_loop().is_some()
+            && nb.parent().as_loop().is_some_and(loop_needs_crs)
         {
             b.push_op(OpPCnt {
                 target: self.get_block_label(nb),
@@ -4423,13 +4564,15 @@ impl<'a> ShaderFromNir<'a> {
         }
 
         if self.sm.sm() < 70 {
-            if let Some(ni) = nb.following_if() {
+            if let Some(ni) = nb.following_if().filter(|ni| if_needs_crs(ni)) {
                 let fb = ni.following_block();
                 b.push_op(OpSSy {
                     target: self.get_block_label(fb),
                 });
                 self.push_crs(fb, SyncType::Sync);
-            } else if let Some(nl) = nb.following_loop() {
+            } else if let Some(nl) =
+                nb.following_loop().filter(|nl| loop_needs_crs(nl))
+            {
                 let fb = nl.following_block();
                 b.push_op(OpPBk {
                     target: self.get_block_label(fb),
@@ -4554,7 +4697,7 @@ impl<'a> ShaderFromNir<'a> {
         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_then_list());
         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_else_list());
 
-        if self.sm.sm() < 70 {
+        if self.sm.sm() < 70 && if_needs_crs(ni) {
             let next_block = ni.cf_node.next().unwrap().as_block().unwrap();
             self.pop_crs(next_block, SyncType::Sync);
         }
@@ -4568,7 +4711,7 @@ impl<'a> ShaderFromNir<'a> {
     ) {
         self.parse_cf_list(ssa_alloc, phi_map, nl.iter_body());
 
-        if self.sm.sm() < 70 {
+        if self.sm.sm() < 70 && loop_needs_crs(nl) {
             let header = nl.iter_body().next().unwrap().as_block().unwrap();
             self.pop_crs(header, SyncType::Cont);
             let next_block = nl.cf_node.next().unwrap().as_block().unwrap();

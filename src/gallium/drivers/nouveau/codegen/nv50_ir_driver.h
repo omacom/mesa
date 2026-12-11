@@ -110,6 +110,10 @@ struct nv50_ir_prog_info
          uint32_t inputOffset; /* base address for user args */
          uint32_t gridInfoBase;  /* base address for NTID,NCTAID */
          uint16_t numThreads[3]; /* max number of threads */
+         /* With a variable block size (numThreads all 0): block size to size
+          * the register file for, 0 = the largest block the target allows.
+          */
+         uint16_t regAllocThreads;
       } cp;
    } prop;
 

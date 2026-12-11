@@ -18,20 +18,22 @@ struct nvk_device;
 struct nvkmd_mem;
 struct nvkmd_ctx;
 
-struct nvk_queue_state {
-   struct {
-      uint32_t alloc_count;
-   } images;
+struct nvk_queue_engine_heap_state {
+   uint64_t image_heap_addr;
+   uint64_t sampler_heap_addr;
+   uint32_t image_count;
+   uint32_t sampler_count;
+};
 
-   struct {
-      uint32_t alloc_count;
-   } samplers;
+struct nvk_queue_heap_state {
+   struct nvk_queue_engine_heap_state cs;
+   struct nvk_queue_engine_heap_state gfx;
+};
 
-   struct {
-      struct nvkmd_mem *mem;
-      uint32_t bytes_per_warp;
-      uint32_t bytes_per_tpc;
-   } slm;
+struct nvk_queue_slm_state {
+   struct nvkmd_mem *mem;
+   uint32_t bytes_per_warp;
+   uint32_t bytes_per_tpc;
 };
 
 struct nvk_queue {
@@ -47,11 +49,23 @@ struct nvk_queue {
     */
    struct nvk_mem_stream push_stream;
 
-   struct nvk_queue_state state;
+   struct nvk_queue_heap_state heap_state;
+   struct nvk_queue_slm_state slm_state;
 
    /* CB0 for all draw commands on this queue */
    struct nvkmd_mem *draw_cb0;
+
+   /* Host-visible submit sequence (see vk_device::host_seq_passed).  The
+    * GPU writes the sequence to dword 0 of this coherent GART buffer at the
+    * end of every submit that signals a timeline; the rest of the buffer is
+    * a ring of the small pushes that do the write.  NULL if unused.
+    */
+   struct nvkmd_mem *host_seq_mem;
+   uint32_t host_seq_last;
 };
+
+bool nvk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src,
+                               uint32_t seq);
 
 static inline struct nvk_device *
 nvk_queue_device(struct nvk_queue *queue)

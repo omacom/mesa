@@ -8,8 +8,8 @@
 #include <string.h>
 
 enum event { NONE, ALIAS_STORE, IMAGE_BARRIER, SHARED_BARRIER, ATOMIC, VOLATILE,
-             ROBUST_ALIAS_STORE, ROBUST_ALIAS_OOB, ROBUST_ATOMIC_OOB, INDEPENDENT_STORE,
-             VOLATILE_STORE };
+             COHERENT, ROBUST_ALIAS_STORE, ROBUST_ALIAS_OOB, ROBUST_ATOMIC_OOB,
+             INDEPENDENT_STORE, VOLATILE_STORE };
 
 static bool
 check(enum event event, bool expect_forwarded)
@@ -62,7 +62,8 @@ check(enum event event, bool expect_forwarded)
                                         .image_dim = GLSL_SAMPLER_DIM_2D,
                                         .format = PIPE_FORMAT_R32_SINT,
                                         .dest_type = nir_type_int32,
-                                        .access = event == VOLATILE ? ACCESS_VOLATILE : 0);
+                                        .access = event == VOLATILE ? ACCESS_VOLATILE :
+                                                  event == COHERENT ? ACCESS_COHERENT : 0);
    nir_intrinsic_instr *out = nir_store_ssbo(&b, value, zero, zero,
                                             .align_mul = 4, .write_mask = 0xf);
    nir_validate_shader(b.shader, "before image forwarding");
@@ -616,6 +617,7 @@ main(int argc, char **argv)
    failed += !check(SHARED_BARRIER, true);
    failed += !check(ATOMIC, false);
    failed += !check(VOLATILE, false);
+   failed += !check(COHERENT, false);
    failed += !check(ROBUST_ALIAS_STORE, false);
    failed += !check(ROBUST_ALIAS_OOB, true);
    failed += !check(ROBUST_ATOMIC_OOB, true);

@@ -1165,6 +1165,8 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       bool L = true; /* TODO: when would you want short? */
 
       pack_assert(I, mask != 0);
+      /* The mask field is 4 bits; a wider mask would spill into the offset. */
+      pack_assert(I, mask <= BITFIELD_MASK(4));
       pack_assert(I, format <= 0x10);
 
       bool Rt, Ot;

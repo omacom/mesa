@@ -1757,8 +1757,8 @@ TEST(M5CopySchedule, Agx3bFragmentOccupancyBoundaryNoStepCross)
    }
 }
 
-/* AGX3B SFU latency applies only to non-preamble fragment shaders; a G16G
- * compute loop's FADD/RSQRT/FADD sequence must remain untouched. */
+/* AGX3B SFU latency models RSQRT in non-preamble compute loops, hoisting
+ * RSQRT ahead of independent FADDs to hide SFU latency. */
 TEST(M5CopySchedule, Agx3bComputeLoopSfuOrderUnchanged)
 {
    copy_shader s;
@@ -1791,8 +1791,8 @@ TEST(M5CopySchedule, Agx3bComputeLoopSfuOrderUnchanged)
          ops.push_back(I->op);
    }
    ASSERT_EQ(ops.size(), 3u);
-   EXPECT_EQ(ops[0], AGX_OPCODE_FADD);
-   EXPECT_EQ(ops[1], AGX_OPCODE_RSQRT);
+   EXPECT_EQ(ops[0], AGX_OPCODE_RSQRT);
+   EXPECT_EQ(ops[1], AGX_OPCODE_FADD);
    EXPECT_EQ(ops[2], AGX_OPCODE_FADD);
    ralloc_free(s.mem);
 }
@@ -2267,7 +2267,10 @@ TEST(M5CopySchedule, AGX3BSfuLatencyFragmentNonPreambleOnly)
             rsqrt_pos = pos;
          pos++;
       }
-      EXPECT_LT(first_fadd_pos, rsqrt_pos);
+      if (preamble)
+         EXPECT_LT(first_fadd_pos, rsqrt_pos);
+      else
+         EXPECT_LT(rsqrt_pos, first_fadd_pos);
       ralloc_free(s.mem);
    }
 }
@@ -2987,30 +2990,30 @@ TEST(M5CopySchedule, Agx3bVertexLoopPreserves48HalfAnd96HalfGranules)
     * - 34 halves (cap 40, growth = 6) and 36 halves (cap 40, growth = 4) inside
     *   the 48-half granule actively batch loads / interleave SFUs while staying
     *   <= 48 halves post-RA (max_reg <= 47).
-    * - 82 halves (cap 88, growth = 6) and 84 halves (cap 88, growth = 4) inside
-    *   the 96-half granule actively batch loads / interleave SFUs while staying
-    *   <= 96 halves post-RA (max_reg <= 95). */
+    * - 45, 82, 84, and 90 halves inside the 104-half 1024-thread occupancy
+    *   step actively batch loads / interleave SFUs while staying <= 104 halves
+    *   post-RA (max_reg <= 103). */
    run_granule_case(12, 0, 34, 34, 47, true, true, true);
    run_granule_case(13, 0, 36, 36, 47, true, true, false);
-   run_granule_case(36, 0, 82, 82, 95, true, true, true);
-   run_granule_case(37, 0, 84, 84, 95, true, true, false);
+   run_granule_case(17, 1, 45, 45, 103, true, true, true);
+   run_granule_case(36, 0, 82, 82, 103, true, true, true);
+   run_granule_case(37, 0, 84, 84, 103, true, true, true);
+   run_granule_case(40, 0, 90, 90, 103, true, true, true);
 
-   /* Bail-out edge cases: 45-half pre-RA peak inside the 48-half granule and
-    * 90-half pre-RA peak inside the 96-half granule exceed bound - 8 and must
-    * stay untouched and <= 48 / <= 96 halves post-RA. */
-   run_granule_case(17, 1, 45, 45, 47, true, false, false);
-   run_granule_case(40, 0, 90, 90, 95, true, false, false);
+   /* Bail-out edge case: 98-half pre-RA peak inside the 104-half occupancy
+    * step exceeds 104 - 8 and must stay untouched and <= 104 halves post-RA. */
+   run_granule_case(44, 0, 98, 98, 103, true, false, false);
 
    /* >256-half pre-RA vertex loop must bail cleanly before querying the
     * occupancy table (no UNREACHABLE abort). */
    run_granule_case(130, 0, 260, 280, 0, false, false, false);
 }
 
-/* Parameterized post-RA sweep across pre-RA pressures spanning both AGX3B
- * Dynamic Caching granule boundaries (28..48 halves and 72..96 halves):
- * compares scheduled vs unscheduled post-RA max_reg at every point and
- * confirms active scheduling occurs inside both bands with zero 48-half or
- * 96-half granule crossings introduced after agx_ra(). */
+/* Parameterized post-RA sweep across pre-RA pressures spanning the AGX3B
+ * 48-half granule (28..40 halves) and the 104-half 1024-thread occupancy step
+ * (41..104 halves): compares scheduled vs unscheduled post-RA max_reg at every
+ * point and confirms active scheduling occurs inside both bands with zero
+ * 48-half or 104-half boundary crossings introduced after agx_ra(). */
 TEST(M5CopySchedule, Agx3bVertexLoopGranuleBoundarySweep)
 {
    struct band {
@@ -3019,8 +3022,8 @@ TEST(M5CopySchedule, Agx3bVertexLoopGranuleBoundarySweep)
       unsigned max_post_ra_reg;
    };
    const band bands[] = {
-      {28, 48, 47},
-      {72, 96, 95},
+      {28, 40, 47},
+      {41, 104, 103},
    };
 
    auto build_case = [](copy_shader *s, unsigned target_peak) {
@@ -3375,6 +3378,63 @@ TEST(M5CopySchedule, NonTraversalComputeSplitRematSplitsCrossBlockLiveAlu)
    }
 }
 
+TEST(M5CopySchedule, Agx3bOccupancyRematCapSplitsCrossBlockLiveAlu)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      for (bool is_preamble : {false, true}) {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         struct agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = AGX_CHIP_G17P;
+         b->shader->key = &key;
+         b->shader->stage = stage;
+         b->shader->is_preamble = is_preamble;
+         b->shader->occupancy_remat_cap = 16;
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+
+         agx_block *b0 = agx_start_block(b->shader);
+         agx_block *b1 = agx_test_block(b->shader);
+         agx_block *b2 = agx_test_block(b->shader);
+         agx_block_add_successor(b0, b1);
+         agx_block_add_successor(b1, b2);
+
+         agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+         agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+         agx_index x = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+         agx_index derived = agx_iadd(&bld, x, agx_immediate(7), 0);
+         agx_index keep[14];
+         for (unsigned i = 0; i < 14; ++i)
+            keep[i] = agx_device_load(&bld, base, agx_immediate(i * 4),
+                                      AGX_FORMAT_I32, 1, 0, false);
+
+         bld = agx_init_builder(b->shader, agx_after_block(b1));
+         agx_index acc = keep[0];
+         for (unsigned i = 1; i < 14; ++i)
+            acc = agx_iadd(&bld, acc, keep[i], 0);
+
+         bld = agx_init_builder(b->shader, agx_after_block(b2));
+         agx_index out = agx_iadd(&bld, acc, derived, 0);
+         out = agx_iadd(&bld, out, x, 0);
+         agx_device_store(&bld, out, base, agx_immediate(64), AGX_FORMAT_I32, 1,
+                          0, false);
+         agx_stop(&bld);
+
+         agx_compute_liveness(b->shader);
+         const bool expect_split = !is_preamble;
+         EXPECT_EQ(agx_remat_high_pressure_chains(b->shader), expect_split);
+         unsigned iadds_in_b2 = 0;
+         agx_foreach_instr_in_block(b2, I) {
+            if (I->op == AGX_OPCODE_IADD)
+               iadds_in_b2++;
+         }
+         EXPECT_EQ(iadds_in_b2, expect_split ? 3u : 2u);
+         ralloc_free(mem);
+      }
+   }
+}
+
 TEST(M5CopySchedule, RematChainDeduplicatesClonedConstSourceForTiedFcmpsel)
 {
    void *mem = ralloc_context(NULL);
@@ -3497,4 +3557,144 @@ TEST(M5CopySchedule, CrossBlockExtendedRematDeduplicatesClonedConstSource)
    EXPECT_EQ(cloned_fcmpsel->src[0].value, cloned_fcmpsel->src[2].value);
    EXPECT_EQ(cloned_fcmpsel->src[1].value, cloned_fcmpsel->src[3].value);
    ralloc_free(mem);
+}
+
+/* On AGX3B, single-pass cross-block pure-ALU live-range splitting under spill
+ * pressure (without a compute_split_remat / occupancy_remat_cap retry trial)
+ * clones dead immutable operands alongside the split ALU and keeps tied
+ * fmin/fmax sources deduplicated. */
+TEST(M5CopySchedule, Agx3bCrossBlockSpillRematClonesConstOperand)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   static struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->compute_split_remat = false;
+   b->shader->occupancy_remat_cap = 0;
+   struct agx_shader_info info = {};
+   b->shader->out = &info;
+
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b1, b2);
+
+   agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+   agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+   agx_index x = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+   agx_index c = agx_mov_imm(&bld, 32, 0x3eab77bf);
+   agx_index derived = agx_fcmpsel(&bld, c, x, c, x, AGX_FCOND_LTN);
+
+   /* Push b1 peak past the 192-half AGX3B register budget (100 * 2 = 200). */
+   agx_index keep[100];
+   for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i)
+      keep[i] = agx_device_load(&bld, base, agx_immediate(i * 4),
+                                AGX_FORMAT_I32, 1, 0, false);
+
+   bld = agx_init_builder(b->shader, agx_after_block(b1));
+   agx_index acc = keep[0];
+   for (unsigned i = 1; i < ARRAY_SIZE(keep); ++i)
+      acc = agx_iadd(&bld, acc, keep[i], 0);
+
+   bld = agx_init_builder(b->shader, agx_after_block(b2));
+   agx_index out = agx_fadd(&bld, acc, derived);
+   out = agx_fadd(&bld, out, x);
+   agx_device_store(&bld, out, base, agx_immediate(400), AGX_FORMAT_I32, 1, 0,
+                    false);
+   agx_stop(&bld);
+
+   agx_compute_liveness(b->shader);
+   ASSERT_TRUE(agx_remat_high_pressure_chains(b->shader));
+
+   unsigned mov_imms_in_b2 = 0;
+   agx_instr *cloned_fcmpsel = NULL;
+   agx_foreach_instr_in_block(b2, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM)
+         mov_imms_in_b2++;
+      if (I->op == AGX_OPCODE_FCMPSEL)
+         cloned_fcmpsel = I;
+   }
+
+   ASSERT_NE(cloned_fcmpsel, nullptr);
+   EXPECT_EQ(mov_imms_in_b2, 1u);
+   EXPECT_NE(cloned_fcmpsel->src[0].value, c.value);
+   EXPECT_EQ(cloned_fcmpsel->src[0].value, cloned_fcmpsel->src[2].value);
+   EXPECT_EQ(cloned_fcmpsel->src[1].value, cloned_fcmpsel->src[3].value);
+   ralloc_free(mem);
+}
+
+TEST(M5CopySchedule, Agx3bComputeSplitRematAndTrialCoalesce)
+{
+   for (bool split_remat : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->compute_split_remat = split_remat;
+      struct agx_shader_info info = {};
+      b->shader->out = &info;
+
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      vec.kill = true;
+      agx_instr *split = agx_split(b, 2, vec);
+      EXPECT_EQ(agx_trial_coalesces_split(b->shader, split), split_remat);
+      ralloc_free(mem);
+   }
+
+   for (bool split_remat : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->compute_split_remat = split_remat;
+      struct agx_shader_info info = {};
+      b->shader->out = &info;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+
+      agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+      agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+      agx_index packed = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+      agx_index lo = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index hi = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(&bld, lo, agx_immediate(0), packed, agx_immediate(0), 0);
+      agx_bfeil_to(&bld, hi, agx_immediate(0), packed, agx_immediate(8), 0);
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(&bld, c0, 2);
+      col0->src[0] = lo;
+      col0->src[1] = hi;
+      agx_device_store(&bld, c0, base, agx_immediate(0), AGX_FORMAT_I32, 0x3, 0,
+                       false);
+
+      bld = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(&bld, c1, 2);
+      col1->src[0] = lo;
+      col1->src[1] = hi;
+      agx_device_store(&bld, c1, base, agx_immediate(16), AGX_FORMAT_I32, 0x3, 0,
+                       false);
+      agx_stop(&bld);
+
+      agx_compute_liveness(b->shader);
+      EXPECT_EQ(agx_remat_high_pressure_chains(b->shader), split_remat);
+      unsigned bfeils_in_b1 = 0;
+      agx_foreach_instr_in_block(b1, I) {
+         if (I->op == AGX_OPCODE_BFEIL)
+            bfeils_in_b1++;
+      }
+      EXPECT_EQ(bfeils_in_b1, split_remat ? 2u : 0u);
+      ralloc_free(mem);
+   }
 }

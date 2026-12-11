@@ -147,6 +147,7 @@ struct vk_meta_device {
    bool specialize_single_layer_buffer_upload;
 
    bool use_rect_list_pipeline;
+   bool sw_clamp_int_blits;
 
    struct {
       /* Optimal workgroup size for each possible chunk size. This should be

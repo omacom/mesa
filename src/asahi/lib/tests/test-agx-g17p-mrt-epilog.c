@@ -938,6 +938,95 @@ test_g18g_mrt_epilog_tile_budget(void)
    return true;
 }
 
+/* G18G 2x/4x MSAA passes wider than 48 B/sample spill excess attachments
+ * through the Gen10 native eMRT table (AGX_NIR_TEXTURE_GENERATION_G18G).
+ * Verify that spilled stores are ordered before resident tile ops (keeping
+ * resident partitions ascending) and lower/pack cleanly to AGX3D. */
+static bool
+test_g18g_msaa_native_spills(void)
+{
+   for (unsigned samples = 2; samples <= 4; samples += 2) {
+      struct agx_fs_epilog_key key = {
+         .link = {
+            .size_32 = 0xf,
+            .loc_written = 0xf,
+         },
+         .nr_samples = samples,
+         .native_imageblock = true,
+         .max_sample_size_B = 48,
+         .max_bytes_per_tile = 98304,
+         .max_samples_per_tile = 2048,
+         .native_spills = true,
+         .native_spill_generation = 10,
+         .emrt_heap_base = 20,
+      };
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+      memset(key.remap, -1, sizeof(key.remap));
+      for (unsigned rt = 0; rt < 5; ++rt) {
+         key.rt_formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         key.blend.rt[rt].colormask = 0xf;
+         key.blend.rt[rt].mode = blend_mode(false);
+         if (rt >= 1)
+            key.remap[rt] = rt - 1;
+      }
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "G18G MSAA native spilled MRT epilog");
+      agx_nir_fs_epilog(&b, &key);
+
+      unsigned bindless_stores = 0;
+      unsigned tile_stores = 0;
+      bool lowered_to_2d = true;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
+               bindless_stores++;
+               lowered_to_2d &=
+                  nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D;
+            } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+               tile_stores++;
+            }
+         }
+      }
+
+      agx_nir_lower_g18_tile_samples(b.shader, samples);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key backend = {
+         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+         .dev.emit_agx3d = true,
+         .dev.chip = AGX_CHIP_G18G,
+         .fs.nr_samples = samples,
+         .secondary = true,
+      };
+      BITSET_SET(backend.g17p_tile_partitions, 0);
+      BITSET_SET(backend.g17p_tile_partitions, 16);
+      BITSET_SET(backend.g17p_tile_partitions, 32);
+
+      struct agx_shader_part part = {0};
+      bool compiled =
+         agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+      free(part.binary);
+      ralloc_free(b.shader);
+
+      if (bindless_stores != 2 || tile_stores != 3 ||
+          !lowered_to_2d || !compiled) {
+         fprintf(stderr,
+                 "G18G %ux MSAA native spilled MRT epilog failed "
+                 "(bindless=%u tile=%u 2d=%u compiled=%u)\n",
+                 samples, bindless_stores, tile_stores, lowered_to_2d,
+                 compiled);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
@@ -954,6 +1043,9 @@ main(void)
       return 1;
 
    if (!test_agx3_spilled_mrt_16bit_epilog())
+      return 1;
+
+   if (!test_g18g_msaa_native_spills())
       return 1;
 
    if (!test_agx3_image_store_widening())

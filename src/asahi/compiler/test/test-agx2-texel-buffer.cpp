@@ -57,6 +57,13 @@ lower_agx2_buffer_shader(nir_shader *shader)
       progress |= nir_opt_dead_cf(shader);
       progress |= nir_opt_dce(shader);
    } while (progress);
+   /* libagx reads an RGB32 texel with vload3 (three scalar words); the
+    * compiler merges them the way agx_optimize_loop_nir does. */
+   nir_load_store_vectorize_options vec_opts = {};
+   vec_opts.modes = (nir_variable_mode)(nir_var_mem_global | nir_var_mem_constant);
+   vec_opts.callback = agx_mem_vectorize_cb;
+   nir_opt_load_store_vectorize(shader, &vec_opts);
+   nir_opt_dce(shader);
    nir_validate_shader(shader, "after AGX2 texture lowering");
 }
 

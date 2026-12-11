@@ -559,15 +559,13 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
 }
 
 /*
- * HAL300 varying tables (agx_chip_uses_shade_model_5(): M5 G17G/G17S/G17C and
- * M6 G18G) select perspective-correct coefficients with shade model 5. AGX2's
- * 7 sets them up linearly there, which only a
- * clip-space W other than 1 exposes: a constant colour reads back as c * W,
- * the shader's 1/W divide applied to an undivided coefficient (dEQP
- * fill_rules.projected; gpu/persp1.c measures 5 exact, 7/3/1/4 not). On G18G
- * es2gears' lit gears saturated to white and yellow and Google Maps' area
- * fills to the R11G11B10F maximum; against llvmpipe with constant and
- * per-vertex W at 1, 2 and 4 samples, 5 is exact.
+ * M5 varying tables (agx_chip_uses_shade_model_5(): G17G/G17S/G17C/G17D)
+ * rewrite smooth perspective bindings from shade model 7 to 5. On G18G (M6),
+ * shade model 7 stores unscaled constant planes tagged with the constant
+ * marker in A (which produced c * W before native projective f32mul.ep4
+ * landed), and with agx_persp_mul_agx3() + cf_constant_marker() shade model 7
+ * handles both non-unit W gradients and bit-exact constant planes without
+ * shade model 5's plane-equation quantization error.
  */
 void
 agx_cf_bindings_select_perspective(void *out, const struct agx_varyings_fs *fs)

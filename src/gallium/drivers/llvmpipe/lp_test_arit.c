@@ -95,6 +95,18 @@ static float negf(float x)
 }
 
 
+static float minonef(float x)
+{
+   return fminf(x, 1.0f);
+}
+
+
+static float maxzerof(float x)
+{
+   return fmaxf(x, 0.0f);
+}
+
+
 static float sgnf(float x)
 {
    if (x > 0.0f) {
@@ -303,6 +315,20 @@ WRAP(ceilf)
 #define ceilf wrap_ceilf
 #endif
 
+static LLVMValueRef
+build_min_one(struct lp_build_context *bld, LLVMValueRef a)
+{
+   return lp_build_min(bld, a, bld->one);
+}
+
+
+static LLVMValueRef
+build_max_zero(struct lp_build_context *bld, LLVMValueRef a)
+{
+   return lp_build_max(bld, a, bld->zero);
+}
+
+
 static const struct unary_test_t
 unary_tests[] = {
    {"abs", &lp_build_abs, &fabsf, sgn_values, ARRAY_SIZE(sgn_values), 20.0 },
@@ -322,6 +348,8 @@ unary_tests[] = {
    {"floor", &lp_build_floor, &floorf, round_values, ARRAY_SIZE(round_values), 24.0 },
    {"ceil", &lp_build_ceil, &ceilf, round_values, ARRAY_SIZE(round_values), 24.0 },
    {"fract", &lp_build_fract_safe, &fractf, fract_values, ARRAY_SIZE(fract_values), 24.0 },
+   {"min1", &build_min_one, &minonef, fract_values, ARRAY_SIZE(fract_values), 24.0 },
+   {"max0", &build_max_zero, &maxzerof, fract_values, ARRAY_SIZE(fract_values), 24.0 },
 };
 
 
@@ -474,15 +502,19 @@ test_unary(unsigned verbose, FILE *fp, const struct unary_test_t *test, unsigned
             continue;
          }
 
-         if (test->ref == &nearbyintf && length == 2 &&
+         if (test->ref == &nearbyintf &&
              !util_get_cpu_caps()->has_altivec &&
              !util_get_cpu_caps()->has_neon &&
              DETECT_ARCH_S390 == false &&
              !util_get_cpu_caps()->has_sse4_1 &&
+             !(util_get_cpu_caps()->has_sse2 &&
+               (length == 1 || length == 4
+                || (util_get_cpu_caps()->has_avx && length == 8))) &&
+             !(LLVM_VERSION_MAJOR >= 22 && util_get_cpu_caps()->has_lsx &&
+               32 * length <= util_get_cpu_caps()->max_vector_bits) &&
              ref != roundf(testval)) {
-            /* FIXME: The generic (non SSE) path in lp_build_iround, which is
-             * always taken for length==2 regardless of native round support,
-             * does not round to even. */
+            /* FIXME: The generic (non SSE) path in lp_build_iround does
+             * not round to even. */
             expected_pass = false;
          }
 

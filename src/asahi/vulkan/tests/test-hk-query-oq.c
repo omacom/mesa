@@ -80,6 +80,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    abort();
 }
 
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -1828,6 +1844,43 @@ test_oq_narrow_sync_and_compute_fold(void)
            dispatched[0].writes == 4 &&
            (cull->sync.kind & HK_SYNC_STAMP) != 0 &&
            cmd->sync.last[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM] == cull);
+   }
+
+   /* 2b. G18G negative: precompiled helpers rotate off any occupied compute
+    *     stream (stats.cmds > 0) onto a new tail stream, so G18G must never
+    *     fold deferred OQ post_gfx into a following occupied compute stream
+    *     (even when unsealed), whether the post_gfx is non-stampable (>3 OQs)
+    *     or kept due to a later query consumer. */
+   for (unsigned kept_by_consumer = 0; kept_by_consumer < 2;
+        ++kept_by_consumer) {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *r1 = add(cmd, false);
+      const unsigned nq = kept_by_consumer ? 1 : 4;
+      struct hk_cs *post = add_post(cmd, r1, nq, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      struct hk_cs *prepass = add(cmd, true);
+      prepass->stats.cmds = 2;
+      if (kept_by_consumer) {
+         struct hk_cs *qcopy = add(cmd, true);
+         qcopy->stats.cmds = 1;
+         qcopy->query_access = true;
+         qcopy->sync.dep[HK_SYNC_VDM].cut = r1;
+         qcopy->sync.dep[HK_SYNC_CDM].cut = prepass;
+      }
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T(kept_by_consumer
+           ? "G18G: kept OQ post_gfx does not fold into occupied compute before query consumer"
+           : "G18G: non-stampable OQ post_gfx does not fold into occupied compute",
+        nstreams(cmd) == (kept_by_consumer ? 4u : 3u) &&
+           listed(cmd, post) && ndispatched == 1 &&
+           dispatched[0].cs == post && dispatched[0].writes == nq &&
+           !prepass->imm_writes.size &&
+           (prepass->sync.kind & HK_SYNC_STAMP) == 0);
    }
 
    /* 3. Negative: a following query-access compute stream must NOT absorb

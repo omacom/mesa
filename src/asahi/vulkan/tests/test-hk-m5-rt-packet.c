@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "hk_nir_m5_rt_packet.h"
+#include "compiler/spirv/spirv.h"
 
 static const nir_shader_compiler_options options = {
    .lower_fdiv = true,
@@ -82,25 +83,45 @@ main(void)
    EXPECT(fold(hk_m5_rt_admit_tmax(&b, nir_imm_float(&b, INFINITY))), fbits(INFINITY));
 
    /* Callback control word: always sets FORCE_CALLBACK and COMMIT_OPAQUE,
-    * shear axes (swapped on negative major component), and low 8 bits of
-    * cull_mask. */
+    * shear axes (swapped on negative major component), mutually-exclusive
+    * facing cull (bits 8..9), and low 8 bits of cull_mask. */
    const uint32_t cb_base =
       HK_M5_RT_CTRL_FORCE_CALLBACK | HK_M5_RT_CTRL_COMMIT_OPAQUE;
    /* +Z major: kx = 0 (x), ky = 1 (y). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0xff), v3(0, 0, 1))),
           cb_base | (0u << 2) | (1u << 4) | (0xffu << 18));
    /* -Z major: shear axes swap -> kx = 1 (y), ky = 0 (x). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0xff), v3(0, 0, -1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0xff), v3(0, 0, -1))),
           cb_base | (1u << 2) | (0u << 4) | (0xffu << 18));
    /* +X major: kx = 1 (y), ky = 2 (z); only low 8 bits of cull_mask kept. */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
           cb_base | (1u << 2) | (2u << 4) | (0xf0u << 18));
    /* -Y major: kx = 0 (x), ky = 2 (z). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 1), v3(0, -3, 1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 1), v3(0, -3, 1))),
           cb_base | (0u << 2) | (2u << 4) | (1u << 18));
    /* +Y major: kx = 2 (z), ky = 0 (x). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0x5a), v3(0, 3, 1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0x5a), v3(0, 3, 1))),
           cb_base | (2u << 2) | (0u << 4) | (0x5au << 18));
+   /* Facing cull flags: back -> 1, front -> 2, both -> 0 (software fallback). */
+   EXPECT(fold(hk_m5_rt_callback_control(
+             &b, nir_imm_int(&b, SpvRayFlagsCullBackFacingTrianglesKHRMask),
+             nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (1u << 8) | (0xffu << 18));
+   EXPECT(fold(hk_m5_rt_callback_control(
+             &b, nir_imm_int(&b, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
+             nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (2u << 8) | (0xffu << 18));
+   EXPECT(fold(hk_m5_rt_callback_control(
+             &b,
+             nir_imm_int(&b, SpvRayFlagsCullBackFacingTrianglesKHRMask |
+                             SpvRayFlagsCullFrontFacingTrianglesKHRMask),
+             nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (0xffu << 18));
 
    /* Bound encoding rounds up. */
    EXPECT(fold(hk_m5_rt_encode_bound(&b, nir_imm_int(&b, 0x3a800000))), 0x1d40);
@@ -125,6 +146,61 @@ main(void)
    ray.root_min = v3(NAN, NAN, NAN);
    ray.root_max = v3(NAN, NAN, NAN);
    EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (1u << 18));
+
+   /* Dynamic (non-constant) root bounds must keep a NaN-preserving guard
+    * through nir_opt_algebraic; otherwise feq(d, d) folds to true and empty
+    * structures emit saturated NaN bounds at runtime. */
+   {
+      nir_builder db =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "dyn");
+      nir_def *addr = nir_imm_int64(&db, 0x2000);
+      nir_def *b0 = nir_load_global(&db, 4, 32, addr, .align_mul = 16);
+      nir_def *b1 =
+         nir_load_global(&db, 2, 32, nir_iadd_imm(&db, addr, 16), .align_mul = 8);
+      struct hk_m5_rt_ray dray = {
+         .origin = nir_imm_vec3(&db, 0, 0, 0),
+         .direction = nir_imm_vec3(&db, 0, 0.5f, 1),
+         .tmin = nir_imm_float(&db, 0),
+         .tmax = nir_imm_float(&db, 10),
+         .flags = nir_imm_int(&db, 0),
+         .cull_mask = nir_imm_int(&db, 0xff),
+         .root_min = nir_vec3(&db, nir_channel(&db, b0, 0),
+                              nir_channel(&db, b0, 1), nir_channel(&db, b0, 2)),
+         .root_max = nir_vec3(&db, nir_channel(&db, b0, 3),
+                              nir_channel(&db, b1, 0), nir_channel(&db, b1, 1)),
+      };
+      nir_store_global(&db, hk_m5_rt_setup(&db, &dray),
+                       nir_imm_int64(&db, 0x3000), .align_mul = 4,
+                       .write_mask = 1);
+      bool progress;
+      do {
+         progress = false;
+         progress |= nir_opt_copy_prop(db.shader);
+         progress |= nir_opt_fp_math_ctrl(db.shader);
+         progress |= nir_opt_algebraic(db.shader);
+         progress |= nir_opt_constant_folding(db.shader);
+         progress |= nir_opt_dce(db.shader);
+      } while (progress);
+
+      bool found_nan_check = false;
+      nir_foreach_block(block, db.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if ((alu->op == nir_op_fneu || alu->op == nir_op_feq) &&
+                nir_alu_instr_is_nan_preserve(alu) &&
+                alu->src[0].src.ssa == alu->src[1].src.ssa) {
+               found_nan_check = true;
+            }
+         }
+      }
+      if (!found_nan_check) {
+         fprintf(stderr, "hk_m5_rt_setup: NaN guard folded away by nir_opt_algebraic\n");
+         failures++;
+      }
+      ralloc_free(db.shader);
+   }
 
    ralloc_free(b.shader);
    glsl_type_singleton_decref();

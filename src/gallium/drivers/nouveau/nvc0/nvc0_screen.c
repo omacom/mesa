@@ -86,9 +86,12 @@ nvc0_screen_is_format_supported(struct pipe_screen *pscreen,
        nouveau_screen(pscreen)->class_3d != NVEA_3D_CLASS)
       return false;
 
-   /* shared is always supported */
+   /* shared is always supported, and OpenCL has no extra requirements here
+    * beyond the regular sampler view and shader image bindings.
+    */
    bindings &= ~(PIPE_BIND_LINEAR |
-                 PIPE_BIND_SHARED);
+                 PIPE_BIND_SHARED |
+                 PIPE_BIND_OPENCL);
 
    if (bindings & PIPE_BIND_SHADER_IMAGE) {
       if (format == PIPE_FORMAT_B8G8R8A8_UNORM &&
@@ -204,6 +207,7 @@ nvc0_init_screen_caps(struct nvc0_screen *screen)
    caps->max_texel_buffer_elements = 128 * 1024 * 1024;
    caps->glsl_feature_level = 430;
    caps->glsl_feature_level_compatibility = 430;
+   caps->fs_sample_variables = true;
    caps->max_render_targets = 8;
    caps->max_dual_source_render_targets = 1;
    caps->viewport_subpixel_bits =
@@ -229,7 +233,6 @@ nvc0_init_screen_caps(struct nvc0_screen *screen)
    caps->device_type = dev->info.type == NV_DEVICE_TYPE_DIS
       ? PIPE_DEVICE_TYPE_DISCRETE_GPU
       : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
-   caps->endianness = PIPE_ENDIAN_LITTLE;
    caps->max_shader_patch_varyings = 30;
    caps->max_window_rectangles = NVC0_MAX_WINDOW_RECTANGLES;
    caps->max_conservative_raster_subpixel_precision_bias = class_3d >= GM200_3D_CLASS ? 8 : 0;

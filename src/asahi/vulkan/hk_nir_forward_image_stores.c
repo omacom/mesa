@@ -226,8 +226,10 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
       return;
    }
 
-   /* Volatile image reads must reach memory, not a remembered store. */
-   if (load && (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+   /* Volatile, coherent, or atomic image reads must reach memory, not a
+    * remembered store. */
+   if (load && (nir_intrinsic_access(intr) &
+                (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       t->unsupported = true;
 
    const enum pipe_format format = nir_intrinsic_format(intr);

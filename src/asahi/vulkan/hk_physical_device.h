@@ -89,6 +89,10 @@ struct hk_physical_device {
 
    simple_mtx_t debug_compile_lock;
 
+   /* Lazily initialized NIR library for software FP64 lowering. */
+   struct nir_shader *float64_shader;
+   simple_mtx_t float64_lock;
+
    /* Whether any [SU]SCALED format has sampled-image (or input-attachment)
     * features. Only then can a valid application descriptor carry a nonzero
     * hk_sampled_image_descriptor_sw::scaled_conversion kind. */
@@ -98,14 +102,17 @@ struct hk_physical_device {
    /* Set once a device of this GPU creates a sampler whose border colour G17P
     * shaders must emulate (hk_CreateSampler). Shaders compiled before then
     * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); the shader cache key carries it. Per physical device
-    * because the cache key is computed from it (hk_hash_graphics_state). */
+    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
    /* Set once a device of this GPU creates an image view with a non-zero
     * relative minLod (hk_image_view_init). Shaders compiled before then leave
     * image-view minLod emulation out and are replaced by emulating twins when
-    * bound (hk_min_lod_twin); the shader cache key carries it. */
+    * bound (hk_min_lod_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without minLod-eligible sampling stay cached. */
    uint32_t min_lod_emulation;
 
    /* Set once a device of this GPU creates a sparse-residency buffer
@@ -147,6 +154,9 @@ void hk_cache_identity(const uint8_t build_sha[32],
 void hk_border_emulation_recall(struct hk_physical_device *pdev);
 void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
+struct hk_instance;
+bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
+                                     enum agx_chip chip);
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);

@@ -61,6 +61,7 @@ struct hk_descriptor_set_layout {
     * software descriptor bias; descriptor generation alone does not select
     * this ABI because Gen9 covers several distinct chips. */
    bool native_sampler_indices;
+   bool border_swizzle_from_image;
 
    /* Precomputed at layout creation: true if the layout or any binding permits
     * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
@@ -69,6 +70,15 @@ struct hk_descriptor_set_layout {
    /* Precomputed at layout creation: true if any vertex-visible image binding
     * permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_uab_vs_images;
+
+   /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
+    * binding without layout or binding flags is visible to compute shaders and
+    * needs CPU backing provenance (hk_descriptor_set::storage_backings). */
+   bool has_compute_storage_backing;
+
+   /* Precomputed at layout creation: true if any binding carries immutable
+    * samplers that must be initialized on vkAllocateDescriptorSets(). */
+   bool has_immutable_samplers;
 
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */

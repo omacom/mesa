@@ -268,8 +268,9 @@ TEST(MinmaxCanonical, FmulzAbsMinEdgeCasesAndGuards)
       nir_def *aa = nir_fabs(&nb, a);
       nir_def *rhs = use_pos_const ? nir_imm_float(&nb, 2.5f) : aa;
       nir_def *mn = nir_fmin_agx(&nb, aa, rhs);
+      nir_def *other = nir_fadd(&nb, a, nir_imm_float(&nb, 1.0f));
       nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
-                               nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, a));
+                               nir_imm_float(&nb, 0.0f), other);
       nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
       ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
       NIR_PASS(_, nb.shader, nir_opt_dce);
@@ -317,6 +318,267 @@ TEST(MinmaxCanonical, FmulzAbsMinEdgeCasesAndGuards)
       }
       EXPECT_EQ(mods, 0u);
       EXPECT_EQ(cmps, 2u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Redundant zero guard around fmul(a, a) folds away completely, even when
+    * preserve_signed_zero is set, because (+0)*(+0) == (-0)*(-0) == +0.0. */
+   for (bool sz_pres : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmul self zero guard");
+      if (sz_pres)
+         nb.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *sq = nir_fmul(&nb, a, a);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), sq);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "fmul self zero guard");
+      unsigned bcsels = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  bcsels++;
+      EXPECT_EQ(bcsels, 0u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Zero guard around fmul(a, finite_const) folds under nsz, but stays when
+    * preserve_signed_zero is requested (since (-0.0)*c == -0.0 != +0.0). */
+   for (bool sz_pres : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmul finite partner");
+      if (sz_pres)
+         nb.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *prod = nir_fmul(&nb, a, nir_imm_float(&nb, 64.0f));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), prod);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      bool progress = agx_nir_opt_fmulz_abs_min(nb.shader);
+      nir_validate_shader(nb.shader, "fmul finite partner");
+      EXPECT_EQ(progress, !sz_pres);
+      unsigned bcsels = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  bcsels++;
+      EXPECT_EQ(bcsels, sz_pres ? 1u : 0u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Non-negative fmin_agx operand without explicit fabs (e.g. fsat) splits. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz nonneg operand");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *b = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *sb = nir_fsat(&nb, b);
+      nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), sb);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, sb));
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "fmulz nonneg operand");
+      unsigned fmins = 0, bcsels = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu) {
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  fmins += (op == nir_op_fmin_agx);
+                  bcsels += (op == nir_op_bcsel);
+               }
+      EXPECT_EQ(fmins, 0u);
+      /* sb is finite (fsat), so feq(a, 0.0) also folds away leaving only feq(sb, 0.0). */
+      EXPECT_EQ(bcsels, 1u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Open-coded signed-zero fmax tiebreaker:
+    * - non-zero constant folds away completely via (c & 0x7fffffff) != 0;
+    * - two fabs() operands fold away completely (neither can be -0.0);
+    * - two general operands simplify to feq(a, b) unless FP32 denorms are preserved. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "open-coded sz fmax const");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *c = nir_imm_float(&nb, 0.0001f);
+      nir_def *mm = nir_fmax_agx(&nb, a, c);
+      nir_def *cond = nir_ieq_imm(&nb, nir_iand_imm(&nb, nir_ior(&nb, a, c), 0x7fffffffu), 0);
+      nir_def *sel = nir_bcsel(&nb, cond, nir_iand(&nb, a, c), mm);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "open-coded sz fmax const");
+      unsigned bcsels = 0, fmaxs = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu) {
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  bcsels += (op == nir_op_bcsel);
+                  fmaxs += (op == nir_op_fmax_agx);
+               }
+      EXPECT_EQ(bcsels, 0u);
+      EXPECT_EQ(fmaxs, 1u);
+      ralloc_free(nb.shader);
+   }
+
+   for (bool denorm_pres : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "open-coded sz fmax general");
+      if (denorm_pres)
+         nb.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *b = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *mm = nir_fmax_agx(&nb, a, b);
+      nir_def *cond = nir_ieq_imm(&nb, nir_iand_imm(&nb, nir_ior(&nb, a, b), 0x7fffffffu), 0);
+      nir_def *sel = nir_bcsel(&nb, cond, nir_iand(&nb, a, b), mm);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      bool progress = agx_nir_opt_fmulz_abs_min(nb.shader);
+      nir_validate_shader(nb.shader, "open-coded sz fmax general");
+      EXPECT_EQ(progress, !denorm_pres);
+      unsigned feqs = 0, ieqs = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu) {
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  feqs += (op == nir_op_feq);
+                  ieqs += (op == nir_op_ieq);
+               }
+      EXPECT_EQ(feqs, denorm_pres ? 0u : 1u);
+      EXPECT_EQ(ieqs, denorm_pres ? 1u : 0u);
+      ralloc_free(nb.shader);
+   }
+}
+
+static unsigned
+count_alu_op(nir_shader *shader, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_alu &&
+                 nir_instr_as_alu(instr)->op == op;
+   return n;
+}
+
+static unsigned
+count_vector_load_const(nir_shader *shader)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_load_const &&
+                 nir_instr_as_load_const(instr)->def.num_components > 1;
+   return n;
+}
+
+/* bcsel(ieq(iand(ior(a, b), 0x7fffffff), 0), iand(a, b), fmax_agx(a, b)) */
+static nir_def *
+open_coded_sz_fmax(nir_builder *nb, nir_def *a, nir_def *b)
+{
+   nir_def *cond = nir_ieq_imm(
+      nb, nir_iand_imm(nb, nir_ior(nb, a, b), 0x7fffffffu), 0);
+   return nir_bcsel(nb, cond, nir_iand(nb, a, b), nir_fmax_agx(nb, a, b));
+}
+
+TEST(MinmaxCanonical, OpenCodedSignedZeroTiebreakProofs)
+{
+   /* The tiebreak compares raw bits. An operand bounded by a subnormal
+    * constant can flush to +-0 (fadd(u2f32(0), 0x1) or fmax_agx(-1.0, 0x1)
+    * under FP32 FTZ), so it does not prove the tie dead: the select must stay
+    * (in its 3-op feq form). A normal bound still removes it. */
+   for (unsigned mode : {0u, (unsigned)FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32}) {
+      for (bool use_fadd : {false, true}) {
+         for (bool subnormal : {true, false}) {
+            nir_builder nb = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "sz tiebreak bound");
+            nb.shader->info.float_controls_execution_mode = mode;
+            nir_def *x = agx_test_load_preamble(&nb, 1, 32, 0);
+            nir_def *b = agx_test_load_preamble(&nb, 1, 32, 4);
+            nir_def *bound = subnormal ? nir_imm_int(&nb, 1)
+                                       : nir_imm_float(&nb, 1.0f);
+            nir_def *a = use_fadd ? nir_fadd(&nb, nir_u2f32(&nb, x), bound)
+                                  : nir_fmax_agx(&nb, x, bound);
+            nir_store_global(&nb, open_coded_sz_fmax(&nb, a, b),
+                             nir_imm_int64(&nb, 0));
+            ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+            nir_validate_shader(nb.shader, "sz tiebreak bound");
+            EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), subnormal ? 1u : 0u)
+               << "mode " << mode << " fadd " << use_fadd;
+            EXPECT_EQ(count_alu_op(nb.shader, nir_op_feq), subnormal ? 1u : 0u);
+            EXPECT_EQ(count_alu_op(nb.shader, nir_op_ieq), 0u);
+            ralloc_free(nb.shader);
+         }
+      }
+   }
+
+   /* fsat(-0.0) may be -0.0 (NIR leaves the zero of fmax(-0.0, 0.0) open), so
+    * two fsat operands keep the tiebreak; two fabs operands cannot be -0.0
+    * and drop it. */
+   for (bool use_fsat : {true, false}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sz tiebreak fsat");
+      nir_def *x = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *a = use_fsat ? nir_fsat(&nb, x) : nir_fabs(&nb, x);
+      nir_def *b = use_fsat ? nir_fsat(&nb, y) : nir_fabs(&nb, y);
+      nir_store_global(&nb, open_coded_sz_fmax(&nb, a, b),
+                       nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "sz tiebreak fsat");
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), use_fsat ? 1u : 0u);
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_feq), use_fsat ? 1u : 0u);
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_fmax_agx), 1u);
+      ralloc_free(nb.shader);
+   }
+}
+
+TEST(MinmaxCanonical, FmulzAbsMinRescalarizesOnlyFoldedConstants)
+{
+   /* A fold that creates no constant leaves an existing vector constant
+    * alone. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fold keeps vec const");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, a));
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      nir_store_global(&nb, nir_imm_vec2(&nb, 1.0f, 2.0f), nir_imm_int64(&nb, 16));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "fold keeps vec const");
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), 0u);
+      EXPECT_EQ(count_vector_load_const(nb.shader), 1u);
+      ralloc_free(nb.shader);
+   }
+
+   /* A folded compare that reaches a vector through constant folding, with no
+    * constant-condition bcsel, still leaves only scalar constants. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "folded cmp to vec");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *cond = nir_ieq_imm(
+         &nb, nir_iand_imm(&nb, nir_ior(&nb, a, nir_imm_float(&nb, 1.0f)),
+                           0x7fffffffu), 0);
+      nir_def *v = nir_vec2(&nb, nir_b2i32(&nb, cond),
+                            nir_b2i32(&nb, nir_inot(&nb, cond)));
+      nir_store_global(&nb, v, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "folded cmp to vec");
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_ieq), 0u);
+      EXPECT_EQ(count_vector_load_const(nb.shader), 0u);
       ralloc_free(nb.shader);
    }
 }

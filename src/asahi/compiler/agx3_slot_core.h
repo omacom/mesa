@@ -91,6 +91,30 @@ enum agx3_slot_cf {
  * earlier one left in flight.
  */
 
+/* Address ordering metadata for an AGX3 non-coherent device load.
+ *
+ * Issuing two non-coherent device loads from the same base and index while
+ * the first is still in flight in descending or overlapping byte order can
+ * return stale data on AGX3. Track live non-coherent loads per scoreboard
+ * slot; a later load retires any still-pending slot that has overflowed its
+ * tracking cap or holds a live load with the same base (uniform or unmodified
+ * 64-bit GPR pair) and same index (both immediate, or same unmodified 32-bit
+ * index GPR, scale, and signedness) whose exclusive end byte is > the later
+ * load's start byte. Loads with distinct bases or distinct dynamic index
+ * registers stay in flight without serializing.
+ */
+struct agx3_slot_load_order {
+   bool active;
+   bool base_is_uniform;
+   bool has_idx_reg;
+   bool idx_signed;
+   uint8_t idx_shift;
+   uint16_t base_reg;
+   uint16_t idx_reg;
+   int32_t byte_start;
+   int32_t byte_end;
+};
+
 struct agx3_slot_instr {
    bool is_async;   /* produces a scoreboard-tracked result */
    bool drain;      /* retire preceding async operations before a fence */
@@ -114,9 +138,44 @@ struct agx3_slot_instr {
     * never sees those registers. Loads latch their address at issue and keep
     * this clear, which the native corpus requires. */
    bool latches_srcs;
+   /* This asynchronous instruction reads memory through the texture unit
+    * that a later write of the shader may alias: an image load. */
+   bool texture_read;
+   /* This instruction writes memory: an image store through the pixel
+    * backend, or a device store or atomic. Neither path is ordered with the
+    * texture unit, so a texture read issued earlier but still in flight can
+    * return the value this write stores. Retire every slot holding a
+    * texture_read generation before the write. */
+   bool after_texture_reads;
+   /* Retire this asynchronous instruction before the next instruction that
+    * changes the execution mask: an if (or loop) push, an else, a pop or a
+    * break. Set for stack (thread-private storage) loads and stores, and for
+    * a returned G17P device atomic, whose result comes back through the same
+    * TPS reload. A spill-heavy G17P ray tracing kernel that kept them in
+    * flight across such boundaries returned wrong values on hardware, and
+    * passed when the boundaries drained (mesa#2029). Where none is in
+    * flight, the joins keep other results in flight as before. */
+   bool retire_before_cf;
+   /* This asynchronous instruction completes before a later threadgroup
+    * store issues. Set on AGX3B for stack (thread-private storage) loads and
+    * stores, including the TPS reload of a returned G17P atomic. On G16G, a
+    * threadgroup store issued while one of them was still in flight
+    * intermittently left wrong data in threadgroup memory under forced
+    * spilling (mesa#2338). Retiring the stack accesses alone cleared it;
+    * draining at barriers, branches or threadgroup loads did not. The
+    * hardware mechanism is not known, so this wait is the narrowest one
+    * shown to work on hardware, not a redundant one. Threadgroup atomics
+    * and device loads are left out: no failing case needed them. */
+   bool before_local_store;
+   /* A threadgroup store: it first retires every before_local_store
+    * generation still in flight. */
+   bool local_store;
    /* Selected sources read through completion, independently of ordinary
-    * issue-time GPR inputs. Native SMP uses this for its staging group while
-    * its descriptor operands retain the existing issue-time contract. */
+    * issue-time GPR inputs, so a later write of one waits for this
+    * instruction. Native SMP uses this for its staging group, and AGX3C for
+    * register texture and sampler descriptors of SMP and, without
+    * emit_agx3d, the register texture descriptor of TEX
+    * (agx3_pack_binary.c). */
    uint32_t late_src_mask;
    uint8_t preferred_slot; /* 0=round-robin, otherwise required slot */
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
@@ -146,6 +205,7 @@ struct agx3_slot_instr {
    uint8_t join_class;
    uint8_t join_limit;
    bool prefer_join;
+   struct agx3_slot_load_order load_order;
 };
 
 struct agx3_slot_result {

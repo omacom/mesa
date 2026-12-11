@@ -3133,8 +3133,28 @@ static void test_native_asr32(void)
                               AGX3_ALU_HINT_NONE,false,0,bytes,&length));
    assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,1,0,1,
                               AGX3_ALU_HINT_NONE,false,0,bytes,&length));
-   assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,0,0,1,
+   assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3B,0,0,1,
                               AGX3_ALU_HINT_NONE,false,64,bytes,&length));
+   assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,0,0,1,
+                              AGX3_ALU_HINT_NONE,false,256,bytes,&length));
+   const uint16_t gpu1_waits[] = {64, 128, 0xff};
+   for (unsigned w = 0; w < sizeof(gpu1_waits) / sizeof(gpu1_waits[0]); ++w) {
+      uint8_t m5_bytes[AGX3_ALU_MAX_LENGTH], m5_length = 0;
+      assert(agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,4,2,24,
+                                AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                bytes,&length));
+      assert(agx3_alu_asr_imm_m5(4,2,false,false,24,
+                                 AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                 m5_bytes,&m5_length));
+      assert(length == m5_length && memcmp(bytes,m5_bytes,length) == 0);
+      assert(agx3_alu_asr_imm16_to32(AGX_ISA_ENCODING_AGX3C,4,3,8,
+                                     AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                     bytes,&length));
+      assert(agx3_alu_asr_imm_m5(4,3,false,true,8,
+                                 AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                 m5_bytes,&m5_length));
+      assert(length == m5_length && memcmp(bytes,m5_bytes,length) == 0);
+   }
    puts("M5 ASR32:4 native vectors and invalid operands PASS");
 }
 
@@ -3146,6 +3166,17 @@ static void test_native_asr16(void)
    exact(bytes,length,"a7015602020404606200");
    assert(!agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3B,2,2,16,
                                AGX3_ALU_HINT_DISCARD,false,32,bytes,&length));
+   assert(!agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3B,2,2,1,
+                               AGX3_ALU_HINT_DISCARD,false,64,bytes,&length));
+   assert(!agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3C,2,2,1,
+                               AGX3_ALU_HINT_DISCARD,false,256,bytes,&length));
+   uint8_t m5_bytes[AGX3_ALU_MAX_LENGTH], m5_length = 0;
+   assert(agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3C,2,2,8,
+                              AGX3_ALU_HINT_DISCARD,false,128,bytes,&length));
+   assert(agx3_alu_asr_imm_m5(2,2,true,true,8,
+                              AGX3_ALU_HINT_DISCARD,false,128,
+                              m5_bytes,&m5_length));
+   assert(length == m5_length && memcmp(bytes,m5_bytes,length) == 0);
    puts("Native ASR16 exact Apple immediate/dead vector PASS");
 }
 
@@ -3191,6 +3222,64 @@ static void test_native_narrow_multiply(void)
    assert(!agx3_alu_fmul_narrow(AGX_ISA_ENCODING_AGX3C,0,src,odd_hints,
                                  false,256,bytes,&len));
    puts("M5 narrow multiply: four native half4 vectors and bounds PASS");
+}
+
+static void test_native_bf16_narrow(void)
+{
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+   const uint16_t src2[] = {0, 2};
+   const uint16_t src3[] = {0, 2, 4};
+   const uint16_t hi2[] = {254, 252};
+   const uint16_t hi3[] = {254, 252, 250};
+   const enum agx3_alu_hint hints2[] = {
+      AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_DISCARD,
+   };
+   const enum agx3_alu_hint hints3[] = {
+      AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE,
+   };
+
+   for (unsigned e = 0; e < 2; e++) {
+      enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      uint16_t max_wait = e ? 0xffu : 0x3fu;
+
+      assert(agx3_alu_f2bf(enc, 0, 0, AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+      exact(bytes, len, "0101148101024000");
+      assert(agx3_alu_f2bf(enc, 1, 2, AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+      exact(bytes, len, "0183348105024000");
+      assert(agx3_alu_f2bf(enc, 255, 254, AGX3_ALU_HINT_DISCARD, true, max_wait,
+                           bytes, &len));
+      assert(len == (e ? 12 : 8));
+
+      assert(agx3_alu_fadd_bf16(enc, 0, src2, hints2, true, 0, bytes, &len));
+      exact(bytes, len, "0181340301004000");
+      assert(agx3_alu_fadd_bf16(enc, 255, hi2, hints2, true, max_wait, bytes,
+                                &len));
+      assert(len == (e ? 12 : 8));
+
+      assert(agx3_alu_fmul_bf16(enc, 0, src2, hints2, true, 0, bytes, &len));
+      exact(bytes, len, "0181350301004000");
+      assert(agx3_alu_fmul_bf16(enc, 255, hi2, hints2, true, max_wait, bytes,
+                                &len));
+      assert(len == (e ? 14 : 8));
+
+      assert(agx3_alu_ffma_bf16(enc, 0, src3, hints3, true, 0, bytes, &len));
+      exact(bytes, len, "01813603020402004000");
+      assert(agx3_alu_ffma_bf16(enc, 255, hi3, hints3, true, max_wait, bytes,
+                                &len));
+      assert(len == (e ? 16 : 10));
+
+      /* Reject odd 32-bit source, out-of-range reg, and out-of-range waits. */
+      assert(!agx3_alu_f2bf(enc, 0, 1, AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+      assert(!agx3_alu_f2bf(enc, 256, 0, AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+      assert(!agx3_alu_f2bf(enc, 0, 0, AGX3_ALU_HINT_NONE, false, max_wait + 1,
+                            bytes, &len));
+      assert(!agx3_alu_ffma_bf16(enc, 0, (const uint16_t[]){0, 2, 3}, hints3,
+                                 false, 0, bytes, &len));
+   }
+   assert(!agx3_alu_f2bf(AGX_ISA_ENCODING_AGX2, 0, 0, AGX3_ALU_HINT_NONE, false,
+                         0, bytes, &len));
+   puts("Native bf16 narrowing and fused FADD/FMUL/FFMA: PASS");
 }
 
 static void test_native_half_multiply(void)
@@ -6984,6 +7073,7 @@ int main(void){
    test_fadd_minifloat();
    test_u16_to_f32();
    test_agx3b_multislot_wait_fmul_hmul();
+   test_native_bf16_narrow();
    unsigned pass=0,fail=0,unsupported=0;
    for(size_t i=0;i<avn;i++){
       const struct av*v=&avs[i];

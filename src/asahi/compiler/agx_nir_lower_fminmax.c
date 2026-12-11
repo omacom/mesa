@@ -572,6 +572,34 @@ is_float_zero_const(nir_scalar s, unsigned bits)
    return ((nir_scalar_as_uint(s) & mask) & ~sign) == 0;
 }
 
+static bool
+is_float_pos_zero_const(nir_scalar s, unsigned bits)
+{
+   if (!nir_scalar_is_const(s))
+      return false;
+   const uint64_t mask = (UINT64_C(1) << bits) - 1;
+   return (nir_scalar_as_uint(s) & mask) == 0;
+}
+
+static bool
+classify_float_const(nir_scalar s, unsigned bits, bool *is_zero,
+                     bool *is_neg, bool *is_subnorm, bool *is_inf, bool *is_nan)
+{
+   if (!nir_scalar_is_const(s))
+      return false;
+   const uint64_t sign = UINT64_C(1) << (bits - 1);
+   const uint64_t mask = (sign << 1) - 1;
+   const uint64_t mant = (UINT64_C(1) << (bits == 16 ? 10 : 23)) - 1;
+   const uint64_t exp = (sign - 1) & ~mant;
+   const uint64_t w = nir_scalar_as_uint(s) & mask;
+   *is_neg = (w & sign) != 0;
+   *is_zero = (w & ~sign) == 0;
+   *is_subnorm = (w & exp) == 0 && (w & mant) != 0;
+   *is_inf = (w & exp) == exp && (w & mant) == 0;
+   *is_nan = (w & exp) == exp && (w & mant) != 0;
+   return true;
+}
+
 static nir_scalar
 strip_abs_neg_for_zero_cmp(nir_scalar s)
 {
@@ -582,22 +610,513 @@ strip_abs_neg_for_zero_cmp(nir_scalar s)
    return s;
 }
 
+/* True if s is provably >= 0.0 (or NaN, never strictly negative < 0.0).
+ * Safe for rewriting minNum(a, b) == 0.0 -> a == 0.0 || b == 0.0. */
+static bool
+scalar_is_nonneg_or_nan(nir_scalar s, unsigned bits, unsigned depth)
+{
+   if (depth > 6)
+      return false;
+   bool is_zero, is_neg, is_subnorm, is_inf, is_nan;
+   if (classify_float_const(s, bits, &is_zero, &is_neg, &is_subnorm, &is_inf,
+                            &is_nan))
+      return is_zero || is_nan || !is_neg;
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_fabs:
+   case nir_op_fsat:
+   case nir_op_u2f32:
+   case nir_op_u2f16:
+   case nir_op_b2f32:
+   case nir_op_b2f16:
+   case nir_op_fsqrt:
+   case nir_op_fexp2:
+      return true;
+   case nir_op_fmax:
+   case nir_op_fmax_agx: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      bool z, ng, sub, inf, nan;
+      if (classify_float_const(a, bits, &z, &ng, &sub, &inf, &nan) &&
+          !nan && (z || !ng))
+         return true;
+      if (classify_float_const(b, bits, &z, &ng, &sub, &inf, &nan) &&
+          !nan && (z || !ng))
+         return true;
+      return scalar_is_nonneg_or_nan(a, bits, depth + 1) &&
+             scalar_is_nonneg_or_nan(b, bits, depth + 1);
+   }
+   case nir_op_fmin:
+   case nir_op_fmin_agx:
+   case nir_op_fadd:
+      return scalar_is_nonneg_or_nan(nir_scalar_chase_alu_src(s, 0), bits,
+                                     depth + 1) &&
+             scalar_is_nonneg_or_nan(nir_scalar_chase_alu_src(s, 1), bits,
+                                     depth + 1);
+   case nir_op_fmul: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_equal(a, b))
+         return true;
+      return scalar_is_nonneg_or_nan(a, bits, depth + 1) &&
+             scalar_is_nonneg_or_nan(b, bits, depth + 1);
+   }
+   case nir_op_bcsel:
+      return scalar_is_nonneg_or_nan(nir_scalar_chase_alu_src(s, 1), bits,
+                                     depth + 1) &&
+             scalar_is_nonneg_or_nan(nir_scalar_chase_alu_src(s, 2), bits,
+                                     depth + 1);
+   default:
+      return false;
+   }
+}
+
+/* True if s is provably finite (never +-inf and never NaN). */
+static bool
+scalar_is_finite(nir_scalar s, unsigned bits, unsigned depth)
+{
+   if (depth > 6)
+      return false;
+   bool is_zero, is_neg, is_subnorm, is_inf, is_nan;
+   if (classify_float_const(s, bits, &is_zero, &is_neg, &is_subnorm, &is_inf,
+                            &is_nan))
+      return !is_inf && !is_nan;
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_u2f32:
+   case nir_op_i2f32:
+   case nir_op_b2f32:
+   case nir_op_b2f16:
+   case nir_op_fsat:
+      return true;
+   case nir_op_fabs:
+   case nir_op_fneg:
+      return scalar_is_finite(nir_scalar_chase_alu_src(s, 0), bits, depth + 1);
+   case nir_op_fmin:
+   case nir_op_fmin_agx:
+   case nir_op_fmax:
+   case nir_op_fmax_agx:
+      return scalar_is_finite(nir_scalar_chase_alu_src(s, 0), bits, depth + 1) &&
+             scalar_is_finite(nir_scalar_chase_alu_src(s, 1), bits, depth + 1);
+   case nir_op_bcsel:
+      return scalar_is_finite(nir_scalar_chase_alu_src(s, 1), bits, depth + 1) &&
+             scalar_is_finite(nir_scalar_chase_alu_src(s, 2), bits, depth + 1);
+   default:
+      return false;
+   }
+}
+
+/* True if s is provably != 0.0 (and != subnormal when ftz is enabled). */
+static bool
+scalar_is_nonzero(nir_scalar s, unsigned bits, bool ftz, unsigned depth)
+{
+   if (depth > 6)
+      return false;
+   bool is_zero, is_neg, is_subnorm, is_inf, is_nan;
+   if (classify_float_const(s, bits, &is_zero, &is_neg, &is_subnorm, &is_inf,
+                            &is_nan))
+      return !is_zero && !is_nan && (!ftz || !is_subnorm);
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_fabs:
+   case nir_op_fneg:
+      return scalar_is_nonzero(nir_scalar_chase_alu_src(s, 0), bits, ftz,
+                               depth + 1);
+   case nir_op_fmax:
+   case nir_op_fmax_agx: {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar o = nir_scalar_chase_alu_src(s, i);
+         if (classify_float_const(o, bits, &is_zero, &is_neg, &is_subnorm,
+                                  &is_inf, &is_nan) &&
+             !is_nan && !is_neg && !is_zero && (!ftz || !is_subnorm))
+            return true;
+      }
+      return false;
+   }
+   case nir_op_fadd: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = i == 0 ? a : b;
+         nir_scalar o = i == 0 ? b : a;
+         if (classify_float_const(c, bits, &is_zero, &is_neg, &is_subnorm,
+                                  &is_inf, &is_nan) &&
+             !is_nan && !is_inf && !is_neg && !is_zero &&
+             (!ftz || !is_subnorm) &&
+             scalar_is_finite(o, bits, depth + 1) &&
+             scalar_is_nonneg_or_nan(o, bits, depth + 1))
+            return true;
+      }
+      return false;
+   }
+   case nir_op_bcsel:
+      return scalar_is_nonzero(nir_scalar_chase_alu_src(s, 1), bits, ftz,
+                               depth + 1) &&
+             scalar_is_nonzero(nir_scalar_chase_alu_src(s, 2), bits, ftz,
+                               depth + 1);
+   default:
+      return false;
+   }
+}
+
+static bool
+shader_ftz(const nir_shader *s, unsigned bits)
+{
+   unsigned mode = s->info.float_controls_execution_mode;
+   if (bits == 16)
+      return (mode & FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16) != 0;
+   return (mode & FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32) != 0;
+}
+
+/* True if s (32-bit float) cannot hold -0.0 (bit pattern 0x80000000).
+ *
+ * fsat is deliberately absent: NIR defines it as fmin(fmax(x, 0.0), 1.0) and
+ * does not specify which zero fmax(-0.0, 0.0) returns, so fsat(-0.0) may be
+ * -0.0.
+ */
+static bool
+scalar_cannot_be_neg_zero(nir_scalar s, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+   if (nir_scalar_is_const(s))
+      return (nir_scalar_as_uint(s) & 0xffffffffu) != 0x80000000u;
+   if (!nir_scalar_is_alu(s))
+      return false;
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_fabs:
+   case nir_op_u2f32:
+   case nir_op_i2f32:
+   case nir_op_b2f32:
+   case nir_op_fexp2:
+      return true;
+   case nir_op_bcsel:
+      return scalar_cannot_be_neg_zero(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1) &&
+             scalar_cannot_be_neg_zero(nir_scalar_chase_alu_src(s, 2),
+                                       depth + 1);
+   default:
+      return false;
+   }
+}
+
+/* True if s (32-bit float) cannot hold +0.0 (bit pattern 0x00000000). */
+static bool
+scalar_cannot_be_pos_zero(nir_scalar s, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+   if (nir_scalar_is_const(s))
+      return (nir_scalar_as_uint(s) & 0xffffffffu) != 0x00000000u;
+   if (!nir_scalar_is_alu(s))
+      return false;
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_fneg:
+      return scalar_cannot_be_neg_zero(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1);
+   case nir_op_bcsel:
+      return scalar_cannot_be_pos_zero(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1) &&
+             scalar_cannot_be_pos_zero(nir_scalar_chase_alu_src(s, 2),
+                                       depth + 1);
+   default:
+      return false;
+   }
+}
+
+/* Match iand(x, mask_val) returning x (order-independent). */
+static bool
+match_iand_const(nir_scalar s, uint64_t *mask_out, nir_scalar *x_out)
+{
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand)
+      return false;
+   nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+   if (nir_scalar_is_const(b)) {
+      *mask_out = nir_scalar_as_uint(b);
+      *x_out = a;
+      return true;
+   }
+   if (nir_scalar_is_const(a)) {
+      *mask_out = nir_scalar_as_uint(a);
+      *x_out = b;
+      return true;
+   }
+   return false;
+}
+
+/* Recognize open-coded IEEE signed-zero fmin/fmax tiebreakers emitted by
+ * frontends:
+ *
+ * 1. Exact integer bit identity:
+ *      ieq/ine(iand(ior(a, #c), #mask), 0) -> false/true whenever (c & mask) != 0
+ *
+ * 2. Two-operand signed-zero tiebreaker (32-bit):
+ *      bcsel(ieq(iand(ior(a, b), 0x7fffffff), 0), iand/ior(a, b), fmax_agx/fmin_agx(a, b))
+ *    -> bare fmax_agx/fmin_agx when either operand is provably non-zero (exact
+ *       bits) or both operands share the same zero sign, or
+ *       bcsel(feq(a, b), iand/ior(a, b), fmax_agx/fmin_agx(a, b)) otherwise
+ *       when FP32 denorms are not preserved (3 instructions instead of 6,
+ *       dropping the 0x7fffffff literal).
+ */
+static bool
+try_opt_open_coded_signed_zero_fminmax(nir_builder *b, nir_alu_instr *alu)
+{
+   if (alu->op == nir_op_ieq || alu->op == nir_op_ine) {
+      nir_scalar self = nir_get_scalar(&alu->def, 0);
+      nir_scalar s0 = nir_scalar_chase_alu_src(self, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(self, 1);
+      nir_scalar expr;
+      if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0)
+         expr = s0;
+      else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+         expr = s1;
+      else
+         return false;
+
+      uint64_t mask = 0;
+      nir_scalar inner;
+      if (!match_iand_const(expr, &mask, &inner))
+         return false;
+      if (nir_scalar_is_alu(inner) && nir_scalar_alu_op(inner) == nir_op_ior) {
+         nir_scalar o0 = nir_scalar_chase_alu_src(inner, 0);
+         nir_scalar o1 = nir_scalar_chase_alu_src(inner, 1);
+         bool always_nz =
+            (nir_scalar_is_const(o0) && (nir_scalar_as_uint(o0) & mask) != 0) ||
+            (nir_scalar_is_const(o1) && (nir_scalar_as_uint(o1) & mask) != 0);
+         if (always_nz) {
+            b->cursor = nir_before_instr(&alu->instr);
+            nir_def_rewrite_uses(&alu->def,
+                                 nir_imm_bool(b, alu->op == nir_op_ine));
+            nir_instr_remove(&alu->instr);
+            return true;
+         }
+      }
+      return false;
+   }
+
+   if (alu->op != nir_op_bcsel || alu->def.bit_size != 32)
+      return false;
+
+   nir_scalar self = nir_get_scalar(&alu->def, 0);
+   nir_scalar cond = nir_scalar_chase_alu_src(self, 0);
+   if (!nir_scalar_is_alu(cond) || cond.def->num_components != 1)
+      return false;
+
+   nir_op cop = nir_scalar_alu_op(cond);
+   if (cop != nir_op_ieq && cop != nir_op_ine)
+      return false;
+
+   nir_scalar c0 = nir_scalar_chase_alu_src(cond, 0);
+   nir_scalar c1 = nir_scalar_chase_alu_src(cond, 1);
+   nir_scalar masked;
+   if (nir_scalar_is_const(c1) && nir_scalar_as_uint(c1) == 0)
+      masked = c0;
+   else if (nir_scalar_is_const(c0) && nir_scalar_as_uint(c0) == 0)
+      masked = c1;
+   else
+      return false;
+
+   uint64_t mask = 0;
+   nir_scalar arg;
+   if (!match_iand_const(masked, &mask, &arg) ||
+       (mask & 0xffffffffu) != 0x7fffffffu)
+      return false;
+
+   const bool is_eq = (cop == nir_op_ieq);
+   nir_scalar tie_arm = nir_scalar_chase_alu_src(self, is_eq ? 1 : 2);
+   nir_scalar mm_arm = nir_scalar_chase_alu_src(self, is_eq ? 2 : 1);
+
+   if (!nir_scalar_is_alu(mm_arm))
+      return false;
+   nir_op mop = nir_scalar_alu_op(mm_arm);
+   if (mop != nir_op_fmax_agx && mop != nir_op_fmin_agx &&
+       mop != nir_op_fmax && mop != nir_op_fmin)
+      return false;
+   const bool is_max = (mop == nir_op_fmax_agx || mop == nir_op_fmax);
+   nir_scalar ma = nir_scalar_chase_alu_src(mm_arm, 0);
+   nir_scalar mb = nir_scalar_chase_alu_src(mm_arm, 1);
+
+   if (!nir_scalar_is_alu(arg) || nir_scalar_alu_op(arg) != nir_op_ior)
+      return false;
+   nir_scalar oa = nir_scalar_chase_alu_src(arg, 0);
+   nir_scalar ob = nir_scalar_chase_alu_src(arg, 1);
+   bool pair_match = (nir_scalar_equal(oa, ma) && nir_scalar_equal(ob, mb)) ||
+                     (nir_scalar_equal(oa, mb) && nir_scalar_equal(ob, ma));
+   if (!pair_match)
+      return false;
+
+   if (!nir_scalar_is_alu(tie_arm))
+      return false;
+   nir_op top = nir_scalar_alu_op(tie_arm);
+   if (top != (is_max ? nir_op_iand : nir_op_ior))
+      return false;
+   nir_scalar ta = nir_scalar_chase_alu_src(tie_arm, 0);
+   nir_scalar tb = nir_scalar_chase_alu_src(tie_arm, 1);
+   bool tie_match = (nir_scalar_equal(ta, ma) && nir_scalar_equal(tb, mb)) ||
+                    (nir_scalar_equal(ta, mb) && nir_scalar_equal(tb, ma));
+   if (!tie_match)
+      return false;
+
+   /* The tiebreak tests raw bits, so the non-zero proof must hold for the
+    * bits the hardware writes. An fadd/fmax bounded by a subnormal constant
+    * can flush to +-0, so pass ftz = true and never count a subnormal bound
+    * as non-zero, whatever the shader's denorm mode.
+    */
+   bool tie_dead =
+      scalar_is_nonzero(ma, 32, true, 0) ||
+      scalar_is_nonzero(mb, 32, true, 0) ||
+      (is_max ? (scalar_cannot_be_neg_zero(ma, 0) &&
+                 scalar_cannot_be_neg_zero(mb, 0))
+              : (scalar_cannot_be_pos_zero(ma, 0) &&
+                 scalar_cannot_be_pos_zero(mb, 0)));
+   if (tie_dead) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_rewrite_uses(&alu->def, nir_channel(b, mm_arm.def, mm_arm.comp));
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+
+   const bool denorm_preserve =
+      (b->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP32) != 0;
+   if (!denorm_preserve) {
+      b->cursor = nir_before_instr(&alu->instr);
+      const unsigned saved = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_instr_as_alu(nir_def_instr(mm_arm.def))->fp_math_ctrl;
+      nir_def *ad = nir_channel(b, ma.def, ma.comp);
+      nir_def *bd = nir_channel(b, mb.def, mb.comp);
+      nir_def *td = nir_channel(b, tie_arm.def, tie_arm.comp);
+      nir_def *md = nir_channel(b, mm_arm.def, mm_arm.comp);
+      nir_def *res = nir_bcsel(b, nir_feq(b, ad, bd), td, md);
+      b->fp_math_ctrl = saved;
+      nir_def_rewrite_uses(&alu->def, res);
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+   return false;
+}
+
+/* Try to eliminate a redundant zero-guard bcsel(feq/fneu(x, 0.0), 0.0, other)
+ * around fmul(a, b) (optionally wrapped in a nested zero-guard or fsat/fabs/fneg).
+ *
+ * 1. Always bit-exact (even under preserve_signed_zero and FTZ):
+ *      bcsel(feq(x, 0.0), +0.0, fmul(x, x)) -> fmul(x, x)
+ *    (and fsat/fabs(fmul(x, x))), because (+0)*(+0) == (-0)*(-0) == +0.0.
+ * 2. When signed zero does not need to be preserved (nsz):
+ *      bcsel(feq(x, 0.0), +-0.0, fmul(x, y)) -> fmul(x, y)
+ *    whenever y is provably finite (never +-inf or NaN), and likewise when
+ *    other is a nested bcsel(feq(y, 0.0), +-0.0, fmul(x, y)).
+ */
+static bool
+try_fold_redundant_fmul_zero_guard(nir_builder *b, nir_alu_instr *alu,
+                                   nir_alu_instr *cond_alu, nir_scalar x,
+                                   nir_scalar zero_arm, nir_scalar other_arm,
+                                   unsigned bits)
+{
+   if (!is_float_zero_const(zero_arm, bits))
+      return false;
+
+   nir_scalar sx = strip_abs_neg_for_zero_cmp(x);
+   nir_scalar mul = other_arm;
+
+   bool unwrapped_nested = false;
+   if (nir_scalar_is_alu(mul) && nir_scalar_alu_op(mul) == nir_op_bcsel) {
+      nir_alu_instr *inner = nir_instr_as_alu(nir_def_instr(mul.def));
+      nir_scalar icond = nir_scalar_chase_alu_src(mul, 0);
+      if (nir_scalar_is_alu(icond) &&
+          (nir_scalar_alu_op(icond) == nir_op_feq ||
+           nir_scalar_alu_op(icond) == nir_op_fneu)) {
+         nir_scalar ic0 = nir_scalar_chase_alu_src(icond, 0);
+         nir_scalar ic1 = nir_scalar_chase_alu_src(icond, 1);
+         if (is_float_zero_const(ic0, bits) || is_float_zero_const(ic1, bits)) {
+            bool ieq = nir_scalar_alu_op(icond) == nir_op_feq;
+            nir_scalar iz = nir_scalar_chase_alu_src(mul, ieq ? 1 : 2);
+            nir_scalar io = nir_scalar_chase_alu_src(mul, ieq ? 2 : 1);
+            if (is_float_zero_const(iz, bits) &&
+                !(inner->fp_math_ctrl & nir_fp_preserve_signed_zero)) {
+               mul = io;
+               unwrapped_nested = true;
+            }
+         }
+      }
+   }
+
+   bool wrapped_fneg = false;
+   bool wrapped_sz_pres = false;
+   if (nir_scalar_is_alu(mul) &&
+       (nir_scalar_alu_op(mul) == nir_op_fsat ||
+        nir_scalar_alu_op(mul) == nir_op_fneg ||
+        nir_scalar_alu_op(mul) == nir_op_fabs)) {
+      nir_alu_instr *walu = nir_instr_as_alu(nir_def_instr(mul.def));
+      wrapped_fneg = (walu->op == nir_op_fneg);
+      if (wrapped_fneg && (walu->fp_math_ctrl & nir_fp_preserve_signed_zero))
+         wrapped_sz_pres = true;
+      mul = nir_scalar_chase_alu_src(mul, 0);
+   }
+
+   if (!nir_scalar_is_alu(mul) || nir_scalar_alu_op(mul) != nir_op_fmul)
+      return false;
+
+   nir_alu_instr *mul_alu = nir_instr_as_alu(nir_def_instr(mul.def));
+   nir_scalar ma = nir_scalar_chase_alu_src(mul, 0);
+   nir_scalar mb = nir_scalar_chase_alu_src(mul, 1);
+   nir_scalar sma = strip_abs_neg_for_zero_cmp(ma);
+   nir_scalar smb = strip_abs_neg_for_zero_cmp(mb);
+
+   bool redundant = false;
+   if (!unwrapped_nested && !wrapped_fneg &&
+       is_float_pos_zero_const(zero_arm, bits) &&
+       nir_scalar_equal(ma, mb) && nir_scalar_equal(sma, sx)) {
+      redundant = true;
+   } else {
+      bool sz_pres = wrapped_sz_pres ||
+                     (alu->fp_math_ctrl & nir_fp_preserve_signed_zero) ||
+                     (cond_alu->fp_math_ctrl & nir_fp_preserve_signed_zero) ||
+                     (mul_alu->fp_math_ctrl & nir_fp_preserve_signed_zero);
+      if (!sz_pres) {
+         if (nir_scalar_equal(sma, sx) && scalar_is_finite(mb, bits, 0))
+            redundant = true;
+         else if (nir_scalar_equal(smb, sx) && scalar_is_finite(ma, bits, 0))
+            redundant = true;
+      }
+   }
+
+   if (!redundant)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *res = nir_channel(b, other_arm.def, other_arm.comp);
+   nir_def_rewrite_uses(&alu->def, res);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
 /* On AGX3, tied fmin_agx/fmax_agx compare-selects cannot fold source fabs
  * modifiers, so the lowered fmulz/ffmaz idiom
  *
  *    bcsel(feq(fmin_agx(fabs(a), fabs(b)), 0.0), zero_arm, other_arm)
  *
  * materializes separate fabs(a), fabs(b), and fmin_agx instructions and keeps
- * their results live alongside a and b. Because minNum(|a|, |b|) == 0.0 holds
- * iff a == 0.0 || b == 0.0 for every IEEE-754 value (including +-0, +-inf,
- * NaN, and FTZ/preserved subnormals), rewrite the select into cascaded zero
- * compares:
+ * their results live alongside a and b. Because minNum(a, b) == 0.0 holds iff
+ * a == 0.0 || b == 0.0 for all non-negative (or NaN) IEEE-754 values, rewrite
+ * the select into cascaded zero compares:
  *
  *    bcsel(feq(b, 0.0), zero_arm, bcsel(feq(a, 0.0), zero_arm, other_arm))
  *
- * Each inner compare-select lowers to a single native fsel against implicit
- * zero, eliminating both fabs instructions, the fmin_agx, and their live
- * registers. Also strips redundant fabs/fneg directly under feq/fneu(x, 0.0).
+ * Also folds redundant zero guards around fmul(x, x) and (under nsz) fmul with
+ * a provably finite partner, strips redundant fabs/fneg under feq/fneu(x, 0.0),
+ * folds provably non-zero comparisons, and simplifies open-coded signed-zero
+ * fmin/fmax tiebreakers.
  */
 static bool
 opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
@@ -605,7 +1124,11 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
    if (alu->def.num_components != 1)
       return false;
 
-   /* Strip redundant fabs/fneg on any zero equality comparison. */
+   if (try_opt_open_coded_signed_zero_fminmax(b, alu))
+      return true;
+
+   /* Strip redundant fabs/fneg on any zero equality comparison, or fold
+    * provably non-zero comparisons. */
    if (alu->op == nir_op_feq || alu->op == nir_op_fneu) {
       const unsigned bits = nir_src_bit_size(alu->src[0].src);
       if (bits != 16 && bits != 32)
@@ -621,6 +1144,13 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
       if (var_idx < 0)
          return false;
       nir_scalar orig = var_idx == 0 ? s0 : s1;
+      if (scalar_is_nonzero(orig, bits, shader_ftz(b->shader, bits), 0)) {
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def_rewrite_uses(&alu->def,
+                              nir_imm_bool(b, alu->op == nir_op_fneu));
+         nir_instr_remove(&alu->instr);
+         return true;
+      }
       nir_scalar stripped = strip_abs_neg_for_zero_cmp(orig);
       if (nir_scalar_equal(orig, stripped))
          return false;
@@ -634,8 +1164,15 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
 
    nir_scalar self = nir_get_scalar(&alu->def, 0);
    nir_scalar cond = nir_scalar_chase_alu_src(self, 0);
-   if (!nir_scalar_is_alu(cond) || cond.def->num_components != 1 ||
-       !list_is_singular(&cond.def->uses))
+   if (nir_scalar_is_const(cond)) {
+      nir_scalar picked =
+         nir_scalar_chase_alu_src(self, nir_scalar_as_bool(cond) ? 1 : 2);
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_rewrite_uses(&alu->def, nir_channel(b, picked.def, picked.comp));
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+   if (!nir_scalar_is_alu(cond) || cond.def->num_components != 1)
       return false;
 
    nir_alu_instr *cond_alu = nir_instr_as_alu(nir_def_instr(cond.def));
@@ -656,6 +1193,17 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
    else
       return false;
 
+   const bool is_eq = cond_alu->op == nir_op_feq;
+   nir_scalar zero_arm = nir_scalar_chase_alu_src(self, is_eq ? 1 : 2);
+   nir_scalar other_arm = nir_scalar_chase_alu_src(self, is_eq ? 2 : 1);
+
+   if (try_fold_redundant_fmul_zero_guard(b, alu, cond_alu, m, zero_arm,
+                                          other_arm, bits))
+      return true;
+
+   if (!list_is_singular(&cond.def->uses))
+      return false;
+
    if (!nir_scalar_is_alu(m) || m.def->num_components != 1 ||
        !list_is_singular(&m.def->uses))
       return false;
@@ -668,6 +1216,7 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
    const uint64_t mask = (sign << 1) - 1;
    const uint64_t mant = (UINT64_C(1) << (bits == 16 ? 10 : 23)) - 1;
    const uint64_t exp = (sign - 1) & ~mant;
+   const bool ftz = shader_ftz(b->shader, bits);
 
    bool has_var[2] = {false, false};
    nir_scalar vars[2] = {};
@@ -675,8 +1224,11 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
    for (unsigned i = 0; i < 2; ++i) {
       nir_scalar s = nir_scalar_chase_alu_src(m, i);
       if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fabs) {
-         has_var[i] = true;
-         vars[i] = strip_abs_neg_for_zero_cmp(nir_scalar_chase_alu_src(s, 0));
+         nir_scalar inner = strip_abs_neg_for_zero_cmp(nir_scalar_chase_alu_src(s, 0));
+         if (!scalar_is_nonzero(inner, bits, ftz, 0)) {
+            has_var[i] = true;
+            vars[i] = inner;
+         }
       } else if (nir_scalar_is_const(s)) {
          const uint64_t w = nir_scalar_as_uint(s) & mask;
          const bool is_zero = (w & ~sign) == 0;
@@ -688,17 +1240,16 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
             return false; /* flushes to 0 under FTZ, non-zero otherwise */
          else if (!is_nan && (w & sign))
             return false; /* negative non-zero constant */
+      } else if (scalar_is_nonneg_or_nan(s, bits, 0)) {
+         nir_scalar inner = strip_abs_neg_for_zero_cmp(s);
+         if (!scalar_is_nonzero(inner, bits, ftz, 0)) {
+            has_var[i] = true;
+            vars[i] = inner;
+         }
       } else {
          return false;
       }
    }
-
-   if (!always_zero && !has_var[0] && !has_var[1])
-      return false;
-
-   const bool is_eq = cond_alu->op == nir_op_feq;
-   nir_scalar zero_arm = nir_scalar_chase_alu_src(self, is_eq ? 1 : 2);
-   nir_scalar other_arm = nir_scalar_chase_alu_src(self, is_eq ? 2 : 1);
 
    b->cursor = nir_before_instr(&alu->instr);
    const unsigned saved_fp_ctrl = b->fp_math_ctrl;
@@ -709,6 +1260,8 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
 
    if (always_zero) {
       res = zero_def;
+   } else if (!has_var[0] && !has_var[1]) {
+      res = other_def;
    } else if (has_var[0] && has_var[1] && !nir_scalar_equal(vars[0], vars[1])) {
       nir_def *z = nir_imm_floatN_t(b, 0.0, bits);
       nir_def *a = nir_channel(b, vars[0].def, vars[0].comp);
@@ -731,6 +1284,21 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_opt_fmulz_abs_min(nir_shader *s)
 {
-   return nir_shader_alu_pass(s, opt_fmulz_abs_min_alu,
-                              nir_metadata_control_flow, NULL);
+   bool progress = false;
+   for (unsigned iter = 0; iter < 4; ++iter) {
+      bool p = nir_shader_alu_pass(s, opt_fmulz_abs_min_alu,
+                                   nir_metadata_control_flow, NULL);
+      if (!p)
+         break;
+      progress = true;
+      /* Folding a vector ALU whose sources all became constant (for example
+       * through a folded compare) yields a vector load_const, and the backend
+       * only takes scalar ones. Rescalarize only when folding made progress,
+       * so other folds leave existing constants alone.
+       */
+      if (nir_opt_constant_folding(s))
+         nir_lower_load_const_to_scalar(s);
+      nir_opt_dce(s);
+   }
+   return progress;
 }

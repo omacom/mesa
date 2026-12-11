@@ -45,6 +45,11 @@ enum nvk_debug {
 
    /* Disable image compression */
    NVK_DEBUG_NO_COMPRESSION = 1ull << 9,
+
+   /* Disable host-visible submit sequences: host waits on timelines always
+    * go through the kernel syncobj wait.
+    */
+   NVK_DEBUG_NO_HOST_SEQ = 1ull << 10,
 };
 
 enum nvk_experimental {

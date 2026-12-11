@@ -99,7 +99,8 @@ is_redirectable_global_load(const nir_intrinsic_instr *intr)
       if (intr->src[0].ssa->bit_size != 64 ||
           intr->src[0].ssa->num_components != 1)
          return false;
-      return !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC));
+      return !(nir_intrinsic_access(intr) &
+               (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
    default:
       return false;
    }
@@ -307,7 +308,7 @@ cf_node_is_pure_read_only(nir_cf_node *node)
                return false;
             if (nir_intrinsic_has_access(intr) &&
                 (nir_intrinsic_access(intr) &
-                 (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+                 (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
                return false;
             break;
          }
@@ -586,7 +587,8 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
              instr_is_lane_dependent(intr))
             return false;
          if (nir_intrinsic_has_access(intr) &&
-             (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
             return false;
 
          if (is_redirectable_global_load(intr)) {
@@ -815,7 +817,8 @@ instr_is_hoistable_across_pure_if(const nir_instr *instr)
           instr_is_lane_dependent(intr))
          return false;
       if (nir_intrinsic_has_access(intr) &&
-          (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
          return false;
       return true;
    }

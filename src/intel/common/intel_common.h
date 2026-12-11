@@ -27,7 +27,7 @@ int
 intel_compute_threads_group_dispatch_size_walker_2(uint32_t hw_threads_in_wg);
 
 /**
- * Convert a number of GRF registers used (grf_used in prog_data) into a
+ * Convert a number of GRF registers used (intel_shader_info::grf_used) into a
  * number of GRF register blocks supported by the hardware.
  */
 unsigned
@@ -41,6 +41,8 @@ intel_register_blocks(const struct intel_device_info *devinfo,
 bool
 intel_register_blocks_supported(const struct intel_device_info *devinfo,
                                 int num_regs);
+
+uint8_t intel_sampler_state_size(bool uses_efficient_64bit);
 
 #ifdef __cplusplus
 }

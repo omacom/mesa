@@ -71,7 +71,8 @@ instr_may_interfere(const nir_instr *instr)
       return true;
 
    if (nir_intrinsic_has_access(intr) &&
-       (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return true;
 
    return false;

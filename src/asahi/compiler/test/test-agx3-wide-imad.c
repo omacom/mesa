@@ -812,6 +812,42 @@ test_wide_multiply_shaders(void)
       free(part.binary);
       ralloc_free(b.shader);
    }
+
+   /* G18G: 16-bit imad only encodes register multiplicands and either a zero
+    * addend or a 16-bit register addend (g17_narrow_product). Materialize
+    * immediate multipliers and nonzero/negated immediate addends so shaders
+    * such as FP8 E4M3 conversion (a * 128 + c) compile cleanly. */
+   {
+      nir_builder b = begin_compute("G18G narrow 16-bit imad immediate operands");
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *a = nir_load_global(&b, 1, 16, in, .align_mul = 2);
+      nir_def *bval =
+         nir_load_global(&b, 1, 16, nir_iadd_imm(&b, in, 2), .align_mul = 2);
+      nir_def *c =
+         nir_load_global(&b, 1, 16, nir_iadd_imm(&b, in, 4), .align_mul = 2);
+      nir_def *r0 = nir_iadd(&b, nir_imul(&b, a, nir_imm_intN_t(&b, 129, 16)), c);
+      nir_def *r1 = nir_iadd_imm(&b, nir_imul(&b, a, nir_imm_intN_t(&b, 131, 16)), 15);
+      nir_def *r2 = nir_iadd_imm(&b, nir_imul(&b, a, bval), -15);
+      nir_store_global(&b, r0, out, .align_mul = 2);
+      nir_store_global(&b, r1, nir_iadd_imm(&b, out, 2), .align_mul = 2);
+      nir_store_global(&b, r2, nir_iadd_imm(&b, out, 4), .align_mul = 2);
+      agx_preprocess_nir_g17p(b.shader);
+
+      struct agx_shader_key key = {
+         .dev.chip = AGX_CHIP_G18G,
+         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+         .dev.emit_agx3d = true,
+         .reserved_preamble = 8,
+         .no_preamble = true,
+      };
+      struct agx_shader_part part;
+      memset(&part, 0, sizeof(part));
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.binary != NULL && part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
 
 int

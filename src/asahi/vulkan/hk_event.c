@@ -282,6 +282,8 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
 
    cmd->sync.kind_override = HK_SYNC_ALL;
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
@@ -347,6 +349,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    hk_flush_deferred_clears(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
@@ -364,6 +367,8 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
     * map it there, the stream's last record is a patch site instead. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
@@ -402,6 +407,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
@@ -454,6 +460,9 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
+   if (cmd->current_cs.gfx)
+      hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
 
    /* Range barriers are folded per event; every other dependency is used as
     * given. */
@@ -564,7 +573,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = true;
       }
-      hk_sync_barrier(cmd, src_kinds, dst_kinds);
+      hk_sync_pipeline_barrier_info(cmd, &pDependencyInfos[i],
+                                    hk_sync_image_class(cmd));
       if (init)
          brl_discard_init_record(cmd, &pDependencyInfos[i], init_dst);
    }

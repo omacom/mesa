@@ -1,5 +1,6 @@
 /*
  * Copyright © 2022 Collabora Ltd
+ * Copyright © 2026 Arm Ltd
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -38,6 +39,7 @@ vk_meta_use_combined_blit_descriptors(const struct vk_meta_device *meta)
 
 #include "nir_builder.h"
 #include "util/u_debug.h"
+#include "nir_format_convert.h"
 
 struct vk_meta_blit_key {
    enum vk_meta_object_key_type key_type;
@@ -46,6 +48,7 @@ struct vk_meta_blit_key {
    VkResolveModeFlagBits resolve_mode;
    VkResolveModeFlagBits stencil_resolve_mode;
    bool stencil_as_discard;
+   bool need_int_clamp;
    VkFormat dst_format;
    VkImageAspectFlags aspects;
    /* Part of the key: it changes the shader's descriptor bindings, so a
@@ -344,6 +347,25 @@ build_blit_shader(const struct vk_meta_blit_key *key)
                                  key->resolve_rgba8_4x_half_up);
       }
       val = nir_trim_vector(b, val, out_comps);
+      if (key->need_int_clamp) {
+         enum pipe_format dst_pfmt = vk_format_to_pipe_format(key->dst_format);
+         const struct util_format_description *dst_desc =
+            util_format_description(dst_pfmt);
+         unsigned bits[4];
+         for (int i = 0; i < 4; i++) {
+            bits[i] = dst_desc->channel[i].size;
+            /* empty channels are rejected by nir_format_clamp_*int,
+             * so mark this as having the same number of bits as
+             * the first channel
+             */
+            if (bits[i] == 0)
+               bits[i] = dst_desc->channel[0].size;
+         }
+         if (util_format_is_pure_uint(dst_pfmt))
+            val = nir_format_clamp_uint(b, val, bits);
+         else if (util_format_is_pure_sint(dst_pfmt))
+            val = nir_format_clamp_sint(b, val, bits);
+      }
 
       if (key->stencil_as_discard) {
          assert(key->aspects == VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -822,6 +844,7 @@ vk_meta_blit_image(struct vk_command_buffer *cmd,
    key.src_samples = src_image->samples;
    key.dim = vk_image_sampler_dim(src_image);
    key.dst_format = dst_format;
+   key.need_int_clamp = meta->sw_clamp_int_blits && dst_format != src_format;
 
    for (uint32_t r = 0; r < region_count; r++) {
       struct vk_meta_blit_push_data push = {0};
@@ -1094,7 +1117,11 @@ vk_meta_resolve_attachment(struct vk_command_buffer *cmd,
       u_foreach_bit(v, view_mask) {
          region.srcSubresource.baseArrayLayer = src_view->base_array_layer + v;
          region.srcSubresource.layerCount = 1;
-         region.dstSubresource.baseArrayLayer = dst_view->base_array_layer + v;
+         uint32_t dst_layer = dst_view->base_array_layer + v;
+         if (dst_view->image->image_type == VK_IMAGE_TYPE_3D)
+            region.dstOffset.z = dst_layer;
+         else
+            region.dstSubresource.baseArrayLayer = dst_layer;
          region.dstSubresource.layerCount = 1;
 
          vk_meta_resolve_image(cmd, meta,
@@ -1105,7 +1132,10 @@ vk_meta_resolve_attachment(struct vk_command_buffer *cmd,
    } else {
       region.srcSubresource.baseArrayLayer = src_view->base_array_layer;
       region.srcSubresource.layerCount = layer_count;
-      region.dstSubresource.baseArrayLayer = dst_view->base_array_layer;
+      if (dst_view->image->image_type == VK_IMAGE_TYPE_3D)
+         region.dstOffset.z = dst_view->base_array_layer;
+      else
+         region.dstSubresource.baseArrayLayer = dst_view->base_array_layer;
       region.dstSubresource.layerCount = layer_count;
 
       vk_meta_resolve_image(cmd, meta,

@@ -352,7 +352,7 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
                 NIR_INTRINSIC_CAN_ELIMINATE) ||
               (nir_intrinsic_has_access(nir_instr_as_intrinsic(instr)) &&
                (nir_intrinsic_access(nir_instr_as_intrinsic(instr)) &
-                ACCESS_VOLATILE))))
+                (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))))
             return false;
          if (instr->type == nir_instr_type_call)
             return false;

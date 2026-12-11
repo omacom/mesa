@@ -12,6 +12,7 @@
 
 #include "hk_nir_ray_tracing.h"
 #include "hk_bvh.h"
+#include "nir_builtin_builder.h"
 
 #include "compiler/spirv/spirv.h"
 
@@ -119,8 +120,9 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
        * https://docs.vulkan.org/spec/latest/chapters/accelstructures.html#acceleration-structure-inactive-prims
        */
       nir_def *min_x = nir_channel(b, node_coords[0], 0);
-      nir_def *min_x_is_not_nan =
-         nir_inot(b, nir_fneu(b, min_x, min_x)); /* NaN != NaN -> true */
+      /* Use nir_fisnan() (which sets nir_fp_preserve_nan) so
+       * nir_opt_algebraic does not fold fneu(min_x, min_x) to false. */
+      nir_def *min_x_is_not_nan = nir_inot(b, nir_fisnan(b, min_x));
 
       nir_def *bound0 = nir_fmul(b, nir_fsub(b, node_coords[0], origin), inv_dir);
       nir_def *bound1 = nir_fmul(b, nir_fsub(b, node_coords[1], origin), inv_dir);

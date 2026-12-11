@@ -770,6 +770,18 @@ nvc0_get_compute_state_info(struct pipe_context *pipe, void *hwcso,
    uint32_t chipset = nvc0->screen->base.device->chipset;
    uint32_t smregs;
 
+   /* A program that failed to compile has no register count.  It will never
+    * launch either (nvc0_program_validate() fails), so report that no
+    * thread fits instead of dividing by zero.
+    */
+   if (!prog->translated) {
+      info->max_threads = 0;
+      info->private_memory = 0;
+      info->preferred_simd_size = 32;
+      info->simd_sizes = 32;
+      return;
+   }
+
    // fermi and a handful of tegra devices have less gprs per SM
    if (obj_class < NVE4_COMPUTE_CLASS || chipset == 0xea || chipset == 0x12b || chipset == 0x13b)
       smregs = 32768;

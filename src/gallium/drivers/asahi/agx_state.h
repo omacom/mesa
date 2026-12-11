@@ -465,6 +465,9 @@ struct agx_uncompiled_shader {
       /* Number of bindful textures, images used */
       unsigned nr_bindful_textures, nr_bindful_images;
 
+      /* The shader may load from constant buffer 0 */
+      bool reads_cb0;
+
       /* Texture-table records per image: a texture and a PBE descriptor,
        * plus on G17P the software tail Honeykrisp's storage descriptor
        * carries (see AGX_G17P_IMAGE_ATOMIC_SW_OFFSET).
@@ -730,6 +733,11 @@ struct agx_batch {
     * dispatch), so the GPU wrote no compute timestamps. */
    bool compute_dropped;
 
+   /* HAL300 (M5/G18G) left this batch's render part out of the submission
+    * (all draws were refused, leaving only compute work), so the GPU wrote
+    * no render timestamps. */
+   bool render_dropped;
+
    /* Draws the G17G profile refused. A batch whose render carries none of its
     * draws has nothing valid to rasterize: its VDM stream never received
     * them, and submitting it anyway fails UAPI translation with a silent
@@ -820,6 +828,8 @@ struct agx_batch {
    /* Per-batch subqueue and barrier-tracking state retained while submitted. */
    bool submitted_has_vdm;
    bool submitted_has_cdm;
+   bool has_vdm_end_ts;
+   bool has_cdm_end_ts;
    bool barrier_untracked;
 
    /* If true, this batch contains a shader with a potentially incoherent write
@@ -890,7 +900,8 @@ struct agx_batch {
    /* Scissor and depth-bias descriptors, uploaded at GPU time */
    struct util_dynarray scissor, depth_bias;
 
-   /* Arrays of GPU pointers that should be written with the batch timestamps */
+   /* Entries referencing query BOs that should be written with the batch
+    * timestamps on retirement (struct agx_batch_timestamp). */
    struct util_dynarray timestamps;
 
    /* Actual pointer in a uniform */
@@ -1198,11 +1209,15 @@ struct agx_context {
        */
       struct {
          uint64_t generation;
+         uint64_t fallback_end_ts;
          uint32_t syncobj;
          bool submitted;
          bool quarantined;
          bool has_cdm;
          bool has_vdm;
+         bool has_cdm_end_ts;
+         bool has_vdm_end_ts;
+         bool has_fallback_end_ts;
       } query_state[AGX_MAX_BATCHES];
    } batches;
 
@@ -1249,6 +1264,7 @@ struct agx_context {
    struct agx_batch *batch;
    struct agx_bo *timestamps;
    uint32_t timestamp_handle;
+   bool uses_timestamp_queries;
 
    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
    uint32_t vb_mask;
@@ -2214,8 +2230,15 @@ void agx_batch_drop_alloc_failed(struct agx_context *ctx,
                                  struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
 
+struct agx_batch_timestamp {
+   uint64_t *cpu;
+   struct agx_bo *bo;
+};
+
 void agx_batch_add_timestamp_query(struct agx_batch *batch,
                                    struct agx_query *q);
+void agx_batch_add_submitted_timestamp_query(struct agx_batch *batch,
+                                             struct agx_query *q);
 void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
@@ -2383,7 +2406,7 @@ uint64_t agx_get_query_address(struct agx_batch *batch,
 uint64_t agx_get_occlusion_heap(struct agx_batch *batch);
 
 void agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
-                              uint64_t end_ts);
+                              uint64_t end_ts, bool missing_end_ts);
 
 bool agx_render_condition_check_inner(struct agx_context *ctx);
 

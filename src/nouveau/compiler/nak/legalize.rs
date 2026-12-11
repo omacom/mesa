@@ -1,7 +1,7 @@
 // Copyright © 2022 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
-use crate::api::{GetDebugFlags, DEBUG};
+use crate::api::{DEBUG, GetDebugFlags};
 use crate::const_tracker::ConstTracker;
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, Liveness, SimpleLiveness};
@@ -59,17 +59,52 @@ pub fn swap_srcs_if_both_reg(
     }
 }
 
-fn src_is_imm(src: &Src) -> bool {
-    matches!(src.src_ref, SrcRef::Imm32(_))
-}
-
 pub enum PadValue {
     Zero,
     #[allow(dead_code)]
     Undefined,
 }
 
+/// Key for a constant that the legalizer had to copy into a register
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub enum ConstCopyKey {
+    Imm32(u32),
+    CBuf(CBufRef),
+}
+
+impl ConstCopyKey {
+    fn from_src_ref(src_ref: &SrcRef) -> Option<Self> {
+        match src_ref {
+            SrcRef::Imm32(u) => Some(ConstCopyKey::Imm32(*u)),
+            SrcRef::CBuf(cb) if matches!(cb.buf, CBuf::Binding(_)) => {
+                Some(ConstCopyKey::CBuf(cb.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub trait LegalizeBuildHelpers: SSABuilder {
+    /// Returns a register copy of a constant that was already made in the
+    /// current block, if any.
+    fn get_const_copy(
+        &mut self,
+        _key: &ConstCopyKey,
+        _reg_file: RegFile,
+    ) -> Option<SSAValue> {
+        None
+    }
+
+    /// Records a register copy of a constant so that later instructions in
+    /// the same block can use it instead of making their own copy.
+    fn add_const_copy(
+        &mut self,
+        _key: ConstCopyKey,
+        _reg_file: RegFile,
+        _ssa: SSAValue,
+    ) {
+    }
+
     fn copy_ssa(&mut self, ssa: &mut SSAValue, reg_file: RegFile) {
         let tmp = self.alloc_ssa(reg_file);
         self.copy_to(tmp.into(), (*ssa).into());
@@ -175,6 +210,33 @@ pub trait LegalizeBuildHelpers: SSABuilder {
         reg_file: RegFile,
         src_type: SrcType,
     ) {
+        let is_32bit = matches!(
+            src_type,
+            SrcType::GPR
+                | SrcType::ALU
+                | SrcType::F32
+                | SrcType::F16
+                | SrcType::F16v2
+                | SrcType::I32
+                | SrcType::B32
+        );
+
+        // Bound cbufs and immediates are the same everywhere in the block, so
+        // one register copy can be shared by every instruction that needs
+        // one.  Without this, an instruction stream like a chain of FFMAs
+        // with two cbuf operands gets one MOV per FFMA.
+        let const_key = if is_32bit && reg_file != RegFile::Pred {
+            ConstCopyKey::from_src_ref(&src.src_ref)
+        } else {
+            None
+        };
+        if let Some(key) = &const_key {
+            if let Some(ssa) = self.get_const_copy(key, reg_file) {
+                src.src_ref = ssa.into();
+                return;
+            }
+        }
+
         let val = match src_type {
             SrcType::GPR
             | SrcType::ALU
@@ -198,6 +260,9 @@ pub trait LegalizeBuildHelpers: SSABuilder {
             std::mem::replace(&mut src.src_ref, val.clone().into());
         if val.comps() == 1 {
             self.copy_to(val[0].into(), old_src_ref.into());
+            if let Some(key) = const_key {
+                self.add_const_copy(key, reg_file, val[0]);
+            }
         } else {
             match old_src_ref {
                 SrcRef::Imm32(u) => {
@@ -250,7 +315,7 @@ pub trait LegalizeBuildHelpers: SSABuilder {
         reg_file: RegFile,
         src_type: SrcType,
     ) {
-        if src_is_imm(src) {
+        if src.is_immediate() {
             self.copy_alu_src(src, reg_file, src_type);
         }
     }
@@ -262,7 +327,7 @@ pub trait LegalizeBuildHelpers: SSABuilder {
         src_type: SrcType,
     ) {
         assert!(src_type == SrcType::I32);
-        if src_is_imm(src) && src.src_mod.is_ineg() {
+        if src.is_immediate() && src.src_mod.is_ineg() {
             self.copy_alu_src(src, reg_file, src_type);
         }
     }
@@ -397,9 +462,19 @@ pub trait LegalizeBuildHelpers: SSABuilder {
     }
 }
 
+/// How many instructions apart two uses of a constant may be and still share
+/// one register copy
+const CONST_COPY_REUSE_WINDOW: usize = 16;
+
+/// Register copies of constants made so far in the current block, along with
+/// the index of the last instruction that used each one
+type ConstCopyMap = FxHashMap<(ConstCopyKey, RegFile), (SSAValue, usize)>;
+
 pub struct LegalizeBuilder<'a> {
     b: SSAInstrBuilder<'a>,
     const_tracker: &'a mut ConstTracker,
+    const_copies: &'a mut ConstCopyMap,
+    ip: usize,
 }
 
 impl<'a> LegalizeBuilder<'a> {
@@ -407,10 +482,14 @@ impl<'a> LegalizeBuilder<'a> {
         sm: &'a ShaderModelInfo,
         alloc: &'a mut SSAValueAllocator,
         const_tracker: &'a mut ConstTracker,
+        const_copies: &'a mut ConstCopyMap,
+        ip: usize,
     ) -> Self {
         LegalizeBuilder {
             b: SSAInstrBuilder::new(sm, alloc),
             const_tracker,
+            const_copies,
+            ip,
         }
     }
 
@@ -455,7 +534,32 @@ impl<'a> SSABuilder for LegalizeBuilder<'a> {
     }
 }
 
-impl LegalizeBuildHelpers for LegalizeBuilder<'_> {}
+impl LegalizeBuildHelpers for LegalizeBuilder<'_> {
+    fn get_const_copy(
+        &mut self,
+        key: &ConstCopyKey,
+        reg_file: RegFile,
+    ) -> Option<SSAValue> {
+        let entry = self.const_copies.get_mut(&(key.clone(), reg_file))?;
+        // Only share a copy between nearby instructions.  Sharing it across
+        // a long stretch of the block would keep it live the whole way and
+        // add register pressure; the copy itself is just one MOV.
+        if self.ip - entry.1 > CONST_COPY_REUSE_WINDOW {
+            return None;
+        }
+        entry.1 = self.ip;
+        Some(entry.0)
+    }
+
+    fn add_const_copy(
+        &mut self,
+        key: ConstCopyKey,
+        reg_file: RegFile,
+        ssa: SSAValue,
+    ) {
+        self.const_copies.insert((key, reg_file), (ssa, self.ip));
+    }
+}
 
 fn legalize_instr(
     sm: &ShaderModelInfo,
@@ -603,6 +707,10 @@ impl Shader<'_> {
                 let bl = live.block_live(bi);
                 let bu = b.uniform;
 
+                // Copies are only shared within a block so that they never
+                // extend a live range across blocks.
+                let mut const_copies = FxHashMap::default();
+
                 let mut instrs = Vec::new();
                 for (ip, mut instr) in b.instrs.drain(..).enumerate() {
                     match &instr.op {
@@ -621,6 +729,8 @@ impl Shader<'_> {
                         sm,
                         &mut f.ssa_alloc,
                         &mut const_tracker,
+                        &mut const_copies,
+                        ip,
                     );
                     legalize_instr(sm, &mut b, bl, bu, &pinned, ip, &mut instr);
                     b.push_instr(instr);

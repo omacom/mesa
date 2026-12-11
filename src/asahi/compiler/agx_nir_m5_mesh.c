@@ -1,5 +1,6 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
+#include "agx_compile.h"
 #include "agx_nir_m5_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -175,6 +176,8 @@ agx_m5_mesh_unwelds(const struct agx_m5_mesh_varyings *varyings)
    /* A workgroup-uniform vertex layer (vertex_layer) is a word of each
     * vertex, so the primitives keep their shared vertices. */
    if (varyings->lv && !varyings->vertex_layer)
+      return true;
+   if (varyings->line_stipple_root_B)
       return true;
    for (unsigned slot = 0; slot < 64; ++slot) {
       if (varyings->primitive_comps[slot])
@@ -623,6 +626,9 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
          if (v->components[slot] != 1 ||
              (slot == VARYING_SLOT_VIEWPORT && !v->primitive_comps[slot]))
             return false;
+      } else if (slot == AGX_LINE_STIPPLE_SLOT &&
+                 v->line_stipple_root_B != 0 && v->components[slot] == 2) {
+         /* Internal 2-word flat stipple record written before UVB export. */
       } else if (!((MESH_VERTEX_VARYINGS | VARYING_BIT_PSIZ |
                     VARYING_BIT_PRIMITIVE_ID) & BITFIELD64_BIT(slot)) ||
                  (slot == VARYING_SLOT_PRIMITIVE_ID &&
@@ -1250,10 +1256,11 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    }
    nir_builder b=nir_builder_at(nir_after_cf_list(&impl->body));
    /* The whole arena: the body writes all but the line marks. */
-   const unsigned spill_range[1][2] = {{0, layout.output_base + layout.bytes}};
+   const unsigned spill_range[1][3] = {{0, layout.output_base + layout.bytes, 0}};
    if (spill) {
       agx_mesh_spill_return(&b, &spill_slot, s->info.workgroup_size[0] *
-         s->info.workgroup_size[1] * s->info.workgroup_size[2], spill_range, 1);
+         s->info.workgroup_size[1] * s->info.workgroup_size[2], spill_range, 1,
+         true);
    }
    if (varyings->cull_primitive) {
       /* Drop culled primitives before the export: one lane moves the index
@@ -1418,6 +1425,45 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    }
    nir_allocate_mesh_uvb_agx(&b,p,v);
    nir_def *lane=nir_load_subgroup_invocation(&b);
+   if (varyings->line_stipple_root_B && prim_vertices(s) == 2) {
+      const unsigned pos_plane = first_plane(varyings, VARYING_SLOT_POS);
+      const unsigned ls_plane = first_plane(varyings, AGX_LINE_STIPPLE_SLOT);
+      for (unsigned prim = 0; prim < s->info.mesh.max_primitives_out; prim += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, prim);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
+         nir_def *v0_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base),
+            .align_mul = 1));
+         nir_def *v1_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base + 1),
+            .align_mul = 1));
+         nir_def *p0_c[4], *p1_c[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            unsigned off = layout.position + layout.plane_stride * (pos_plane + c);
+            p0_c[c] = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, v0_idx, 4), off), .align_mul = 4);
+            p1_c[c] = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, v1_idx, 4), off), .align_mul = 4);
+         }
+         nir_def *rec = agx_nir_mesh_line_stipple_record(
+            &b, nir_vec(&b, p0_c, 4), nir_vec(&b, p1_c, 4),
+            varyings->line_stipple_root_B, false);
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_def *v_idx = k == 0 ? v0_idx : v1_idx;
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_store_shared(&b, nir_channel(&b, rec, c),
+                  nir_iadd_imm(&b, nir_imul_imm(&b, v_idx, 4),
+                               layout.position + layout.plane_stride * (ls_plane + c)),
+                  .write_mask = 1, .align_mul = 4);
+            }
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+   }
    if (varyings->clip_m1_1) {
       /* As agx_nir_lower_clip_m1_1, on the exported z and w. */
       const unsigned z_plane = first_plane(varyings, VARYING_SLOT_POS) + 2;

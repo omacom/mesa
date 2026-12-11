@@ -435,6 +435,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->descriptor_generation =
       agx_chip_descriptor_generation(pdev->dev.chip);
    layout->native_sampler_indices = agx_chip_agx3_path(pdev->dev.chip);
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -521,6 +523,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
       layout->binding[b].array_size = binding->descriptorCount;
 
+      if (!pCreateInfo->flags &&
+          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          !layout->binding[b].flags && binding->descriptorCount == 1)
+         layout->has_compute_storage_backing = true;
+
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          if (binding->descriptorCount > UINT8_MAX - dynamic_buffer_count) {
             for (uint32_t k = b + 1; k < num_bindings; k++)
@@ -547,6 +554,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       }
 
       if (binding_has_immutable_samplers(binding)) {
+         layout->has_immutable_samplers = true;
          layout->binding[b].immutable_samplers = samplers;
          for (uint32_t i = 0; i < binding->descriptorCount; i++)
             *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
@@ -965,6 +973,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->vk.destroy = hk_descriptor_set_layout_destroy;
    layout->descriptor_generation = descriptor_generation;
    layout->native_sampler_indices = native_sampler_indices;
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -1040,6 +1050,11 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
           (info.flags &
            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
          layout->has_uab_vs_images = true;
+
+      if (!info.flags &&
+          binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          !binding->flags && binding->array_size == 1)
+         layout->has_compute_storage_backing = true;
    }
 
    hk_descriptor_set_layout_hash(layout);

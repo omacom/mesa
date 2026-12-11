@@ -6,6 +6,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "agx_vdm_hal200_direct_draw_core.h"
+#include "libagx_dgc.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -30,13 +31,14 @@ main(void)
    struct hk_device dev;
    struct hk_cmd_buffer cmd;
 
-   /* With robustness enabled, G17P (HAL200) and M5 (G17G/G17S/G17C) bound
-    * aligned 16/32-bit indirect draws within 32-bit byte bounds in hardware;
-    * oversized, unaligned, and 8-bit indirect draws take the software rewrite
-    * path. */
+   /* With robustness enabled, G17P (HAL200), M5 (G17G/G17S/G17C), and G18G
+    * (HAL300) bound aligned 16/32-bit indirect draws within 32-bit byte bounds
+    * in hardware; oversized, unaligned, and 8-bit indirect draws take the
+    * software rewrite path. */
    static const enum agx_chip native_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < sizeof(native_chips) / sizeof(native_chips[0]);
         ++i) {
@@ -81,11 +83,10 @@ main(void)
       assert(hk_needs_index_robustness(&cmd, &ind_16gib, NULL));
    }
 
-   /* Every other generation (including G18G, whose out-of-range hardware
-    * index bounds are unmeasured) keeps the software rewrite for robust
-    * indirect draws. */
+   /* Every other generation keeps the software rewrite for robust indirect
+    * draws. */
    static const enum agx_chip rewrite_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < sizeof(rewrite_chips) / sizeof(rewrite_chips[0]);
         ++i) {
@@ -341,6 +342,45 @@ main(void)
       assert(hk_needs_index_robustness(&cmd, &ind_u32, NULL) ==
              !hw_index_bounds);
       assert(hk_needs_index_robustness(&cmd, &direct_oob, NULL));
+   }
+
+   /* Non-heap robust-index inline shadow upper bound checks. */
+   {
+      uint32_t alloc_B = 0;
+      /* 66 B = 33 u16 indices -> max 65 u16 indices = 130 B -> aligned 144 B. */
+      assert(agx_robust_index_max_shadow_B(66, AGX_INDEX_SIZE_U16,
+                                           AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+      assert(alloc_B == 144);
+
+      /* 998 B = 499 u16 indices -> max 531 u16 indices = 1062 B -> aligned 1072 B. */
+      assert(agx_robust_index_max_shadow_B(998, AGX_INDEX_SIZE_U16,
+                                           AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+      assert(alloc_B == 1072);
+
+      /* Point lists are unbounded because zero indices remain visible points. */
+      assert(!agx_robust_index_max_shadow_B(66, AGX_INDEX_SIZE_U16,
+                                            AGX_PRIMITIVE_POINTS, &alloc_B));
+
+      /* Verify agx_robust_index_clamped_count + shadow sizes always fit in alloc_B. */
+      const enum agx_index_size sizes[] = {
+         AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32,
+      };
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+         const uint64_t ranges[] = {1, 2, 3, 66, 398, 998, 4096};
+         for (unsigned r = 0; r < ARRAY_SIZE(ranges); ++r) {
+            uint32_t max_B = 0;
+            assert(agx_robust_index_max_shadow_B(
+               ranges[r], sizes[s], AGX_PRIMITIVE_TRIANGLES, &max_B));
+            const uint32_t avail =
+               agx_robust_index_available(0, ranges[r], sizes[s]);
+            const uint32_t clamped = agx_robust_index_clamped_count(
+               UINT32_MAX, avail, AGX_PRIMITIVE_TRIANGLES);
+            uint32_t payload_B = 0, need_B = 0;
+            assert(agx_robust_index_shadow_sizes(clamped, sizes[s], &payload_B,
+                                                 &need_B));
+            assert(payload_B <= max_B && need_B <= max_B);
+         }
+      }
    }
 
    puts("hk_index_robustness: ok");

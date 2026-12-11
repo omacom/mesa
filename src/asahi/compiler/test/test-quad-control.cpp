@@ -272,25 +272,26 @@ TEST(QuadControl, CapabilityUnificationAcrossAGX3BAndAGX3C)
       {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, true},
       {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true},
       {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, false},
    };
    for (const auto &c : agx3_chips) {
       EXPECT_TRUE(agx_chip_agx3_shader_quad_control(c.chip));
       EXPECT_TRUE(agx_chip_has_shader_quad_control(c.chip));
    }
-   EXPECT_FALSE(agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G));
-   EXPECT_FALSE(agx_chip_has_shader_quad_control(AGX_CHIP_G18G));
 
    /* Explicit quad-control operations (including general icmp/fcmp quad votes
-    * that require the half-width ballot fusion guard) must compile and pack on
-    * both AGX3B (G15G/G16G/G17P) and AGX3C (M5). */
+    * that require the half-width ballot fusion guard and constant boolean
+    * operands) must compile and pack on AGX3B, AGX3C (M5), and AGX3D (G18G). */
    const struct {
       enum agx_chip chip;
       enum agx_isa_encoding enc;
       bool m5;
+      bool g18g;
    } compile_targets[] = {
-      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false},
-      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false, false},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false, false},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true, false},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, false, true},
    };
    for (const auto &t : compile_targets) {
       for (unsigned op = 0; op < 6; ++op) {
@@ -328,12 +329,15 @@ TEST(QuadControl, CapabilityUnificationAcrossAGX3BAndAGX3C)
          store_result(&b, value);
          if (t.m5)
             agx_preprocess_nir_m5(b.shader);
+         else if (t.g18g)
+            agx_preprocess_nir_g18g(b.shader);
          else
             agx_preprocess_nir_native(b.shader, t.chip);
          nir_shader_gather_info(b.shader, b.impl);
          agx_shader_key key = {};
          key.dev.chip = t.chip;
          key.dev.encoding = t.enc;
+         key.dev.emit_agx3d = t.g18g;
          key.dev.shader_quad_control = agx_chip_agx3_shader_quad_control(t.chip);
          key.no_preamble = true;
          key.reserved_preamble = 8;

@@ -62,6 +62,60 @@ agx_nir_lower_poly_stipple(nir_shader *s)
    return nir_progress(true, b->impl, nir_metadata_control_flow);
 }
 
+/*
+ * Insert code into a fragment shader prolog to lower Vulkan stippled Bresenham
+ * lines. The pre-fragment stage supplies {start_coord, (s0 << 1) | is_y_major}
+ * as a 2-component flat varying in AGX_LINE_STIPPLE_SLOT.
+ */
+static bool
+agx_nir_lower_line_stipple(nir_shader *s)
+{
+   assert(s->info.stage == MESA_SHADER_FRAGMENT);
+
+   nir_builder b_ =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+   nir_builder *b = &b_;
+
+   nir_def *cf0 = nir_load_coefficients_agx(
+      b, nir_imm_int(b, 0), .component = 0,
+      .io_semantics.location = AGX_LINE_STIPPLE_SLOT,
+      .io_semantics.num_slots = 1,
+      .interp_mode = INTERP_MODE_FLAT);
+   nir_def *cf1 = nir_load_coefficients_agx(
+      b, nir_imm_int(b, 0), .component = 1,
+      .io_semantics.location = AGX_LINE_STIPPLE_SLOT,
+      .io_semantics.num_slots = 1,
+      .interp_mode = INTERP_MODE_FLAT);
+
+   nir_def *start_coord = nir_channel(b, cf0, 2);
+   nir_def *packed = nir_channel(b, cf1, 2);
+   nir_def *is_y_major = nir_ine_imm(b, nir_iand_imm(b, packed, 1), 0);
+   nir_def *s0 = nir_ushr_imm(b, packed, 1);
+
+   nir_def *params = nir_load_line_stipple_params_agx(b);
+   nir_def *recip = nir_load_line_stipple_recip_agx(b);
+
+   nir_def *px = nir_u2u32(b, nir_load_pixel_coord(b));
+   nir_def *coord = nir_bcsel(b, is_y_major, nir_channel(b, px, 1),
+                              nir_channel(b, px, 0));
+
+   nir_def *delta = nir_iabs(b, nir_isub(b, coord, start_coord));
+   nir_def *counter = nir_iadd(b, s0, delta);
+
+   /* Exact unsigned division by lineStippleFactor in [1, 256]:
+    * recip == 0 for factor == 1; otherwise ceil(2^32 / factor) makes
+    * umul_high(counter, recip) == counter / factor for counter < 2^24. */
+   nir_def *q = nir_bcsel(b, nir_ieq_imm(b, recip, 0), counter,
+                          nir_umul_high(b, counter, recip));
+   nir_def *bit_idx = nir_iand_imm(b, q, 15);
+   nir_def *bit = nir_iand_imm(b, nir_ushr(b, params, bit_idx), 1);
+
+   nir_demote_if(b, nir_ieq_imm(b, bit, 0));
+   s->info.fs.uses_discard = true;
+
+   return nir_progress(true, b->impl, nir_metadata_control_flow);
+}
+
 static int
 map_vs_part_uniform(nir_intrinsic_instr *intr, unsigned nr_attribs,
                     unsigned uniform_base)
@@ -729,23 +783,26 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    for (unsigned rt = 0; rt < ARRAY_SIZE(rt_order); ++rt)
       rt_order[rt] = rt;
 
-   /* G18's grounded multisample protocol loads resident partitions in
-    * ascending order. Sharing the private descriptor ABI does not select
-    * Gen9's descending-load transaction order. */
-   if (key->native_spills && key->native_spill_generation != 10 &&
-       agx_tilebuffer_spills(&tib)) {
+   if (key->native_spills && agx_tilebuffer_spills(&tib)) {
       /* Spill stores introduce conditional image accesses. Emit those first,
        * then the resident attachments, so every sample finishes its tile
        * stores in one block. These outputs address distinct attachments;
        * sorting before blend lowering keeps each destination load with its
-       * own store and does not move accesses across sample iterations. */
+       * own store and does not move accesses across sample iterations.
+       *
+       * G18's grounded multisample protocol loads resident partitions in
+       * ascending order, so only Gen9 sorts resident targets descending. */
+      const bool gen9_desc = key->native_spill_generation != 10;
       for (unsigned i = 0; i < ARRAY_SIZE(rt_order); ++i) {
          for (unsigned j = i + 1; j < ARRAY_SIZE(rt_order); ++j) {
             unsigned a = rt_order[i], c = rt_order[j];
             if ((!tib.spilled[a] && tib.spilled[c]) ||
                 (!tib.spilled[a] && !tib.spilled[c] &&
-                 agx_tilebuffer_offset_B(&tib, a) <
-                    agx_tilebuffer_offset_B(&tib, c)))
+                 (gen9_desc
+                     ? agx_tilebuffer_offset_B(&tib, a) <
+                          agx_tilebuffer_offset_B(&tib, c)
+                     : agx_tilebuffer_offset_B(&tib, a) >
+                          agx_tilebuffer_offset_B(&tib, c))))
                SWAP(rt_order[i], rt_order[j]);
          }
       }
@@ -887,6 +944,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             .blend_mode = blend.op,
             .src_premultiplied = blend.src_premultiplied,
             .dst_premultiplied = blend.dst_premultiplied,
+            .clamp_results = blend.clamp_results,
             .overlap = blend.overlap,
          };
       } else {
@@ -1164,10 +1222,14 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       NIR_PASS(_, b->shader, nir_shader_intrinsics_pass, lower_native_emrt_handle,
                nir_metadata_control_flow, (void *)key);
    }
-   /* G17G's spilled attachments use its Gen10 descriptors. */
+   /* G17G's spilled attachments use its Gen10 descriptors; G18G's native eMRT
+    * path uses Gen10 descriptors with G18G's private-table MSAA sideband. */
    const unsigned generation =
-      native_spills ? spill_generation : (key->rt0_resident && agx_tilebuffer_spills(&tib))
-                             ? 10 : 0;
+      native_spills
+         ? (spill_generation == 10
+               ? (10u | AGX_NIR_TEXTURE_GENERATION_G18G)
+               : spill_generation)
+         : (key->rt0_resident && agx_tilebuffer_spills(&tib)) ? 10 : 0;
    NIR_PASS(_, b->shader, agx_nir_lower_texture_for_generation, generation);
    NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store_for_generation,
             generation);
@@ -1902,6 +1964,10 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
 
    if (key->polygon_stipple) {
       NIR_PASS(_, b->shader, agx_nir_lower_poly_stipple);
+   }
+
+   if (key->line_stipple) {
+      NIR_PASS(_, b->shader, agx_nir_lower_line_stipple);
    }
 
    /* A read-only early-reject prolog has no coverage to change: it only asks

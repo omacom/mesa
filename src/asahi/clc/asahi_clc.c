@@ -126,7 +126,6 @@ optimize(nir_shader *nir)
    do {
       progress = false;
 
-      NIR_PASS(progress, nir, nir_split_var_copies);
       NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_lower_var_copies);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -441,7 +440,8 @@ target_supports_program(const char *target, const nir_function *func)
           /* GEN1 native AGX3 software task draws: one invocation of constant
            * loads, a heap allocation and global stores into the task record. */
           (target_is_native_agx3(target) &&
-           !strcmp(func->name, "libagx_task_setup")) ||
+           (!strcmp(func->name, "libagx_task_setup") ||
+            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||
@@ -449,6 +449,8 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_draw_robust_index_batch") ||
           !strcmp(func->name, "libagx_draw_robust_index_jobs") ||
           !strcmp(func->name, "libagx_unroll_restart") ||
+          !strcmp(func->name, "libagx_unroll_restart_patches") ||
+          !strcmp(func->name, "libagx_line_stipple_setup") ||
           !strcmp(func->name, "libagx_gs_setup_indirect") ||
           !strcmp(func->name, "libagx_prefix_sum_geom") ||
           /* Query batches use the same native pointer loads/global stores as
@@ -471,6 +473,8 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One invocation of uniform loads, global loads and stores. */
+          !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
           !strcmp(func->name, "libagx_tess_setup_indirect") ||
           !strcmp(func->name, "libagx_tess_isoline") ||

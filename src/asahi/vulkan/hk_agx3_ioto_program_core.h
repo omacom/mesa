@@ -95,6 +95,9 @@ bool hk_agx3_g17g_graphics_program_bound(
 bool hk_agx3_g17g_basic_graphics_program_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct hk_agx3_g17p_graphics_program *program);
+bool hk_agx3_g18g_graphics_program_generate_tps(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program);
 
 bool hk_agx3_g17p_graphics_program_template_generate(
    enum agx_chip chip,

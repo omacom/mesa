@@ -55,6 +55,10 @@ struct agx_cf_binding {
    uint8_t pad;
 };
 
+/* Internal flat varying slot carrying per-line Bresenham stipple setup
+ * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
+#define AGX_LINE_STIPPLE_SLOT VARYING_SLOT_BFC0
+
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating
  * coefficient register aliasing?)
  */
@@ -354,6 +358,15 @@ struct agx_shader_info {
    struct agx_rodata rodata;
 
    struct agx2_stats stats;
+
+   /* Register-allocator spill summary for the main program (excluding NIR
+    * explicit scratch below spill_base_B and non-spill TPS reservations). */
+   uint32_t ra_spill_ops;
+   uint32_t innermost_loop_ra_spill_ops;
+   uint32_t ra_spill_bytes;
+   uint32_t device_loads;
+   uint32_t shared_loads;
+   bool sampled_cap_dense;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -850,9 +863,12 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * its last spill word. Hardware qualification is required before publication. */
 #define AGX3_CPROG_STATIC_SPILL_MAX_B 360u
 #define AGX3_CPROG_STATIC_SPILL_VERSION 1u
-/* Fragment TI resources have a separate hardware qualification scope. Keep
- * the published vertex version/range unchanged and never cross-admit tags. */
-#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 192u
+/* Fragment: the HAL200 PPP fragment record carries the thread-invariant spill
+ * quad count in an 18-bit field (agx_ppp_hal200_fragment_ti_resources()), and
+ * the compiler bounds G17P graphics scratch frames to AGX3_G17P_MAX_SPILL_B
+ * (4 KiB). Keep the published vertex version/range unchanged and never
+ * cross-admit tags. */
+#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
@@ -900,9 +916,10 @@ unsigned
 agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev);
 
 enum agx_sampled_cap_level {
-   AGX_SAMPLED_CAP_TIGHT = 0,
-   AGX_SAMPLED_CAP_LOOSE = 1,
-   AGX_SAMPLED_CAP_OFF = 2,
+   AGX_SAMPLED_CAP_DENSE = 0,
+   AGX_SAMPLED_CAP_TIGHT = 1,
+   AGX_SAMPLED_CAP_LOOSE = 2,
+   AGX_SAMPLED_CAP_OFF = 3,
 };
 
 /* Vertex attributes a vertex prolog can hand to the main shader on this
@@ -944,8 +961,6 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_bitfield_insert = true,
    .lower_ifind_msb = true,
    .lower_find_lsb = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_fisnormal = true,
    .lower_scmp = true,
    .lower_isign = true,
@@ -970,6 +985,7 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_unpack_unorm_4x8 = true,
    .lower_unpack_snorm_4x8 = true,
    .lower_extract_byte = true,
+   .keep_masked_nibble_bytes = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
    .has_cs_global_id = true,

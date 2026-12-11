@@ -222,10 +222,9 @@ struct agx3_rgb10a2_unpack_desc {
 bool agx3_rgb10a2_unpack_encode(
    enum agx_isa_encoding enc, const struct agx3_rgb10a2_unpack_desc *desc,
    uint8_t out[16], uint8_t *length);
-/* G18G (M6) compiles as agx3c: native G17G/G18G RGB10A2 framebuffer reads and
- * unpack_unorm10a2_to_float, ten bytes with f27 marking a retained source.
- * AGX3B goes through agx3_rgb10a2_unpack_encode; packed-float layouts are
- * refused on agx3c/agx3d. */
+/* G18G (M6) compiles as agx3c: native G17G/G18G packed-format unpack
+ * (RGB10A2, RGB9E5, RG11B10), ten bytes with f27 marking a retained source
+ * and f40 selecting the layout. AGX3B goes through agx3_rgb10a2_unpack_encode. */
 bool agx3_rgb10a2_unpack_encode_g18g(
    enum agx_isa_encoding enc, const struct agx3_rgb10a2_unpack_desc *desc,
    uint8_t out[16], uint8_t *length);

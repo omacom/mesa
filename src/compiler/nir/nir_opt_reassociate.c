@@ -258,16 +258,17 @@ def_loop_invariant(struct invariant_walk *w, nir_def *def)
 }
 
 static int
-rank(struct reassociate_state *state, nir_loop *loop, nir_scalar s)
+rank(struct reassociate_state *state, nir_loop *loop, nir_scalar s,
+     bool prefer_convergent)
 {
    /* Constants are rank 0. This promotes constant folding. */
    if (nir_scalar_is_const(s))
       return 0;
 
    /* Convergent expressions rank below divergent ones, promoting preambles
-    * and scalar ALU.
+    * and scalar ALU, when the backend accelerates scalar math of this type.
     */
-   int r = s.def->divergent ? 2 : 1;
+   int r = (prefer_convergent && !s.def->divergent) ? 1 : 2;
 
    /* Optionally split each class by loop invariance, so the invariant part
     * of a chain inside a loop is computed first and can leave the loop.
@@ -285,7 +286,7 @@ struct chain {
    unsigned length;
    nir_scalar srcs[MAX_CHAIN_LENGTH];
    int ranks[MAX_CHAIN_LENGTH];
-   bool do_global_cse;
+   bool do_global_cse, prefer_convergent;
    unsigned fp_math_ctrl;
 };
 
@@ -411,7 +412,20 @@ find_chains(nir_function_impl *impl, struct reassociate_state *state,
             continue;
 
          /* Find the chain rooted at `alu` */
-         struct chain c = {.root = alu, .length = 0};
+         struct chain c = {
+            .root = alu,
+            .length = 0,
+         };
+
+         nir_alu_type alu_type = nir_op_infos[alu->op].output_type;
+         if (nir_alu_type_get_base_type(alu_type) == nir_type_float) {
+            c.prefer_convergent =
+               (state->opts & nir_reassociate_scalar_float_math) != 0;
+         } else {
+            c.prefer_convergent =
+               (state->opts & nir_reassociate_scalar_int_math) != 0;
+         }
+
          build_chain(&c, nir_get_scalar(&alu->def, 0), 0);
 
          /* Record pairs even if we won't reassociate this chain, so we get
@@ -426,7 +440,7 @@ find_chains(nir_function_impl *impl, struct reassociate_state *state,
 
          nir_loop *loop = innermost_loop(block);
          for (unsigned i = 0; i < c.length; ++i)
-            c.ranks[i] = rank(state, loop, c.srcs[i]);
+            c.ranks[i] = rank(state, loop, c.srcs[i], c.prefer_convergent);
 
          /* Analyze the chain to feed our heuristic */
          unsigned lowest_rank = UINT32_MAX, nr_lowest = 0;
@@ -721,10 +735,9 @@ nir_opt_reassociate_loop(nir_shader *nir, nir_reassociate_options in_opts)
    for (unsigned i = 0; i < 2; ++i) {
       nir_reassociate_options opts = in_opts;
       if (i >= 1) {
-         const nir_reassociate_options both =
-            nir_reassociate_cse_heuristic | nir_reassociate_scalar_math;
-         if ((in_opts & both) == both)
-            opts = in_opts & ~nir_reassociate_cse_heuristic;
+         if ((in_opts & nir_reassociate_cse_heuristic) &&
+             (in_opts & nir_reassociate_scalar_math))
+            opts &= ~nir_reassociate_cse_heuristic;
          else
             break;
       }

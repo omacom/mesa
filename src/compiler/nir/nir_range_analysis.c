@@ -29,7 +29,6 @@
 #include "util/u_call_once.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
-#include "c99_alloca.h"
 
 /**
  * Analyzes a sequence of operations to determine some aspects of the range of
@@ -38,22 +37,34 @@
 
 struct analysis_query {
    uint32_t pushed_queries;
-   uint32_t result_index;
+   uint32_t result_offset;
+};
+
+/* The defs one phi/bcsel walk (search_phi_bcsel()) has visited, by def index.
+ * A walk can cover a large part of a shader's phi webs; marking defs in a
+ * bitset kept for the whole analysis, and clearing only the marked bits,
+ * replaces a pointer set created, grown and destroyed for every walk. */
+struct phi_walk {
+   BITSET_WORD *visited;
+   unsigned size;
+   struct util_dynarray marked;
 };
 
 struct analysis_state {
    nir_shader *shader;
    void *range_ht;
+   struct phi_walk walk;
 
    struct util_dynarray query_stack;
    struct util_dynarray result_stack;
 
    size_t query_size;
+   size_t result_size;
    uint32_t (*get_key)(struct analysis_query *q);
-   bool (*lookup)(void *table, uint32_t key, uint32_t *value);
-   void (*insert)(void *table, uint32_t key, uint32_t value);
+   bool (*lookup)(void *table, uint32_t key, void *value);
+   void (*insert)(void *table, uint32_t key, const void *value);
    void (*process_query)(struct analysis_state *state, struct analysis_query *q,
-                         uint32_t *result, const uint32_t *src);
+                         void *result, const void *src);
 };
 
 static void *
@@ -61,21 +72,21 @@ push_analysis_query(struct analysis_state *state, size_t size)
 {
    struct analysis_query *q = util_dynarray_grow_bytes(&state->query_stack, 1, size);
    q->pushed_queries = 0;
-   q->result_index = util_dynarray_num_elements(&state->result_stack, uint32_t);
+   q->result_offset = state->result_stack.size;
 
-   util_dynarray_append_typed(&state->result_stack, uint32_t, 0);
+   util_dynarray_grow_bytes_zero(&state->result_stack, 1, state->result_size);
 
    return q;
 }
 
 /* Helper for performing range analysis without recursion. */
-static uint32_t
-perform_analysis(struct analysis_state *state)
+static void
+perform_analysis(struct analysis_state *state, void *final_result)
 {
    while (state->query_stack.size) {
       struct analysis_query *cur =
          (struct analysis_query *)((char *)util_dynarray_end(&state->query_stack) - state->query_size);
-      uint32_t *result = util_dynarray_element(&state->result_stack, uint32_t, cur->result_index);
+      void *result = util_dynarray_element(&state->result_stack, char, cur->result_offset);
 
       uint32_t key = state->get_key(cur);
       /* There might be a cycle-resolving entry for loop header phis. Ignore this when finishing
@@ -87,8 +98,9 @@ perform_analysis(struct analysis_state *state)
          continue;
       }
 
-      uint32_t *src = (uint32_t *)util_dynarray_end(&state->result_stack) - cur->pushed_queries;
-      state->result_stack.size -= sizeof(uint32_t) * cur->pushed_queries;
+      void *src = (char *)util_dynarray_end(&state->result_stack) -
+                  cur->pushed_queries * state->result_size;
+      state->result_stack.size -= state->result_size * cur->pushed_queries;
 
       uint32_t prev_num_queries = state->query_stack.size;
       state->process_query(state, cur, result, src);
@@ -102,18 +114,18 @@ perform_analysis(struct analysis_state *state)
       }
 
       if (key != UINT32_MAX)
-         state->insert(state->range_ht, key, *result);
+         state->insert(state->range_ht, key, result);
 
       state->query_stack.size -= state->query_size;
    }
 
-   assert(state->result_stack.size == sizeof(uint32_t));
+   assert(state->result_stack.size == state->result_size);
 
-   uint32_t res = util_dynarray_top(&state->result_stack, uint32_t);
+   memcpy(final_result, state->result_stack.data, state->result_size);
    util_dynarray_fini(&state->query_stack);
    util_dynarray_fini(&state->result_stack);
-
-   return res;
+   free(state->walk.visited);
+   util_dynarray_fini(&state->walk.marked);
 }
 
 static fp_class_mask
@@ -849,11 +861,13 @@ tex_fp_class(nir_tex_instr *tex)
  * Analyze an expression to determine the possible fp classes of its result
  */
 static void
-process_fp_query(struct analysis_state *state, struct analysis_query *aq, uint32_t *result,
-                 const uint32_t *src_res)
+process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *_result,
+                 const void *_src_res)
 {
    struct fp_query q = *(struct fp_query *)aq;
    const nir_def *def = q.def;
+   const fp_class_mask *src_res = _src_res;
+   fp_class_mask *result = _result;
 
    if (nir_def_is_const(def)) {
       *result = analyze_fp_constant(nir_def_as_load_const(def));
@@ -1483,21 +1497,23 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
    }
 
    struct fp_query query_alloc[64];
-   uint32_t result_alloc[64];
+   fp_class_mask result_alloc[64];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.range_ht = fp_state;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
    state.query_size = sizeof(struct fp_query);
+   state.result_size = sizeof(fp_class_mask);
+   state.process_query = &process_fp_query;
 
    push_fp_query(&state, def);
 
    while (state.query_stack.size) {
       struct fp_query *cur =
          (struct fp_query *)((char *)util_dynarray_end(&state.query_stack) - sizeof(struct fp_query));
-      uint32_t *result =
-         util_dynarray_element(&state.result_stack, uint32_t, cur->head.result_index);
+      fp_class_mask *result = (fp_class_mask *)
+         util_dynarray_element(&state.result_stack, char, cur->head.result_offset);
 
       const uint32_t key = cur->def->index;
       if (cur->head.pushed_queries == 0 && BITSET_TEST(fp_state->bitset, key)) {
@@ -1506,9 +1522,9 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
          continue;
       }
 
-      uint32_t *src =
-         (uint32_t *)util_dynarray_end(&state.result_stack) - cur->head.pushed_queries;
-      state.result_stack.size -= sizeof(uint32_t) * cur->head.pushed_queries;
+      fp_class_mask *src =
+         (fp_class_mask *)util_dynarray_end(&state.result_stack) - cur->head.pushed_queries;
+      state.result_stack.size -= sizeof(fp_class_mask) * cur->head.pushed_queries;
 
       const uint32_t prev_num_queries = state.query_stack.size;
       process_fp_query(&state, &cur->head, result, src);
@@ -1528,9 +1544,9 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
       state.query_stack.size -= sizeof(struct fp_query);
    }
 
-   assert(state.result_stack.size == sizeof(uint32_t));
+   assert(state.result_stack.size == sizeof(fp_class_mask));
 
-   const uint32_t res = util_dynarray_top(&state.result_stack, uint32_t);
+   const fp_class_mask res = *(const fp_class_mask *)state.result_stack.data;
    util_dynarray_fini(&state.query_stack);
    util_dynarray_fini(&state.result_stack);
 
@@ -1600,13 +1616,50 @@ mul_clamp(uint32_t a, uint32_t b)
       return a * b;
 }
 
+/* Mark a component of a def visited by this walk; return whether it already
+ * was. search_phi_bcsel() must distinguish components, including those of
+ * constants, so the bitset holds one bit per def component.
+ */
+static bool
+phi_walk_visit(struct phi_walk *walk, nir_scalar scalar)
+{
+   /* Only defs inserted in an impl, which have an index, are analyzed. */
+   assert(scalar.def->index != UINT_MAX);
+   assert(scalar.comp < NIR_MAX_VEC_COMPONENTS);
+   const unsigned key = scalar.def->index * NIR_MAX_VEC_COMPONENTS + scalar.comp;
+   if (key >= walk->size) {
+      const unsigned words = BITSET_WORDS(walk->size);
+      const unsigned size = MAX2(key + 1, walk->size * 2);
+      BITSET_WORD *visited =
+         realloc(walk->visited, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (!visited)
+         abort();
+      memset(visited + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      walk->visited = visited;
+      walk->size = size;
+   }
+
+   if (BITSET_TEST(walk->visited, key))
+      return true;
+
+   BITSET_SET(walk->visited, key);
+   util_dynarray_append_typed(&walk->marked, unsigned, key);
+   return false;
+}
+
+static void
+phi_walk_reset(struct phi_walk *walk)
+{
+   util_dynarray_foreach(&walk->marked, unsigned, index)
+      BITSET_CLEAR(walk->visited, *index);
+   util_dynarray_clear(&walk->marked);
+}
 /* recursively gather at most "buf_size" phi/bcsel sources */
 static unsigned
-search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
+search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct phi_walk *visited)
 {
-   if (_mesa_set_search(visited, scalar.def))
+   if (phi_walk_visit(visited, scalar))
       return 0;
-   _mesa_set_add(visited, scalar.def);
 
    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
@@ -1705,25 +1758,26 @@ get_uub_scalar_key(struct analysis_query *q)
 }
 
 static bool
-scalar_lookup(void *table, uint32_t key, uint32_t *value)
+scalar_lookup(void *table, uint32_t key, void *value)
 {
    struct hash_table *ht = table;
    struct hash_entry *he = _mesa_hash_table_search(ht, (void *)(uintptr_t)key);
    if (he)
-      *value = (uintptr_t)he->data;
+      *(uint32_t *)value = (uintptr_t)he->data;
    return he != NULL;
 }
 
 static void
-scalar_insert(void *table, uint32_t key, uint32_t value)
+scalar_insert(void *table, uint32_t key, const void *_value)
 {
    struct hash_table *ht = table;
+   uint32_t value = *(const uint32_t *)_value;
    _mesa_hash_table_insert(ht, (void *)(uintptr_t)key, (void *)(uintptr_t)value);
 }
 
 static void
-get_phi_query(struct analysis_state *state, struct scalar_query q, uint32_t *result, const uint32_t *src,
-              uint32_t (*combine)(uint32_t, uint32_t), uint32_t safe_value)
+get_phi_query(struct analysis_state *state, struct scalar_query q, void *result, const void *src,
+              void (*combine)(const void *, const void *, void *), const void *safe_value)
 {
    nir_phi_instr *phi = nir_def_as_phi(q.scalar.def);
 
@@ -1731,21 +1785,20 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, uint32_t *res
       return;
 
    if (q.head.pushed_queries) {
-      *result = src[0];
+      memcpy(result, src, state->result_size);
       for (unsigned i = 1; i < q.head.pushed_queries; i++)
-         *result = combine(*result, src[i]);
+         combine(result, (const char *)src + (i * state->result_size), result);
       return;
    }
 
    nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
    if (!prev || prev->type == nir_cf_node_block) {
       /* Resolve cycles by inserting safe_value into range_ht. */
-      scalar_insert(state->range_ht, get_scalar_key(&q.head), safe_value);
+      state->insert(state->range_ht, get_scalar_key(&q.head), safe_value);
 
-      struct set *visited = _mesa_pointer_set_create(NULL);
-      nir_scalar *defs = alloca(sizeof(nir_scalar) * 64);
-      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, visited);
-      _mesa_set_destroy(visited, NULL);
+      nir_scalar defs[64];
+      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, &state->walk);
+      phi_walk_reset(&state->walk);
 
       for (unsigned i = 0; i < def_count; i++)
          push_scalar_query(state, defs[i]);
@@ -1781,11 +1834,15 @@ get_intrinsic_uub(struct analysis_state *state, struct scalar_query q, uint32_t 
                    1u;
       }
       break;
+   case nir_intrinsic_load_local_invocation_id_intel:
    case nir_intrinsic_load_local_invocation_id:
-      if (shader->info.workgroup_size_variable)
+      if (shader->info.workgroup_size_variable) {
          *result = get_max_workgroup_invocations(shader) - 1u;
-      else
-         *result = shader->info.workgroup_size[q.scalar.comp] - 1u;
+      } else {
+         unsigned c = intrin->intrinsic == nir_intrinsic_load_local_invocation_id ?
+            q.scalar.comp : nir_intrinsic_component(intrin);
+         *result = shader->info.workgroup_size[c] - 1u;
+      }
       break;
    case nir_intrinsic_load_workgroup_id:
       *result = get_max_workgroup_count(shader, q.scalar.comp) - 1u;
@@ -1926,6 +1983,19 @@ get_intrinsic_uub(struct analysis_state *state, struct scalar_query q, uint32_t 
          *result = src[0];
       }
       break;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_rotate_pan:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[2].ssa, q.scalar.comp));
+         return;
+      } else {
+         *result = MAX2(src[0], src[2]);
+      }
+      break;
    case nir_intrinsic_write_invocation_amd:
       if (!q.head.pushed_queries) {
          push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
@@ -1994,6 +2064,7 @@ unsigned_upper_bound_alu_supported(nir_scalar scalar)
    case nir_op_ixor:
    case nir_op_ishl:
    case nir_op_imul:
+   case nir_op_umul_high:
    case nir_op_ushr:
    case nir_op_ishr:
    case nir_op_iadd:
@@ -2032,6 +2103,38 @@ unsigned_upper_bound_alu_supported(nir_scalar scalar)
    }
 }
 
+static uint32_t uub_iadd(uint32_t max, uint32_t x, uint32_t y)
+{
+   return MIN2((uint64_t)x + y, max);
+}
+
+static uint32_t uub_shl_const(unsigned bit_size, uint32_t max, uint32_t x, uint32_t C)
+{
+   C &= (bit_size - 1);
+   if (util_last_bit(x) + C > bit_size)
+      return (max << C) & max;
+   return x << C;
+}
+
+static uint32_t uub_imul_const(unsigned bit_size, uint32_t max, uint32_t x, uint32_t C)
+{
+   /* TODO: This is just a conservative approximation. For example:
+    * x=2 and C=129 would have a uub of 130 instead of 129.
+    */
+   uint32_t res = 0;
+
+   while (C) {
+      unsigned b = util_last_bit(C) - 1;
+      C &= ~(1u << b);
+
+      res = uub_iadd(max, res, uub_shl_const(bit_size, max, x, b));
+      /* Because we're scanning the bits in reverse, we know what the low bits are. */
+      res &= ~bitmask(b);
+   }
+
+   return res;
+}
+
 static void
 get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *result, const uint32_t *src)
 {
@@ -2059,9 +2162,13 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
       *result = src[0] < src[1] ? src[0] : src[1];
       break;
    case nir_op_imin:
-   case nir_op_imax:
    case nir_op_umax:
       *result = src[0] > src[1] ? src[0] : src[1];
+      break;
+   case nir_op_imax:
+      *result = src[0] > src[1] ? src[0] : src[1];
+      if (MIN2(src[0], src[1]) <= bitmask(q.scalar.def->bit_size - 1))
+         *result = MIN2(*result, bitmask(q.scalar.def->bit_size - 1));
       break;
    case nir_op_iand: {
       nir_scalar src0_scalar = nir_scalar_chase_alu_src(q.scalar, 0);
@@ -2087,32 +2194,36 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
       break;
    }
    case nir_op_ishl: {
-      uint32_t src1 = MIN2(src[1], q.scalar.def->bit_size - 1u);
-      if (util_last_bit64(src[0]) + src1 <= q.scalar.def->bit_size) /* check overflow */
-         *result = src[0] << src1;
-      *result = MIN2(*result, max);
-
       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
       if (nir_scalar_is_const(src1_scalar)) {
-         uint32_t const_val = 1u << (nir_scalar_as_uint(src1_scalar) & (q.scalar.def->bit_size - 1u));
-         *result = MIN2(*result, max / const_val * const_val);
+         uint32_t const_val = nir_scalar_as_uint(src1_scalar);
+         *result = uub_shl_const(q.scalar.def->bit_size, max, src[0], const_val);
+      } else {
+         uint32_t src1 = MIN2(src[1], q.scalar.def->bit_size - 1u);
+         if (util_last_bit64(src[0]) + src1 <= q.scalar.def->bit_size) /* check overflow */
+            *result = src[0] << src1;
+         *result = MIN2(*result, max);
       }
       break;
    }
    case nir_op_imul: {
-      if (src[0] == 0 || (src[0] * src[1]) / src[0] == src[1]) /* check overflow */
-         *result = src[0] * src[1];
-      *result = MIN2(*result, max);
-
       nir_scalar src0_scalar = nir_scalar_chase_alu_src(q.scalar, 0);
       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
       if (nir_scalar_is_const(src0_scalar)) {
          uint32_t const_val = nir_scalar_as_uint(src0_scalar);
-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
+         *result = uub_imul_const(q.scalar.def->bit_size, max, src[1], const_val);
       } else if (nir_scalar_is_const(src1_scalar)) {
          uint32_t const_val = nir_scalar_as_uint(src1_scalar);
-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
+         *result = uub_imul_const(q.scalar.def->bit_size, max, src[0], const_val);
+      } else {
+         if (src[0] == 0 || (src[0] * src[1]) / src[0] == src[1]) /* check overflow */
+            *result = src[0] * src[1];
+         *result = MIN2(*result, max);
       }
+      break;
+   }
+   case nir_op_umul_high: {
+      *result = ((uint64_t)src[0] * (uint64_t)src[1]) >> q.scalar.def->bit_size;
       break;
    }
    case nir_op_ushr: {
@@ -2127,16 +2238,23 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
    case nir_op_ishr: {
       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
       uint32_t mask = q.scalar.def->bit_size - 1u;
-      if (src[0] <= 2147483647 && nir_scalar_is_const(src1_scalar))
-         *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
-      else
-         *result = src[0];
+      if (src[0] <= bitmask(mask)) {
+         /* Non-negative sources behave the same as ushr. */
+         if (nir_scalar_is_const(src1_scalar))
+            *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
+         else
+            *result = src[0];
+      } else {
+         /* Sign extension can increase the unsigned value
+          * (0xfc000000 >> 26 = 0xffffffff)
+          */
+         unsigned shift = MIN2(src[1],  mask);
+         *result = (uint32_t)(util_sign_extend(src[0], q.scalar.def->bit_size) >> shift) & max;
+      }
       break;
    }
    case nir_op_iadd:
-      if (src[0] + src[1] >= src[0]) /* check overflow */
-         *result = src[0] + src[1];
-      *result = MIN2(*result, max);
+      *result = uub_iadd(max, src[0], src[1]);
       break;
    case nir_op_umod:
       *result = src[1] ? src[1] - 1 : 0;
@@ -2294,23 +2412,29 @@ get_tex_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
       *result = state->shader->options->max_samples;
 }
 
-static uint32_t
-max2(uint32_t a, uint32_t b)
+static void
+max2(const void *_a, const void *_b, void *_result)
 {
-   return MAX2(a, b);
+   uint32_t a = *(const uint32_t *)_a;
+   uint32_t b = *(const uint32_t *)_b;
+   uint32_t *result = _result;
+   *result = MAX2(a, b);
 }
 
 static void
 get_phi_uub(struct analysis_state *state, struct scalar_query q, uint32_t *result, const uint32_t *src)
 {
-   get_phi_query(state, q, result, src, max2, bitmask(q.scalar.def->bit_size));
+   uint32_t safe_value = bitmask(q.scalar.def->bit_size);
+   get_phi_query(state, q, result, src, max2, &safe_value);
 }
 
 static void
-process_uub_query(struct analysis_state *state, struct analysis_query *aq, uint32_t *result,
-                  const uint32_t *src)
+process_uub_query(struct analysis_state *state, struct analysis_query *aq, void *_result,
+                  const void *_src)
 {
    struct scalar_query q = *(struct scalar_query *)aq;
+   const uint32_t *src = _src;
+   uint32_t *result = _result;
 
    *result = bitmask(q.scalar.def->bit_size);
    if (nir_scalar_is_const(q.scalar))
@@ -2332,12 +2456,13 @@ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = shader;
    state.range_ht = range_ht;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
    state.query_size = sizeof(struct scalar_query);
+   state.result_size = sizeof(uint32_t);
    state.get_key = &get_uub_scalar_key;
    state.lookup = &scalar_lookup,
    state.insert = &scalar_insert,
@@ -2345,7 +2470,10 @@ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
 
    push_scalar_query(&state, nir_scalar_chase_movs(scalar));
 
-   return perform_analysis(&state);
+   uint32_t result;
+   perform_analysis(&state, &result);
+
+   return result;
 }
 
 bool
@@ -2649,6 +2777,17 @@ ssa_def_bits_used(const nir_def *def, unsigned comp, int recur)
             }
             break;
 
+         case nir_intrinsic_clper_pan:
+         case nir_intrinsic_clper_xor_pan:
+         case nir_intrinsic_clper_shift_pan:
+         case nir_intrinsic_clper_accum_pan:
+         case nir_intrinsic_clper_rotate_pan:
+            if (src_idx == 1)
+               bits_used |= (nir_intrinsic_cluster_size(use_intrin) * 2) - 1;
+            else
+               bits_used |= ssa_def_bits_used(&use_intrin->def, comp, recur);
+            break;
+
          case nir_intrinsic_reduce:
          case nir_intrinsic_inclusive_scan:
          case nir_intrinsic_exclusive_scan:
@@ -2714,6 +2853,18 @@ get_intrinsic_num_lsb(struct analysis_state *state, struct scalar_query q, uint3
          *result = src[0];
       }
       break;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_rotate_pan:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[2].ssa, q.scalar.comp));
+      } else {
+         *result = MIN2(src[0], src[2]);
+      }
+      break;
    case nir_intrinsic_load_param:
    case nir_intrinsic_load_ttmp_register_amd:
    case nir_intrinsic_load_ttmp_register_wg_div_amd:
@@ -2728,16 +2879,20 @@ get_intrinsic_num_lsb(struct analysis_state *state, struct scalar_query q, uint3
    }
 }
 
-static uint32_t
-min2(uint32_t a, uint32_t b)
+static void
+min2(const void *_a, const void *_b, void *_result)
 {
-   return MIN2(a, b);
+   uint32_t a = *(const uint32_t *)_a;
+   uint32_t b = *(const uint32_t *)_b;
+   uint32_t *result = _result;
+   *result = MIN2(a, b);
 }
 
 static void
 get_phi_num_lsb(struct analysis_state *state, struct scalar_query q, uint32_t *result, const uint32_t *src)
 {
-   get_phi_query(state, q, result, src, min2, 0);
+   uint32_t safe_value = 0;
+   get_phi_query(state, q, result, src, min2, &safe_value);
 }
 
 static void
@@ -2834,10 +2989,12 @@ get_alu_num_lsb(struct analysis_state *state, struct scalar_query q, uint32_t *r
 }
 
 static void
-process_num_lsb_query(struct analysis_state *state, struct analysis_query *aq, uint32_t *result,
-                      const uint32_t *src)
+process_num_lsb_query(struct analysis_state *state, struct analysis_query *aq, void *_result,
+                      const void *_src)
 {
    struct scalar_query q = *(struct scalar_query *)aq;
+   const uint32_t *src = _src;
+   uint32_t *result = _result;
 
    *result = 0;
    if (nir_scalar_is_const(q.scalar)) {
@@ -2852,26 +3009,126 @@ process_num_lsb_query(struct analysis_state *state, struct analysis_query *aq, u
    }
 }
 
-unsigned
-nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+static unsigned
+num_lsb_zero(void *table, bool (*lookup)(void *table, uint32_t key, void *value),
+             void (*insert)(void *table, uint32_t key, const void *value), nir_scalar def)
 {
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = NULL;
-   state.range_ht = numlsb_ht;
+   state.range_ht = table;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
    state.query_size = sizeof(struct scalar_query);
+   state.result_size = sizeof(uint32_t);
    state.get_key = &get_scalar_key;
-   state.lookup = &scalar_lookup,
-   state.insert = &scalar_insert,
+   state.lookup = lookup;
+   state.insert = insert;
    state.process_query = &process_num_lsb_query;
 
    push_scalar_query(&state, nir_scalar_chase_movs(def));
 
-   return perform_analysis(&state);
+   uint32_t result;
+   perform_analysis(&state, &result);
+
+   return result;
+}
+
+unsigned
+nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+{
+   return num_lsb_zero(numlsb_ht, scalar_lookup, scalar_insert, def);
+}
+
+/* get_scalar_key() is (def index + 1) << shift | component. */
+#define NUM_LSB_KEY_SHIFT (ffs(NIR_MAX_VEC_COMPONENTS) - 1)
+
+static bool
+num_lsb_cache_slot(uint32_t key, uint32_t *slot)
+{
+   const uint32_t comp = key & BITFIELD_MASK(NUM_LSB_KEY_SHIFT);
+   *slot = ((key >> NUM_LSB_KEY_SHIFT) - 1) * 4 + comp;
+   return comp < 4;
+}
+
+static bool
+num_lsb_cache_lookup(void *table, uint32_t key, void *value)
+{
+   nir_num_lsb_cache *cache = table;
+   uint32_t slot;
+   if (!num_lsb_cache_slot(key, &slot))
+      return cache->wide.table && scalar_lookup(&cache->wide, key, value);
+
+   if (slot >= cache->size || !BITSET_TEST(cache->valid, slot))
+      return false;
+   *(uint32_t *)value = cache->value[slot];
+   return true;
+}
+
+static void
+num_lsb_cache_insert(void *table, uint32_t key, const void *_value)
+{
+   nir_num_lsb_cache *cache = table;
+   const uint32_t value = *(const uint32_t *)_value;
+   uint32_t slot;
+   if (!num_lsb_cache_slot(key, &slot)) {
+      if (!cache->wide.table)
+         _mesa_pointer_hash_table_init(&cache->wide, NULL);
+      scalar_insert(&cache->wide, key, _value);
+      return;
+   }
+
+   if (slot >= cache->size) {
+      const uint32_t size = MAX2(slot + 1, cache->size * 2);
+      const uint32_t words = BITSET_WORDS(cache->size);
+      uint8_t *values = realloc(cache->value, size);
+      BITSET_WORD *valid =
+         realloc(cache->valid, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (values)
+         cache->value = values;
+      if (valid)
+         cache->valid = valid;
+      if (!values || !valid)
+         abort();
+      memset(valid + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      cache->size = size;
+   }
+
+   /* A loop header phi's cycle-resolving value is replaced once it is done. */
+   assert(value <= UINT8_MAX);
+   cache->value[slot] = value;
+   if (!BITSET_TEST(cache->valid, slot)) {
+      BITSET_SET(cache->valid, slot);
+      util_dynarray_append_typed(&cache->set_slots, uint32_t, slot);
+   }
+}
+
+unsigned
+nir_def_num_lsb_zero_cached(nir_num_lsb_cache *cache, nir_scalar def)
+{
+   return num_lsb_zero(cache, num_lsb_cache_lookup, num_lsb_cache_insert, def);
+}
+
+void
+nir_num_lsb_cache_clear(nir_num_lsb_cache *cache)
+{
+   util_dynarray_foreach(&cache->set_slots, uint32_t, slot)
+      BITSET_CLEAR(cache->valid, *slot);
+   util_dynarray_clear(&cache->set_slots);
+   if (cache->wide.table && cache->wide.entries)
+      _mesa_hash_table_clear(&cache->wide, NULL);
+}
+
+void
+nir_num_lsb_cache_fini(nir_num_lsb_cache *cache)
+{
+   free(cache->value);
+   free(cache->valid);
+   util_dynarray_fini(&cache->set_slots);
+   if (cache->wide.table)
+      _mesa_hash_table_fini(&cache->wide, NULL);
 }
 
 /* Return the following:
@@ -2947,4 +3204,368 @@ nir_gather_type_uses_of_float_def(nir_def *def,
          }
       }
    }
+}
+
+typedef struct nir_signed_range_state {
+   nir_function_impl *impl;
+   struct hash_table *uub_ht;
+   struct hash_table signed_ht;
+} nir_signed_range_state;
+
+static bool
+signed_range_lookup(void *_state, uint32_t key, void *value)
+{
+   nir_signed_range_state *state = _state;
+   struct hash_entry *he = _mesa_hash_table_search(&state->signed_ht, (void *)(uintptr_t)key);
+   if (he) {
+      if (sizeof(nir_signed_range) <= sizeof(void *)) {
+         memcpy(value, &he->data, sizeof(nir_signed_range));
+      } else {
+         memcpy(value, he->data, sizeof(nir_signed_range));
+      }
+   }
+   return he != NULL;
+}
+
+static void
+signed_range_insert(void *_state, uint32_t key, const void *value)
+{
+   nir_signed_range_state *state = _state;
+
+   if (sizeof(nir_signed_range) <= sizeof(void *)) {
+      void *raw_data = NULL;
+      memcpy(&raw_data, value, sizeof(nir_signed_range));
+      _mesa_hash_table_insert(&state->signed_ht, (void *)(uintptr_t)key, raw_data);
+   } else {
+      nir_signed_range *range = ralloc(state, nir_signed_range);
+      *range = *(const nir_signed_range *)value;
+      _mesa_hash_table_insert(&state->signed_ht, (void *)(uintptr_t)key, range);
+   }
+}
+
+static void
+get_alu_signed_range(struct analysis_state *state, struct scalar_query q,
+                     nir_signed_range *result, const nir_signed_range *src)
+{
+   nir_alu_instr *alu = nir_scalar_as_alu(q.scalar);
+
+   switch (alu->op) {
+   case nir_op_ufind_msb:
+   case nir_op_ifind_msb:
+   case nir_op_ufind_msb_rev:
+   case nir_op_ifind_msb_rev:
+   case nir_op_find_lsb:
+      result->upper_bound = alu->src[0].src.ssa->bit_size - 1;
+      result->lower_bound = -1;
+      return;
+   case nir_op_b2b32:
+      result->upper_bound = 0;
+      result->lower_bound = -1;
+      return;
+   case nir_op_extract_i8:
+   case nir_op_extract_i16:
+      /* src1 should always be constant, but in race cases
+       * phis might temporarily get in the way.
+       */
+      if (!nir_src_is_const(alu->src[1].src))
+         return;
+      break;
+   case nir_op_ibfe:
+   case nir_op_i2i16:
+   case nir_op_i2i32:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_ishr:
+   case nir_op_ishl:
+   case nir_op_imul:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ineg:
+   case nir_op_iabs:
+   case nir_op_isign:
+   case nir_op_bcsel:
+   case nir_op_b32csel:
+      break;
+   default:
+      return;
+   }
+
+   if (!q.head.pushed_queries) {
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+         push_scalar_query(state, nir_scalar_chase_alu_src(q.scalar, i));
+      return;
+   }
+
+   switch (alu->op) {
+   case nir_op_ibfe: {
+      unsigned bits = src[2].lower_bound >= 0 ? MIN2(src[2].upper_bound, 31) : 31;
+      result->upper_bound = bits ? u_intN_max(bits) : 0;
+      result->lower_bound = bits ? u_intN_min(bits) : 0;
+      break;
+   }
+   case nir_op_extract_i16:
+   case nir_op_extract_i8: {
+      unsigned bits = alu->op == nir_op_extract_i8 ? 8 : 16;
+      if (src[0].upper_bound <= u_intN_max(bits) &&
+          src[0].lower_bound >= u_intN_min(bits)) {
+         if (src[1].upper_bound == 0) {
+            result->upper_bound = src[0].upper_bound;
+            result->lower_bound = src[0].lower_bound;
+         } else {
+            result->upper_bound = src[0].upper_bound < 0 ? -1 : 0;
+            result->lower_bound = src[0].lower_bound < 0 ? -1 : 0;
+         }
+      } else {
+         result->upper_bound = u_intN_max(bits);
+         result->lower_bound = u_intN_min(bits);
+      }
+      break;
+   }
+   case nir_op_i2i16:
+   case nir_op_i2i32:
+      *result = src[0];
+      break;
+   case nir_op_imin:
+      result->upper_bound = MIN2(src[0].upper_bound, src[1].upper_bound);
+      result->lower_bound = MIN2(src[0].lower_bound, src[1].lower_bound);
+      break;
+   case nir_op_imax:
+      result->upper_bound = MAX2(src[0].upper_bound, src[1].upper_bound);
+      result->lower_bound = MAX2(src[0].lower_bound, src[1].lower_bound);
+      break;
+   case nir_op_umin:
+   case nir_op_umax:
+      result->upper_bound = MAX2(src[0].upper_bound, src[1].upper_bound);
+      result->lower_bound = MIN2(src[0].lower_bound, src[1].lower_bound);
+      break;
+   case nir_op_ishr:
+      if ((src[1].lower_bound >= 0 && src[1].upper_bound < q.scalar.def->bit_size) ||
+          (src[1].lower_bound == src[1].upper_bound)) {
+         int shift_ub = src[1].upper_bound & (q.scalar.def->bit_size - 1);
+         int shift_lb = src[1].lower_bound & (q.scalar.def->bit_size - 1);
+
+         result->upper_bound = MAX2(src[0].upper_bound >> shift_ub, src[0].upper_bound >> shift_lb);
+         result->lower_bound = MIN2(src[0].lower_bound >> shift_ub, src[0].lower_bound >> shift_lb);
+      } else {
+         result->upper_bound = MAX2(src[0].upper_bound, -1);
+         result->lower_bound = MIN2(src[0].lower_bound, 0);
+      }
+      break;
+   case nir_op_ishl:
+      if ((src[1].lower_bound >= 0 && src[1].upper_bound < q.scalar.def->bit_size) ||
+          (src[1].lower_bound == src[1].upper_bound)) {
+         int shift_ub = src[1].upper_bound & (q.scalar.def->bit_size - 1);
+         int shift_lb = src[1].lower_bound & (q.scalar.def->bit_size - 1);
+
+         int64_t upper_bound = (uint64_t)(int64_t)src[0].upper_bound << shift_ub;
+         int64_t lower_bound = (uint64_t)(int64_t)src[0].lower_bound << shift_ub;
+
+         if (upper_bound <= result->upper_bound && lower_bound >= result->lower_bound) {
+            int32_t alternative_ub = (uint32_t)src[0].upper_bound << shift_lb;
+            int32_t alternative_lb = (uint32_t)src[0].lower_bound << shift_lb;
+
+            result->upper_bound = MAX2(upper_bound, alternative_ub);
+            result->lower_bound = MIN2(lower_bound, alternative_lb);
+         }
+      }
+      break;
+   case nir_op_imul: {
+      int64_t uu = (int64_t)src[0].upper_bound * (int64_t)src[1].upper_bound;
+      int64_t ul = (int64_t)src[0].upper_bound * (int64_t)src[1].lower_bound;
+      int64_t lu = (int64_t)src[0].lower_bound * (int64_t)src[1].upper_bound;
+      int64_t ll = (int64_t)src[0].lower_bound * (int64_t)src[1].lower_bound;
+
+      int64_t upper_bound = MAX4(uu, ul, lu, ll);
+      int64_t lower_bound = MIN4(uu, ul, lu, ll);
+      if (upper_bound <= result->upper_bound && lower_bound >= result->lower_bound) {
+         result->upper_bound = upper_bound;
+         result->lower_bound = lower_bound;
+      }
+      break;
+   }
+   case nir_op_iadd: {
+      int64_t upper_bound = (int64_t)src[0].upper_bound + (int64_t)src[1].upper_bound;
+      int64_t lower_bound = (int64_t)src[0].lower_bound + (int64_t)src[1].lower_bound;
+
+      if (upper_bound <= result->upper_bound && lower_bound >= result->lower_bound) {
+         result->upper_bound = upper_bound;
+         result->lower_bound = lower_bound;
+      }
+      break;
+   }
+   case nir_op_isub: {
+      int64_t upper_bound = (int64_t)src[0].upper_bound - (int64_t)src[1].lower_bound;
+      int64_t lower_bound = (int64_t)src[0].lower_bound - (int64_t)src[1].upper_bound;
+
+      if (upper_bound <= result->upper_bound && lower_bound >= result->lower_bound) {
+         result->upper_bound = upper_bound;
+         result->lower_bound = lower_bound;
+      }
+      break;
+   }
+   case nir_op_ineg:
+      if (src[0].lower_bound != result->lower_bound) {
+         result->upper_bound = -src[0].lower_bound;
+         result->lower_bound = -src[0].upper_bound;
+      }
+      break;
+   case nir_op_iabs:
+      if (src[0].lower_bound != result->lower_bound) {
+         result->upper_bound = MAX2(src[0].upper_bound, -src[0].lower_bound);
+
+         if (src[0].upper_bound >= 0)
+            result->lower_bound = MAX2(src[0].lower_bound, 0);
+         else
+            result->lower_bound = -src[0].upper_bound;
+      }
+      break;
+   case nir_op_isign:
+      result->upper_bound = src[0].upper_bound > 0 ? 1 : MAX2(src[0].upper_bound, -1);
+      result->lower_bound = src[0].lower_bound < 0 ? -1 : MIN2(src[0].lower_bound, 1);
+      break;
+   case nir_op_bcsel:
+   case nir_op_b32csel:
+      result->upper_bound = MAX2(src[1].upper_bound, src[2].upper_bound);
+      result->lower_bound = MIN2(src[1].lower_bound, src[2].lower_bound);
+      break;
+   default:
+      UNREACHABLE("unhandled opcode");
+   }
+}
+
+static void
+get_intrinsic_signed_range(struct analysis_state *state, struct scalar_query q,
+                           nir_signed_range *result, const nir_signed_range *src)
+{
+   nir_intrinsic_instr *intrin = nir_scalar_as_intrinsic(q.scalar);
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_typed_buffer_amd: {
+      const enum pipe_format format = nir_intrinsic_format(intrin);
+      if (format == PIPE_FORMAT_NONE)
+         break;
+
+      const struct util_format_description *desc = util_format_description(format);
+      if (desc->channel[q.scalar.comp].type != UTIL_FORMAT_TYPE_SIGNED)
+         break;
+
+      if (q.scalar.comp == 3 && desc->channel[3].size == 2) {
+         /* Some hw reads 2bit signed values as unsigned, see AC_ALPHA_ADJUST.
+          * These formats should be rare, so don't bother to handle it here.
+          */
+         break;
+      } else if (desc->channel[q.scalar.comp].normalized) {
+         result->upper_bound = q.scalar.def->bit_size == 32 ? 0x3f800000 : 0x3c00;
+         break;
+      } else if (desc->channel[q.scalar.comp].pure_integer) {
+         int32_t chan_max = u_intN_max(desc->channel[q.scalar.comp].size);
+         int32_t chan_min = u_intN_min(desc->channel[q.scalar.comp].size);
+         result->upper_bound = MIN2(result->upper_bound, chan_max);
+         result->lower_bound = MAX2(result->lower_bound, chan_min);
+      } else if (q.scalar.def->bit_size == 32) {
+         int32_t chan_max = u_intN_max(desc->channel[q.scalar.comp].size);
+         result->upper_bound = fui(chan_max);
+      }
+
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+static void
+signed_range_union(const void *_a, const void *_b, void *_result)
+{
+   nir_signed_range a = *(const nir_signed_range *)_a;
+   nir_signed_range b = *(const nir_signed_range *)_b;
+   nir_signed_range *result = _result;
+   result->upper_bound = MAX2(a.upper_bound, b.upper_bound);
+   result->lower_bound = MIN2(a.lower_bound, b.lower_bound);
+}
+
+static void
+get_phi_signed_range(struct analysis_state *state, struct scalar_query q,
+                     nir_signed_range *result, const nir_signed_range *src)
+{
+   nir_signed_range safe_value = *result;
+   get_phi_query(state, q, result, src, signed_range_union, &safe_value);
+}
+
+static void
+process_signed_range_query(struct analysis_state *state, struct analysis_query *aq, void *_result,
+                           const void *_src)
+{
+   struct scalar_query q = *(struct scalar_query *)aq;
+   const nir_signed_range *src = _src;
+   nir_signed_range *result = _result;
+
+   result->upper_bound = u_intN_max(q.scalar.def->bit_size);
+   result->lower_bound = u_intN_min(q.scalar.def->bit_size);
+
+   uint32_t prev_num_queries = state->query_stack.size;
+
+   if (nir_scalar_is_const(q.scalar)) {
+      result->upper_bound = nir_scalar_as_int(q.scalar);
+      result->lower_bound = nir_scalar_as_int(q.scalar);
+   } else if (nir_scalar_is_alu(q.scalar)) {
+      get_alu_signed_range(state, q, result, src);
+   } else if (nir_scalar_is_intrinsic(q.scalar)) {
+      get_intrinsic_signed_range(state, q, result, src);
+   } else if (nir_scalar_is_phi(q.scalar)) {
+      get_phi_signed_range(state, q, result, src);
+   }
+
+   if (state->query_stack.size > prev_num_queries)
+      return;
+
+   /* Fall back to uub to restrict the signed range. */
+   nir_signed_range_state *range_state = state->range_ht;
+   uint32_t uub = nir_unsigned_upper_bound(state->shader, range_state->uub_ht, q.scalar);
+   if (uub <= u_intN_max(q.scalar.def->bit_size)) {
+      result->upper_bound = MIN2(result->upper_bound, (int32_t)uub);
+      result->lower_bound = MAX2(result->lower_bound, 0);
+   }
+}
+
+nir_signed_range_state *
+nir_create_signed_analysis_state(nir_function_impl *impl, struct hash_table *uub_ht, void *mem_ctx)
+{
+   nir_signed_range_state *state = ralloc(mem_ctx, nir_signed_range_state);
+   state->impl = impl;
+   state->uub_ht = uub_ht;
+   _mesa_pointer_hash_table_init(&state->signed_ht, state);
+
+   return state;
+}
+
+nir_signed_range
+nir_analyze_signed_range(nir_signed_range_state *range_state,
+                         nir_scalar scalar)
+{
+   struct scalar_query query_alloc[16];
+   nir_signed_range result_alloc[16];
+
+   assert(scalar.def->bit_size <= 32);
+
+   struct analysis_state state = {0};
+   state.shader = range_state->impl->function->shader;
+   state.range_ht = range_state;
+   util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+   util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
+   state.query_size = sizeof(struct scalar_query);
+   state.result_size = sizeof(nir_signed_range);
+   state.get_key = &get_scalar_key;
+   state.lookup = &signed_range_lookup,
+   state.insert = &signed_range_insert,
+   state.process_query = &process_signed_range_query;
+
+   push_scalar_query(&state, nir_scalar_chase_movs(scalar));
+
+   nir_signed_range result;
+   perform_analysis(&state, &result);
+
+   return result;
 }

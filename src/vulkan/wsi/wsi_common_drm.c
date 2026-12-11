@@ -753,6 +753,19 @@ wsi_configure_native_image(const struct wsi_swapchain *chain,
                image_modifiers[image_modifier_count++] = params->modifiers[l][i];
          }
 
+         if (l == 0 && image_modifier_count == 0 && params->num_modifiers[0] > 0 &&
+             params->linear_scanout_fallback &&
+             get_modifier_props(info, DRM_FORMAT_MOD_LINEAR)) {
+            for (uint32_t m = 1; m < params->num_modifier_lists && !image_modifier_count; m++) {
+               for (uint32_t i = 0; i < params->num_modifiers[m]; i++) {
+                  if (params->modifiers[m][i] == DRM_FORMAT_MOD_LINEAR) {
+                     image_modifiers[image_modifier_count++] = DRM_FORMAT_MOD_LINEAR;
+                     break;
+                  }
+               }
+            }
+         }
+
          /* We only want to take the modifiers from the first list */
          if (image_modifier_count > 0)
             break;

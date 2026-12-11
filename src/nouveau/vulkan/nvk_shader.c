@@ -229,6 +229,63 @@ nvk_populate_fs_key(struct nak_fs_key *key,
       key->force_sample_shading = true;
 }
 
+static bool
+ial_index_matches(uint8_t att_index, unsigned var_index, unsigned var_len)
+{
+   if (att_index == MESA_VK_ATTACHMENT_UNUSED)
+      return false;
+
+   if (att_index == MESA_VK_ATTACHMENT_NO_INDEX)
+      return var_index == NIR_VARIABLE_NO_INDEX;
+
+   return var_index != NIR_VARIABLE_NO_INDEX &&
+          att_index >= var_index && att_index < var_index + var_len;
+}
+
+/* Returns true if the fragment shader may read the depth or stencil
+ * attachment as an input attachment.
+ *
+ * With dynamic rendering local read (and with legacy render passes that read
+ * the depth/stencil attachment as an input attachment), such a read must see
+ * the value from before the current fragment.  With early Z, the hardware
+ * would already have written the new depth or stencil value.  When the input
+ * attachment map isn't known at compile time (shader objects), any input
+ * attachment may be the depth/stencil attachment.
+ */
+static bool
+nvk_fs_may_read_zs_input_attachment(const nir_shader *nir,
+                                    const struct vk_graphics_pipeline_state *state)
+{
+   if (state != NULL && state->rp != NULL &&
+       vk_render_pass_state_has_attachment_info(state->rp) &&
+       !(state->rp->attachments & (MESA_VK_RP_ATTACHMENT_DEPTH_BIT |
+                                   MESA_VK_RP_ATTACHMENT_STENCIL_BIT)))
+      return false;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_image | nir_var_uniform) {
+      const struct glsl_type *type = glsl_without_array(var->type);
+      if (!glsl_type_is_image(type) && !glsl_type_is_texture(type) &&
+          !glsl_type_is_sampler(type))
+         continue;
+
+      const enum glsl_sampler_dim dim = glsl_get_sampler_dim(type);
+      if (dim != GLSL_SAMPLER_DIM_SUBPASS &&
+          dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+         continue;
+
+      if (state == NULL || state->ial == NULL)
+         return true;
+
+      const unsigned len =
+         glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1;
+      if (ial_index_matches(state->ial->depth_att, var->data.index, len) ||
+          ial_index_matches(state->ial->stencil_att, var->data.index, len))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 nvk_hash_state(struct vk_physical_device *device,
                const struct vk_graphics_pipeline_state *state,
@@ -250,6 +307,18 @@ nvk_hash_state(struct vk_physical_device *device,
       if (state->ms && state->ms->sample_shading_enable) {
          _mesa_blake3_update(&blake3_ctx, &state->ms->min_sample_shading,
                              sizeof(state->ms->min_sample_shading));
+      }
+
+      /* nvk_fs_may_read_zs_input_attachment() depends on these */
+      if (state->ial) {
+         _mesa_blake3_update(&blake3_ctx, &state->ial->depth_att,
+                             sizeof(state->ial->depth_att));
+         _mesa_blake3_update(&blake3_ctx, &state->ial->stencil_att,
+                             sizeof(state->ial->stencil_att));
+      }
+      if (state->rp) {
+         _mesa_blake3_update(&blake3_ctx, &state->rp->attachments,
+                             sizeof(state->rp->attachments));
       }
    }
    _mesa_blake3_final(&blake3_ctx, blake3_out);
@@ -562,6 +631,7 @@ nvk_shader_dump(struct nvk_shader *shader)
 static VkResult
 nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
                 VkShaderCreateFlagsEXT shader_flags,
+                VkShaderCreateFlagsMESA internal_flags,
                 const struct vk_pipeline_robustness_state *rs,
                 const struct nak_fs_key *fs_key,
                 struct nvk_shader *shader)
@@ -569,7 +639,7 @@ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    const bool dump_asm =
-      shader_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+      internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    const bool has_task_shader =
       (shader_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) == 0;
@@ -966,8 +1036,10 @@ nvk_shader_fill_push(struct nvk_device *dev,
       }
 
       P_IMMD(p, NV9097, SET_ZCULL_BOUNDS, {
-         .z_min_unbounded_enable = shader->info.fs.writes_depth,
-         .z_max_unbounded_enable = shader->info.fs.writes_depth,
+         .z_min_unbounded_enable =
+            shader->info.fs.writes_depth && !shader->info.fs.z_min_bounded,
+         .z_max_unbounded_enable =
+            shader->info.fs.writes_depth && !shader->info.fs.z_max_bounded,
       });
 
       if (pdev->info.cls_eng3d >= TURING_A) {
@@ -1143,6 +1215,11 @@ nvk_compile_shader(struct nvk_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* Check this before descriptor lowering removes the variables */
+   const bool reads_zs_input_attachment =
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      nvk_fs_may_read_zs_input_attachment(nir, state);
+
    if (!nir->info.io_lowered) {
       nvk_lower_nir(dev, nir, info->flags, info->robustness,
                   info->set_layout_count, info->set_layouts,
@@ -1155,10 +1232,13 @@ nvk_compile_shader(struct nvk_device *dev,
    struct nak_fs_key fs_key_tmp, *fs_key = NULL;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nvk_populate_fs_key(&fs_key_tmp, state);
+      if (reads_zs_input_attachment)
+         fs_key_tmp.zs_self_dep = true;
       fs_key = &fs_key_tmp;
    }
 
-   result = nvk_compile_nir(dev, nir, info->flags, info->robustness,
+   result = nvk_compile_nir(dev, nir, info->flags, info->internal_flags,
+                            info->robustness,
                             fs_key, shader);
    ralloc_free(nir);
    if (result != VK_SUCCESS) {
@@ -1249,7 +1329,7 @@ nir_opts(nir_shader *nir, void *data)
 
       NIR_PASS(progress, nir, nir_opt_peephole_select,
                &(nir_opt_peephole_select_options){
-                  .limit = 0,
+                  .limit = 8,
                   .discard_ok = true,
                });
 
@@ -1318,7 +1398,7 @@ nvk_compile_shaders(struct vk_device *vk_dev,
    }
 
    nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                         nir_opts, NULL);
+                         nir_opts, NULL, NULL);
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result = nvk_compile_shader(dev, &infos[i], state,

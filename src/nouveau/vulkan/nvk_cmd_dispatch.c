@@ -79,10 +79,10 @@ nvk_push_dispatch_state_init(struct nvk_queue *queue, struct nv_push *p)
       P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B(p, temp & 0xffffffff);
    } else {
       P_MTHD(p, NVA0C0, SET_SHADER_LOCAL_MEMORY_WINDOW);
-      P_NVA0C0_SET_SHADER_LOCAL_MEMORY_WINDOW(p, 0xff << 24);
+      P_NVA0C0_SET_SHADER_LOCAL_MEMORY_WINDOW(p, 0xffu << 24);
 
       P_MTHD(p, NVA0C0, SET_SHADER_SHARED_MEMORY_WINDOW);
-      P_NVA0C0_SET_SHADER_SHARED_MEMORY_WINDOW(p, 0xfe << 24);
+      P_NVA0C0_SET_SHADER_SHARED_MEMORY_WINDOW(p, 0xfeu << 24);
    }
 
    return VK_SUCCESS;
@@ -144,6 +144,8 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
 {
    struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
 
+   nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
    nvk_descriptor_state_set_root_array(cmd, desc, cs.base_group,

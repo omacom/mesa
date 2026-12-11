@@ -30,15 +30,18 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
 
    /* ALU cannot access 64-bit uniforms */
    bool is_64 = size == AGX_SIZE_64;
-   /* AGX3 device loads address four-half uniform groups across the full
-    * 0..508 range. A pointer packed at a two-half boundary must be copied
-    * to a GPR pair before use. */
-   const bool agx3_high_load_base =
-      (encoding == AGX_ISA_ENCODING_AGX3B ||
-       encoding == AGX_ISA_ENCODING_AGX3C) &&
-      op == AGX_OPCODE_DEVICE_LOAD &&
-      size == AGX_SIZE_64 && value <= 508;
-   bool memory_base = (!high || agx3_high_load_base) &&
+   /* AGX3B device loads, device stores, and global atomics (and AGX3C device
+    * loads) address four-half-aligned uniform bases across the full 0..508
+    * range (agx3b_tables.txt: lddev/stdev f32=0..508, atomicdev f46=0..508).
+    * A pointer packed at a two-half boundary must be copied to a GPR pair. */
+   const bool agx3_high_mem_base =
+      size == AGX_SIZE_64 && value <= 508 &&
+      ((encoding == AGX_ISA_ENCODING_AGX3B &&
+        (op == AGX_OPCODE_DEVICE_LOAD || op == AGX_OPCODE_DEVICE_STORE ||
+         op == AGX_OPCODE_ATOMIC)) ||
+       (encoding == AGX_ISA_ENCODING_AGX3C &&
+        op == AGX_OPCODE_DEVICE_LOAD));
+   bool memory_base = (!high || agx3_high_mem_base) &&
       (encoding == AGX_ISA_ENCODING_AGX2 || !(value & 3));
 
    switch (op) {
@@ -691,6 +694,91 @@ agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
    candidate.src = sources;
    sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
    return m5_native_float_uniform(ctx, &candidate);
+}
+
+static bool
+agx3b_native_float_uniform(const agx_context *ctx, const agx_instr *I)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+       ctx->is_preamble || I->nr_dests != 1)
+      return false;
+
+   const bool half = I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
+                     I->op == AGX_OPCODE_HFMA;
+   const bool full = I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
+                     I->op == AGX_OPCODE_FFMA;
+   if (!half && !full)
+      return false;
+
+   const bool fma = I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA;
+   const unsigned count = fma ? 3 : 2;
+   const enum agx_size size = half ? AGX_SIZE_16 : AGX_SIZE_32;
+   if (I->nr_srcs != count || I->dest[0].size != size ||
+       agx_channels(I->dest[0]) != 1)
+      return false;
+
+   struct agx3_uniform_float_src src[3] = {0};
+   for (unsigned s = 0; s < count; ++s) {
+      const agx_index v = I->src[s];
+      const bool uniform = v.type == AGX_INDEX_UNIFORM;
+      const bool allow_half_reg =
+         !half && fma && !I->saturate && v.type == AGX_INDEX_NORMAL &&
+         v.size == AGX_SIZE_16 && !v.abs && !v.neg;
+      if (v.memory || v.kill || agx_channels(v) != 1 ||
+          (v.type == AGX_INDEX_IMMEDIATE ? v.value > 255
+                                         : (v.type != AGX_INDEX_NORMAL && !uniform)) ||
+          (v.type != AGX_INDEX_IMMEDIATE && v.size != size &&
+           !(!half && uniform && v.size == AGX_SIZE_16) && !allow_half_reg))
+         return false;
+      src[s] = (struct agx3_uniform_float_src){
+         .kind = uniform ? AGX3_FLOAT_UNIFORM
+                 : v.type == AGX_INDEX_IMMEDIATE ? AGX3_FLOAT_IMMEDIATE
+                                                 : AGX3_FLOAT_REGISTER,
+         .value = v.type == AGX_INDEX_NORMAL ? 0 : v.value,
+         .abs = v.abs,
+         .neg = v.neg,
+         .half = v.size == AGX_SIZE_16 && (uniform || allow_half_reg),
+      };
+   }
+
+   const enum agx3_uniform_float_op op =
+      fma ? AGX3_UNIFORM_FMA
+      : (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_HMUL)
+         ? AGX3_UNIFORM_FMUL
+         : AGX3_UNIFORM_FADD;
+   uint8_t out[16], length;
+   return half
+             ? agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3B, op, 0, src,
+                                        I->saturate, false, 0, out, &length)
+             : agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B, op, 0, src,
+                                         I->saturate, false, 0, out, &length);
+}
+
+bool
+agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I)
+{
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+      return m5_native_float_uniform(ctx, I);
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
+      return agx3b_native_float_uniform(ctx, I);
+   return false;
+}
+
+bool
+agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                            unsigned s, unsigned uniform, enum agx_size size)
+{
+   if (s >= I->nr_srcs || I->nr_srcs > 3 || uniform >= 512)
+      return false;
+   if (!agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B, I->op, s, uniform,
+                                  size))
+      return false;
+   agx_instr candidate = *I;
+   agx_index sources[3];
+   memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
+   candidate.src = sources;
+   sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
+   return agx3b_native_float_uniform(ctx, &candidate);
 }
 
 /*
@@ -1457,22 +1545,31 @@ agx_lower_uniform_sources(agx_context *ctx)
          I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
          agx3_tex_uniform_pair_unwitnessed(ctx, I, I->src[3], I->src[4]);
 
-      /* M5 fragment and compute SMP read both the texture and the sampler
-       * handle from aligned 64-bit uniforms (f97/f103=3 and f126/f132=3)
-       * when Metal passes them through an argument buffer; the native
-       * G17G compiler compiles texture2d::sample, level and bias that way,
-       * and so samples in compute kernels.
-       * Only that pair is witnessed: keep both or copy both. */
-      bool m5_tex_uniform_pair =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         (ctx->stage == MESA_SHADER_FRAGMENT ||
-          ctx->stage == MESA_SHADER_COMPUTE) && !ctx->is_preamble &&
-         I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs >= 5;
-      for (unsigned j = 3; m5_tex_uniform_pair && j < 5; ++j) {
-         const agx_index x = I->src[j];
-         m5_tex_uniform_pair = x.type == AGX_INDEX_UNIFORM &&
-            x.size == AGX_SIZE_64 && !(x.value & 3) && x.value <= 252 &&
-            !x.abs && !x.neg && !x.memory;
+      /* Non-G18G AGX3C fragment and compute SMP can read either the texture
+       * or the sampler handle independently from an aligned low-file 64-bit
+       * uniform (u0..u252) alongside a GPR or uniform partner. G18G keeps
+       * uniform handles paired. */
+      bool keep_m5_tex_uniform[2] = {false, false};
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          (ctx->stage == MESA_SHADER_FRAGMENT ||
+           ctx->stage == MESA_SHADER_COMPUTE) && !ctx->is_preamble &&
+          I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs >= 5) {
+         bool ok[2] = {false, false};
+         for (unsigned j = 0; j < 2; ++j) {
+            const agx_index x = I->src[3 + j];
+            ok[j] = x.type == AGX_INDEX_UNIFORM && x.size == AGX_SIZE_64 &&
+                    !(x.value & 3) && x.value <= 252 && !x.abs && !x.neg &&
+                    !x.memory;
+         }
+         if (ctx->key->dev.emit_agx3d) {
+            keep_m5_tex_uniform[0] = keep_m5_tex_uniform[1] = ok[0] && ok[1];
+         } else {
+            for (unsigned j = 0; j < 2; ++j) {
+               const agx_index partner = I->src[4 - j];
+               keep_m5_tex_uniform[j] =
+                  ok[j] && partner.type != AGX_INDEX_IMMEDIATE;
+            }
+         }
       }
 
       /* Exports end the block and admit no instruction between them; place
@@ -1653,7 +1750,7 @@ agx_lower_uniform_sources(agx_context *ctx)
                 (s < 3 && keep_m5_float_uniform[s]) ||
                 (s < 4 && keep_isel_uniform[s]) ||
                 (s < 4 && keep_m5_fsel_uniform[s]) ||
-                (m5_tex_uniform_pair && (s == 3 || s == 4)) ||
+                ((s == 3 || s == 4) && keep_m5_tex_uniform[s - 3]) ||
                 (m5_fsel_uniform && s == 0) ||
                 agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
                                          I->src[s].value, I->src[s].size)))) {

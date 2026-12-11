@@ -21,6 +21,7 @@
  */
 
 #include "pipe/p_defines.h"
+#include "util/u_draw.h"
 #include "util/u_framebuffer.h"
 #include "util/u_upload_mgr.h"
 
@@ -185,6 +186,9 @@ nv50_destroy(struct pipe_context *pipe)
 {
    struct nv50_context *nv50 = nv50_context(pipe);
 
+   memset(&nv50->base.device_reset_callback, 0,
+          sizeof(nv50->base.device_reset_callback));
+
    simple_mtx_lock(&nv50->screen->state_lock);
    if (nv50->screen->cur_ctx == nv50) {
       nv50->screen->cur_ctx = NULL;
@@ -347,6 +351,7 @@ nv50_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    pipe->destroy = nv50_destroy;
 
    pipe->draw_vbo = nv50_draw_vbo;
+   pipe->draw_vbo_buffers = util_draw_vbo_buffers;
    pipe->clear = nv50_clear;
    pipe->launch_grid = nv50_launch_grid;
 

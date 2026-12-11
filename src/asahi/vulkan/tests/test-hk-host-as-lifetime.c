@@ -130,24 +130,41 @@ int main(void)
    dev.vk.dispatch_table.QueueSubmit2 = submit;
    dev.vk.dispatch_table.WaitForFences = wait_fences;
 
-   for (unsigned i = 1; i <= 6; ++i) {
-      fail_stage = i;
-      assert(run(VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY);
+   const struct {
+      const char *name;
+      enum agx_chip chip;
+      bool g17p;
+      bool m5;
+   } backends[] = {
+      {"GEN1", AGX_CHIP_G17P, true, false},
+      {"M5", AGX_CHIP_G17G, false, true},
+   };
+   for (unsigned b = 0; b < ARRAY_SIZE(backends); ++b) {
+      dev.dev.chip = backends[b].chip;
+      dev.g17p_native_as = backends[b].g17p;
+      dev.m5_native_as = backends[b].m5;
+      atomic_store(&peak, 0);
+
+      for (unsigned i = 1; i <= 6; ++i) {
+         fail_stage = i;
+         assert(run(VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY);
+         assert(atomic_load(&active) == 0 && atomic_load(&fences) == 0);
+         fail_stage = 0;
+         assert(run(VK_NULL_HANDLE) == VK_SUCCESS);
+      }
+      assert(run((VkDeferredOperationKHR)(uintptr_t)1) == VK_OPERATION_NOT_DEFERRED_KHR);
+      pthread_barrier_init(&start, NULL, 2);
+      pthread_t threads[2];
+      for (unsigned i = 0; i < 2; ++i) assert(!pthread_create(&threads[i], NULL, worker, NULL));
+      for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(threads[i], NULL));
+      pthread_barrier_destroy(&start);
+      assert(atomic_load(&peak) == 1);
       assert(atomic_load(&active) == 0 && atomic_load(&fences) == 0);
-      fail_stage = 0;
-      assert(run(VK_NULL_HANDLE) == VK_SUCCESS);
+      printf("PASS (%s): 128 concurrent host operations serialized; six dispatch failures release pool, fence and lock\n",
+             backends[b].name);
    }
-   assert(run((VkDeferredOperationKHR)(uintptr_t)1) == VK_OPERATION_NOT_DEFERRED_KHR);
-   pthread_barrier_init(&start, NULL, 2);
-   pthread_t threads[2];
-   for (unsigned i = 0; i < 2; ++i) assert(!pthread_create(&threads[i], NULL, worker, NULL));
-   for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(threads[i], NULL));
-   pthread_barrier_destroy(&start);
-   assert(atomic_load(&peak) == 1);
-   assert(atomic_load(&active) == 0 && atomic_load(&fences) == 0);
    simple_mtx_destroy(&dev.host_as.lock);
    vk_object_base_finish(&queue.vk.base);
    vk_object_base_finish(&dev.vk.base);
-   puts("PASS: 128 concurrent host operations serialized; six dispatch failures release pool, fence and lock");
    return 0;
 }

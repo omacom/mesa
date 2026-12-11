@@ -123,7 +123,7 @@ void agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                              uint8_t sprite_coord_enable,
                              bool *generate_primitive_id);
 
-/* For a GPU where agx_chip_uses_shade_model_5() holds (HAL300 M5/M6 family),
+/* For a GPU where agx_chip_uses_shade_model_5() holds (M5 family),
  * rewrite the smooth perspective bindings of a table that
  * agx_link_varyings_vs_fs() linked into out from shade model 7 to 5.
  */

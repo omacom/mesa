@@ -530,6 +530,65 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       ralloc_free(mem);
    }
+
+   /* In-loop spills/fills count 4x against the 48-scalar ceiling at any
+    * positive loop depth so hot-loop spills cannot hide behind ample in-loop
+    * texture ops: 12 in-loop scalar stores or fills (48) pass, 13 (52 > 48)
+    * reject even with 32 in-loop textures. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      /* mode 0: depth-1 stores, mode 1: depth-1 fills, mode 2: depth-2 stores */
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->spill_base_B = 16;
+      ctx->scratch_size_B = 80; /* 64 B RA spill frame (<= 192 B) */
+
+      agx_block *outer = agx_start_block(ctx);
+      util_dynarray_init(&outer->predecessors, outer);
+      outer->index = 0;
+      outer->loop_header = true;
+
+      agx_block *target = outer;
+      if (mode == 2) {
+         agx_block *inner = agx_test_block(ctx);
+         inner->loop_header = true;
+         agx_block_add_successor(outer, inner);
+         agx_block_add_successor(inner, inner);
+         agx_block_add_successor(inner, outer);
+         target = inner;
+      } else {
+         agx_block_add_successor(outer, outer);
+      }
+
+      b->cursor = agx_after_block(target);
+      for (unsigned i = 0; i < 32; ++i) {
+         agx_texture_load_to(b, agx_register(0, AGX_SIZE_32),
+                             agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                             agx_immediate(0), agx_immediate(0),
+                             agx_immediate(0), agx_null(), AGX_DIM_2D,
+                             AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      }
+      for (unsigned i = 0; i < 12; ++i) {
+         if (mode == 1) {
+            agx_stack_load_to(b, agx_register(0, AGX_SIZE_32),
+                              agx_immediate(16), AGX_FORMAT_I32, 0x1);
+         } else {
+            agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
+                            AGX_FORMAT_I32, 0x1);
+         }
+      }
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+
+      if (mode == 1) {
+         agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
+                           AGX_FORMAT_I32, 0x1); /* 13 * 4 = 52 > 48 */
+      } else {
+         agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
+                         AGX_FORMAT_I32, 0x1); /* 13 * 4 = 52 > 48 */
+      }
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      ralloc_free(mem);
+   }
 }
 
 /* A program whose spills are excessive at the tight budget but not at the
@@ -587,4 +646,556 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepTightCap)
 
    free(part.binary);
    ralloc_free(nir);
+}
+
+/* Texture-dense AGX3C compute shaders (>= 6 texture ops or loop-nested
+ * texture ops with <= 80 weighted instructions per weighted sample) try the
+ * 136-half (768-thread) dense cap first, falling back to 144 halves when 136
+ * spills too heavily. */
+TEST(SampledComputeRegisterCap, DenseTextureShaderUses136HalfCap)
+{
+   nir_shader *nir = build_agx3c_sampled_compute_nir(8, 72);
+   ASSERT_NE(nir, nullptr);
+
+   agx_shader_part part = {};
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
+   EXPECT_LE(part.info.nr_gprs, 136u);
+   EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+             768u);
+
+   free(part.binary);
+   ralloc_free(nir);
+}
+
+/* A dense shader carrying a >8-half SSA vector (e.g. a 6-component 3D
+ * textureGrad gradient, requiring 16-half file alignment) must skip the
+ * 8-half-aligned 136-half tier and fall through to 144 halves rather than
+ * tripping the demand <= max_possible_regs invariant when demand is 129..136. */
+TEST(SampledComputeRegisterCap, DenseCapSkips136When16HalfAlignmentRequired)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+   b->shader->sampled_cap_level = AGX_SAMPLED_CAP_DENSE;
+
+   /* 6 texture loads (dense eligible) + 6-component 32-bit (12-half) vector +
+    * live 32-bit values pushing raw demand into 129..136 halves. */
+   agx_index texels[6] = {};
+   for (unsigned i = 0; i < 6; ++i) {
+      texels[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 1);
+      agx_index x = agx_mov(b, agx_uniform(8 + 4 * i, AGX_SIZE_32));
+      agx_index y = agx_mov(b, agx_uniform(10 + 4 * i, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *collect = agx_collect_to(b, coords, 2);
+      collect->src[0] = x;
+      collect->src[1] = y;
+      agx_texture_load_to(b, texels[i], coords, agx_immediate(0),
+                          agx_immediate(0), agx_immediate(0), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                          false, false);
+   }
+
+   /* 6-component 32-bit vector -> 16-half RA alignment; 59 live 32-bit values
+    * push raw demand into (128, 136] halves so an unaligned 136-half cap would
+    * trip demand <= max_possible_regs. */
+   agx_index wide = agx_vec_temp(b->shader, AGX_SIZE_32, 6);
+   agx_instr *wcol = agx_collect_to(b, wide, 6);
+   for (unsigned c = 0; c < 6; ++c)
+      wcol->src[c] = texels[c];
+
+   agx_index vals[59];
+   agx_index prev = agx_uniform(160, AGX_SIZE_32);
+   for (unsigned i = 0; i < 59; ++i) {
+      vals[i] = agx_fadd(b, prev, agx_uniform(32 + 2 * i, AGX_SIZE_32));
+      prev = vals[i];
+   }
+   agx_unit_test(b, wide);
+   for (unsigned i = 0; i < 59; ++i)
+      agx_unit_test(b, vals[i]);
+
+   agx_compute_liveness(b->shader);
+   const unsigned raw_demand = agx_calc_register_demand(b->shader, false);
+   ASSERT_GT(raw_demand, 128u);
+   ASSERT_LE(raw_demand, 136u);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_TRUE(b->shader->sampled_cap_applied);
+   EXPECT_EQ(b->shader->sampled_cap_applied_level, AGX_SAMPLED_CAP_TIGHT);
+   EXPECT_LE(b->shader->max_reg, 144u);
+   ralloc_free(mem);
+
+   /* G18G (AGX3C + emit_agx3d) skips the 136-half dense tier and reports
+    * AGX_SAMPLED_CAP_TIGHT so a retry advances directly to LOOSE (160). */
+   {
+      void *g18_mem = ralloc_context(NULL);
+      agx_builder *gb = NULL;
+      agx_shader_key gkey = {};
+      build_sampled_compute_air(g18_mem, &gb, &gkey, AGX_ISA_ENCODING_AGX3C,
+                                AGX_CHIP_G18G, true, 0, AGX_SAMPLED_CAP_DENSE,
+                                true, 4, 80);
+      unsigned lvl = AGX_SAMPLED_CAP_DENSE;
+      EXPECT_EQ(agx_sampled_compute_cap_for_ctx(gb->shader, &lvl), 144u);
+      EXPECT_EQ(lvl, AGX_SAMPLED_CAP_TIGHT);
+      ralloc_free(g18_mem);
+   }
+}
+
+/* Pre-loop single-root pure ALU (such as uniform selects driven by one live
+ * scalar) used in an outer loop block (depth 1) and live-through a nested
+ * high-pressure inner loop (depth 2) should be sunk into the outer loop block
+ * when extended cross-block remat runs, while values used inside the inner
+ * bottleneck itself (depth 2) must not be sunk into it. */
+TEST(SampledComputeRegisterCap,
+     RematSinksSingleRootPureAluIntoOuterLoopAcrossInnerBottleneck)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   ctx->key = &key;
+   ctx->out = rzalloc(mem, struct agx_shader_info);
+   ctx->stage = MESA_SHADER_COMPUTE;
+   ctx->nir = rzalloc(mem, nir_shader);
+   ctx->nir->info.stage = MESA_SHADER_COMPUTE;
+   ctx->nir->info.workgroup_size[0] = 32;
+   ctx->nir->info.workgroup_size[1] = 1;
+   ctx->nir->info.workgroup_size[2] = 1;
+   ctx->occupancy_remat_cap = 128;
+   ctx->compute_split_remat = true;
+
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *outer_hdr = agx_test_block(ctx);
+   outer_hdr->loop_header = true;
+   agx_block *inner = agx_test_block(ctx);
+   inner->loop_header = true;
+   agx_block *outer_latch = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+
+   agx_block_add_successor(entry, outer_hdr);
+   agx_block_add_successor(outer_hdr, inner);
+   agx_block_add_successor(inner, inner);
+   agx_block_add_successor(inner, outer_latch);
+   agx_block_add_successor(outer_latch, outer_hdr);
+   agx_block_add_successor(outer_latch, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index cond = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   /* 12 pre-loop selects used only in outer_latch (depth 1), plus 1 used in
+    * inner (depth 2). */
+   agx_index outer_sels[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      outer_sels[i] = agx_icmpsel(b, cond, agx_immediate(0),
+                                  agx_uniform(16 + 2 * i, AGX_SIZE_32),
+                                  agx_uniform(64 + 2 * i, AGX_SIZE_32),
+                                  AGX_ICOND_UEQ);
+   }
+   agx_index inner_sel = agx_icmpsel(b, cond, agx_immediate(0),
+                                     agx_uniform(112, AGX_SIZE_32),
+                                     agx_uniform(114, AGX_SIZE_32),
+                                     AGX_ICOND_UEQ);
+
+   b->cursor = agx_after_block(outer_hdr);
+   agx_unit_test(b, cond);
+
+   /* Inner loop: 56 live 32-bit values (112 halves) + 12 outer_sels (24h) +
+    * inner_sel (2h) + cond (2h) = 140 halves (> 128-half remat_cap). */
+   b->cursor = agx_after_block(inner);
+   agx_index prev = inner_sel;
+   agx_index inner_vals[56];
+   for (unsigned i = 0; i < 56; ++i) {
+      prev = agx_fadd(b, prev, agx_uniform(128 + 2 * (i % 32), AGX_SIZE_32));
+      inner_vals[i] = prev;
+   }
+   for (int i = 55; i >= 0; --i)
+      agx_unit_test(b, inner_vals[i]);
+
+   b->cursor = agx_after_block(outer_latch);
+   agx_index sum = outer_sels[0];
+   for (unsigned i = 1; i < 12; ++i)
+      sum = agx_fadd(b, sum, outer_sels[i]);
+   agx_unit_test(b, sum);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, cond);
+
+   agx_validate(ctx, "before");
+   agx_remat_high_pressure_chains(ctx);
+   agx_validate(ctx, "after");
+
+   unsigned outer_latch_sels = 0;
+   agx_foreach_instr_in_block(outer_latch, I) {
+      if (I->op == AGX_OPCODE_ICMPSEL)
+         outer_latch_sels++;
+   }
+   unsigned inner_sels = 0;
+   agx_foreach_instr_in_block(inner, I) {
+      if (I->op == AGX_OPCODE_ICMPSEL)
+         inner_sels++;
+   }
+   EXPECT_GT(outer_latch_sels, 0u);
+   EXPECT_EQ(inner_sels, 0u);
+   ralloc_free(mem);
+}
+
+/* Extended remat must not sink pre-loop selects into an unrelated shallower
+ * loop that does not enclose the hot inner bottleneck. */
+TEST(SampledComputeRegisterCap, ExtendedRematDoesNotSinkIntoUnrelatedLoop)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   ctx->key = &key;
+   ctx->out = rzalloc(mem, struct agx_shader_info);
+   ctx->stage = MESA_SHADER_COMPUTE;
+   ctx->nir = rzalloc(mem, nir_shader);
+   ctx->nir->info.stage = MESA_SHADER_COMPUTE;
+   ctx->nir->info.workgroup_size[0] = 32;
+   ctx->nir->info.workgroup_size[1] = 1;
+   ctx->nir->info.workgroup_size[2] = 1;
+   ctx->occupancy_remat_cap = 128;
+   ctx->compute_split_remat = true;
+
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *outer1_hdr = agx_test_block(ctx);
+   outer1_hdr->loop_header = true;
+   agx_block *inner1 = agx_test_block(ctx);
+   inner1->loop_header = true;
+   agx_block *outer1_latch = agx_test_block(ctx);
+   agx_block *loop2 = agx_test_block(ctx);
+   loop2->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+
+   agx_block_add_successor(entry, outer1_hdr);
+   agx_block_add_successor(outer1_hdr, inner1);
+   agx_block_add_successor(inner1, inner1);
+   agx_block_add_successor(inner1, outer1_latch);
+   agx_block_add_successor(outer1_latch, outer1_hdr);
+   agx_block_add_successor(outer1_latch, loop2);
+   agx_block_add_successor(loop2, loop2);
+   agx_block_add_successor(loop2, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index cond = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index later_sels[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      later_sels[i] = agx_icmpsel(b, cond, agx_immediate(0),
+                                  agx_uniform(16 + 2 * i, AGX_SIZE_32),
+                                  agx_uniform(64 + 2 * i, AGX_SIZE_32),
+                                  AGX_ICOND_UEQ);
+   }
+
+   b->cursor = agx_after_block(outer1_hdr);
+   agx_unit_test(b, cond);
+
+   b->cursor = agx_after_block(inner1);
+   agx_index prev = cond;
+   agx_index inner_vals[56];
+   for (unsigned i = 0; i < 56; ++i) {
+      prev = agx_fadd(b, prev, agx_uniform(128 + 2 * (i % 32), AGX_SIZE_32));
+      inner_vals[i] = prev;
+   }
+   for (int i = 55; i >= 0; --i)
+      agx_unit_test(b, inner_vals[i]);
+
+   b->cursor = agx_after_block(outer1_latch);
+   agx_unit_test(b, cond);
+
+   /* Separate depth-1 loop that does NOT enclose inner1. */
+   b->cursor = agx_after_block(loop2);
+   agx_index sum = later_sels[0];
+   for (unsigned i = 1; i < 12; ++i)
+      sum = agx_fadd(b, sum, later_sels[i]);
+   agx_unit_test(b, sum);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, cond);
+
+   agx_validate(ctx, "before");
+   agx_remat_high_pressure_chains(ctx);
+   agx_validate(ctx, "after");
+
+   unsigned loop2_sels = 0;
+   agx_foreach_instr_in_block(loop2, I) {
+      if (I->op == AGX_OPCODE_ICMPSEL)
+         loop2_sels++;
+   }
+   EXPECT_EQ(loop2_sels, 0u);
+   ralloc_free(mem);
+}
+
+/* A texture-dense AGX3C compute shader whose initial dense-cap compile lands
+ * at 768 threads (136 halves) because pre-loop uniform selects stay live
+ * across a hot inner loop lifts cleanly via m5_dense_tex_remat to <= 128
+ * halves (832 threads) with zero spills. */
+TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads)
+{
+   auto build_nir = []() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "dense remat tier lift");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_u2u64(
+         &b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+      nir_def *addr =
+         nir_iadd(&b, nir_imm_int64(&b, 0x10000), nir_imul_imm(&b, gid, 16));
+      nir_def *cond_u32 = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *cond = nir_ieq_imm(&b, cond_u32, 0);
+      nir_def *base = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4),
+                                      .align_mul = 4);
+      nir_def *delta = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 8),
+                                       .align_mul = 4);
+      nir_def *trip = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 12),
+                                      .align_mul = 4);
+
+      /* 12 pre-loop uniform selects used in the outer loop and live across
+       * the nested high-pressure inner loop. */
+      nir_def *sels[12];
+      for (unsigned i = 0; i < 12; ++i) {
+         nir_def *u_a =
+            nir_load_preamble(&b, 1, 32, .base = (int)(16 + 2 * i));
+         nir_def *u_b =
+            nir_load_preamble(&b, 1, 32, .base = (int)(48 + 2 * i));
+         sels[i] = nir_bcsel(&b, cond, u_a, u_b);
+      }
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
+      nir_variable *oi_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "oi");
+      nir_store_var(&b, oi_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *oi = nir_load_var(&b, oi_var);
+         nir_push_if(&b, nir_uge(&b, oi, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_variable *ii_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "ii");
+         nir_store_var(&b, ii_var, nir_imm_int(&b, 0), 1);
+
+         nir_push_loop(&b);
+         {
+            nir_def *ii = nir_load_var(&b, ii_var);
+            nir_push_if(&b, nir_uge(&b, ii, trip));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *tex_sum = nir_load_var(&b, acc_var);
+            for (unsigned i = 0; i < 6; ++i) {
+               nir_def *texture = nir_bindless_image_agx(
+                  &b, nir_imm_int(&b, (i % 4) * 64), .desc_set = 0);
+               nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+               tex->op = nir_texop_txf;
+               tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+               tex->coord_components = 2;
+               tex->dest_type = nir_type_float32;
+               tex->src[0] = nir_tex_src_for_ssa(
+                  nir_tex_src_backend1,
+                  nir_vec2(&b, nir_iadd_imm(&b, ii, i), oi));
+               tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                                 nir_imm_intN_t(&b, 0, 16));
+               tex->src[2] =
+                  nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+               nir_def_init(&tex->instr, &tex->def, 4, 32);
+               nir_builder_instr_insert(&b, &tex->instr);
+               tex_sum = nir_fadd(&b, tex_sum, nir_channel(&b, &tex->def, 0));
+            }
+
+            /* 40 live non-rematerializable floats (80h) + 12 selects (24h) +
+             * loop/tex state (~30h) exceed 128 halves unless the 12 selects are
+             * sunk into the outer loop after this inner loop. */
+            std::vector<nir_def *> vals(40);
+            nir_def *prev = nir_fadd(&b, base, nir_u2f32(&b, ii));
+            for (unsigned i = 0; i < 40; ++i) {
+               prev = nir_fadd(&b, prev, delta);
+               vals[i] = prev;
+            }
+            for (int i = 39; i >= 0; --i)
+               tex_sum = nir_fadd(&b, nir_fmul_imm(&b, tex_sum, 1.5f), vals[i]);
+            nir_store_var(&b, acc_var, tex_sum, 1);
+            nir_store_var(&b, ii_var, nir_iadd_imm(&b, ii, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+
+         /* Scale between adds so the 12 selects cannot be reassociated into
+          * one loop-invariant sum that LICM would hoist out of the outer
+          * loop; each select must stay live across the inner loop. */
+         nir_def *outer_sum = nir_load_var(&b, acc_var);
+         for (unsigned i = 0; i < 12; ++i)
+            outer_sum =
+               nir_fadd(&b, nir_fmul_imm(&b, outer_sum, 1.5f), sels[i]);
+         nir_store_var(&b, acc_var, outer_sum, 1);
+         nir_store_var(&b, oi_var, nir_iadd_imm(&b, oi, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      /* Keep cond live past the outer loop so rematerializing sels in the
+       * outer loop adds zero live-through pressure across the inner loop. */
+      nir_def *final_val =
+         nir_bcsel(&b, cond, nir_load_var(&b, acc_var),
+                   nir_fneg(&b, nir_load_var(&b, acc_var)));
+      nir_store_global(&b, final_val, addr, .align_mul = 4);
+
+      if (!agx_nir_lower_g17p_indexed_samplers(b.shader, true))
+         return (nir_shader *)NULL;
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+      agx_preprocess_nir(b.shader);
+      return b.shader;
+   };
+
+   /* Without optional_spills (no sampled_cap_dense), raw demand stays above
+    * 128 halves (<= 768 threads). */
+   {
+      nir_shader *nir = build_nir();
+      ASSERT_NE(nir, nullptr);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17C;
+      key.has_scratch = true;
+      key.optional_spills = false;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GT(part.info.nr_gprs, 128u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* With optional_spills + dense texture cap, m5_dense_tex_remat lifts the
+    * shader to <= 128 halves (832 threads) with zero spills. */
+   {
+      nir_shader *nir = build_nir();
+      ASSERT_NE(nir, nullptr);
+      agx_shader_part part = {};
+      ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
+      EXPECT_LE(part.info.nr_gprs, 128u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+                832u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+}
+
+/* Straight-line multi-tap dense-texture AGX3C compute shaders rely on
+ * agx_ilp_schedule to keep independent texture fetches overlapped. The
+ * m5_dense_tex_remat occupancy trial must not enable pressure-first scheduling
+ * (which skips agx_ilp_schedule and serializes the fetches to chase a higher
+ * occupancy tier). */
+TEST(SampledComputeRegisterCap,
+     DenseTextureRematPreservesIlpScheduleOnStraightLineMultiTap)
+{
+   auto build_nir = []() {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                        "dense_tex_straightline_ilp");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base_x = nir_channel(&b, gid, 0);
+      nir_def *base_y = nir_channel(&b, gid, 1);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      /* Load 6 vec4 filter parameters (48 halves) used both to offset the tap
+       * coordinates and after the accumulation so raw demand exceeds the
+       * 136-half dense cap (activating sampled_cap_dense) while keeping
+       * agx_ilp_schedule's overlapping texture fetches at 0 spills. Enabling
+       * pressure-first would serialize the fetches down to <= 104 halves
+       * (1024 threads). */
+      nir_def *params[6];
+      for (unsigned i = 0; i < 6; ++i) {
+         nir_def *paddr = nir_iadd_imm(&b, addr, (i + 1) * 16);
+         params[i] = nir_load_global(&b, 4, 32, paddr, .align_mul = 16);
+      }
+
+      nir_def *taps[16];
+      for (unsigned i = 0; i < 16; ++i) {
+         nir_def *texture = nir_bindless_image_agx(
+            &b, nir_imm_int(&b, (i % 4) * 64), .desc_set = 0);
+         nir_def *off_x = nir_f2i32(&b, nir_channel(&b, params[i % 6], 0));
+         nir_def *off_y = nir_f2i32(&b, nir_channel(&b, params[i % 6], 1));
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(
+            nir_tex_src_backend1,
+            nir_vec2(&b, nir_iadd(&b, nir_iadd_imm(&b, base_x, i), off_x),
+                     nir_iadd(&b, nir_iadd_imm(&b, base_y, i >> 2), off_y)));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                           nir_imm_intN_t(&b, 0, 16));
+         tex->src[2] =
+            nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         taps[i] = &tex->def;
+      }
+
+      nir_def *sum = taps[0];
+      for (unsigned i = 1; i < 16; ++i)
+         sum = nir_fadd(&b, sum, taps[i]);
+      for (unsigned i = 0; i < 6; ++i)
+         sum = nir_ffma(&b, sum, params[i], params[5 - i]);
+
+      nir_def *out = nir_fadd(&b,
+                              nir_fadd(&b, nir_channel(&b, sum, 0),
+                                       nir_channel(&b, sum, 1)),
+                              nir_fadd(&b, nir_channel(&b, sum, 2),
+                                       nir_channel(&b, sum, 3)));
+      nir_store_global(&b, out, addr, .align_mul = 4);
+
+      if (!agx_nir_lower_g17p_indexed_samplers(b.shader, true))
+         return (nir_shader *)NULL;
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+      agx_preprocess_nir(b.shader);
+      return b.shader;
+   };
+
+   nir_shader *nir_dense = build_nir();
+   ASSERT_NE(nir_dense, nullptr);
+   agx_shader_part part_dense = {};
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir_dense, &part_dense));
+
+   /* Dense-texture remat must not serialize the straight-line texture fetches
+    * via pressure-first scheduling (which would collapse demand to <= 96
+    * halves / 1024 threads by skipping agx_ilp_schedule). */
+   EXPECT_TRUE(part_dense.info.sampled_cap_dense);
+   EXPECT_GT(part_dense.info.nr_gprs, 112u);
+   EXPECT_LE(part_dense.info.nr_gprs, 136u);
+   EXPECT_LT(agx_occupancy_for_register_count(part_dense.info.nr_gprs).max_threads,
+             896u);
+
+   free(part_dense.binary);
+   ralloc_free(nir_dense);
 }

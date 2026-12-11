@@ -53,18 +53,21 @@
 #define DRI_CONF_ENUM(_value,text) { .value = _value, .desc = text },
 
 #define DRI_CONF_RANGE_I(min, max)              \
+      .has_range = true,                        \
       .range = {                                \
          .start = { ._int = min },              \
          .end = { ._int = max },                \
       }                                         \
 
 #define DRI_CONF_RANGE_U64(min, max)            \
+      .has_range = true,                        \
       .range = {                                \
          .start = { ._uint64 = min },           \
          .end = { ._uint64 = max },             \
       }
 
 #define DRI_CONF_RANGE_F(min, max)              \
+      .has_range = true,                        \
       .range = {                                \
          .start = { ._float = min },            \
          .end = { ._float = max },              \
@@ -339,6 +342,10 @@
    DRI_CONF_OPT_B(zero_invalidated_buffers, def, \
                   "Zero memory returned by glMapBufferRange with GL_MAP_INVALIDATE_*_BIT, workaround for games that rely on the undefined contents being zero")
 
+#define DRI_CONF_IGNORE_MAP_INVALIDATE_BUFFER(def) \
+   DRI_CONF_OPT_B(ignore_map_invalidate_buffer, def, \
+                  "Ignore GL_MAP_INVALIDATE_*_BIT when the range is the whole buffer, workaround for games that map a whole buffer as invalidated but only rewrite a part of it")
+
 #define DRI_CONF_LIMIT_TRIG_INPUT_RANGE(def) \
    DRI_CONF_OPT_B(limit_trig_input_range, def, \
                   "Limit trig input range to [-2p : 2p] to improve sin/cos calculation precision on Intel")
@@ -389,6 +396,12 @@
 #define DRI_CONF_INTEL_DISABLE_THREADED_CONTEXT(def) \
    DRI_CONF_OPT_B(intel_disable_threaded_context, def, "Disable threaded context")
 
+#define DRI_CONF_INTEL_ENABLE_EFFICIENT_64BIT(def) \
+   DRI_CONF_OPT_B(intel_enable_efficient_64bit, def, "Enable efficient 64bit")
+
+#define DRI_CONF_INTEL_FORCE_PROBE \
+   DRI_CONF_OPT_S_NODEF(intel_force_probe, "Default value of INTEL_FORCE_PROBE.")
+
 /**
  * \brief Image quality-related options
  */
@@ -434,6 +447,23 @@
 #define DRI_CONF_SHADER_SPILLING_RATE(def) \
    DRI_CONF_OPT_I(shader_spilling_rate, def, 0, 100, \
                   "Speed up shader compilation by increasing number of spilled registers after ra_allocate failure")
+
+#define DRI_CONF_INTEL_SAMPLE_D_PERFORMANCE(def) \
+   DRI_CONF_OPT_E(intel_sample_d_performance, def, 0, 3, \
+                  "Specify the value of SAMPLER_STATE::sample_d_performance on GFX35+ platforms", \
+                  DRI_CONF_ENUM(0,"Disable_sample_d_optimization") \
+                  DRI_CONF_ENUM(1,"sample_d_ignore12b") \
+                  DRI_CONF_ENUM(2,"sample_d_ignore16b") \
+                  DRI_CONF_ENUM(3,"sample_d_ignore20b"))
+
+#define DRI_CONF_INTEL_TBIMR_POLY_TRIGGER_WIDTH(def) \
+   DRI_CONF_OPT_I(intel_tbimr_poly_trigger_width, def, 0, 15, \
+                  "3DSTATE_TBIMR_TILE_PASS_INFO::Poly Trigger Width - high 4 bits of the actual value (GFX35+)")
+
+#define DRI_CONF_INTEL_TBIMR_POLY_TRIGGER_HEIGHT(def) \
+   DRI_CONF_OPT_I(intel_tbimr_poly_trigger_height, def, 0, 15, \
+                  "3DSTATE_TBIMR_TILE_PASS_INFO::Poly Trigger Height - high 4 bits of the actual value (GFX35+)")
+
 /**
  * \brief Miscellaneous configuration options
  */
@@ -567,14 +597,23 @@
 
 
 /**
- * \brief Asahi specific configuration options
+ * \brief Aurora AGX specific configuration options
  */
+#define DRI_CONF_AURORA_NO_FP16(def) \
+   DRI_CONF_OPT_B(aurora_no_fp16, def, \
+                  "Disable 16-bit float support")
+
+#define DRI_CONF_AURORA_HIDE_APPLE_RENDERER(def) \
+   DRI_CONF_OPT_B(aurora_hide_apple_renderer, def, \
+                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation")
+
+/* LEGACY-ASAHI(2027-02-28): keep asahi_* option aliases during the transition. */
 #define DRI_CONF_ASAHI_NO_FP16(def) \
    DRI_CONF_OPT_B(asahi_no_fp16, def, \
-                  "Disable 16-bit float support")
+                  "Disable 16-bit float support (legacy alias for aurora_no_fp16)")
 
 #define DRI_CONF_ASAHI_HIDE_APPLE_RENDERER(def) \
    DRI_CONF_OPT_B(asahi_hide_apple_renderer, def, \
-                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation")
+                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation (legacy alias for aurora_hide_apple_renderer)")
 
 #endif

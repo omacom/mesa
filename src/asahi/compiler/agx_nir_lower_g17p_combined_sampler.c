@@ -271,11 +271,15 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
     * (+8,+8) is 0x00080008), not in the compact SMP byte used after
     * agx_emit_tex() folds it.  Admit exactly that generated representation;
     * the backend later maps it to (y << 4) | x. */
-   /* C's texture lowering (generation 10) packs gather offsets like any
-    * other constant offset: compact (y << 4) | x. */
+   /* G17P (generation 9) keeps gather X/Y in separate 16-bit lanes
+    * (0x000y000x), whereas Gen10 (M5 and G18G) packs every constant offset
+    * as compact (y << 4) | x. Local-read shaders also call this helper with
+    * g17p=false on G17P, so accept either representation when !m5 && !g17p. */
    const bool valid_constant_offset =
       tex->op == nir_texop_tg4 && !m5
-         ? (constant_offset & ~0x000f000fu) == 0
+         ? (g17p ? (constant_offset & ~0x000f000fu) == 0
+                 : ((constant_offset & ~0x000f000fu) == 0 ||
+                    constant_offset <= 0xffu))
          : constant_offset <= (three_d ? 0xfffu : 0xffu);
    /* Native bank-6 minimum operands are grounded for 2D, 2D-array and 3D
     * fragment samples, and for biased cube samples. The shared texture lowering has already combined a
@@ -1953,6 +1957,7 @@ agx_nir_lower_g18g_storage_images(
 
    uint32_t keys[G18G_MAX_STORAGE_IMAGES];
    unsigned key_count = 0, impl_count = 0;
+   uint32_t top_entry_B = 0;
    int table_set = -1;
    bool ok = true;
    nir_foreach_function_impl(impl, shader) {
@@ -1975,17 +1980,22 @@ agx_nir_lower_g18g_storage_images(
                break;
             case nir_intrinsic_bindless_image_load:
             case nir_intrinsic_bindless_image_store: {
+               const bool load =
+                  intr->intrinsic == nir_intrinsic_bindless_image_load;
                uint32_t key;
                uint8_t set;
-               if (!g18g_storage_image_key(
-                      intr,
-                      intr->intrinsic == nir_intrinsic_bindless_image_load,
-                      &key, &set) ||
+               if (!g18g_storage_image_key(intr, load, &key, &set) ||
                    (table_set >= 0 && table_set != set)) {
                   ok = false;
                   break;
                }
+               const uint32_t entry_B = key + (load ? 0u : 32u);
+               if (entry_B < key) {
+                  ok = false;
+                  break;
+               }
                table_set = set;
+               top_entry_B = MAX2(top_entry_B, entry_B);
                unsigned k;
                for (k = 0; k < key_count && keys[k] != key; ++k)
                   ;
@@ -2041,8 +2051,12 @@ agx_nir_lower_g18g_storage_images(
    }
    /* Keys are 32-aligned descriptor offsets: equal keys are one image. A
     * key of one image can not fall on another image's PBE (descriptors do
-    * not overlap), so entries never alias. Bound the table size. */
-   if (top - base > 32 * 1024)
+    * not overlap), so entries never alias. Immediate texture-state indices
+    * on G18G (image_load and imgwci f91) only encode entries 0..15; decline
+    * when sparse or wide-stride descriptors (such as mutable descriptor
+    * arrays) would produce an entry >= 16 so the shader falls back to packed
+    * tables or bindless heap indices. */
+   if (top_entry_B - base >= AGX_G18G_TABLE_MAX_TEXTURES * 32u)
       return false;
 
    nir_foreach_function_impl(impl, shader) {

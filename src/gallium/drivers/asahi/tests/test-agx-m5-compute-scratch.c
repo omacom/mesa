@@ -70,6 +70,8 @@ build_scratch_cs(unsigned scratch_bytes)
    nir_def *idx_w = nir_iand_imm(&b, gid, count - 1);
    nir_def *idx_r =
       nir_iand_imm(&b, nir_ixor(&b, gid, nir_imm_int(&b, 1)), count - 1);
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx_r),
+                   nir_inot(&b, gid), 0x1);
    nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx_w),
                    gid, 0x1);
    nir_def *val = nir_load_deref(
@@ -193,6 +195,16 @@ main(void)
 
    /* Plain compute dispatch works regardless of COMPUTE_RESOURCES. */
    run_case(pctx, ctx, build_plain_cs(), &grid_32, true, 0);
+
+   /* Rusticl passes application shaders with explicit scratch accesses. */
+   const unsigned private_frames[] = {16, 32, 64};
+   for (unsigned i = 0; i < ARRAY_SIZE(private_frames); ++i) {
+      nir_shader *nir = build_scratch_cs(private_frames[i]);
+      nir->info.internal = false;
+      CHECK(nir_lower_vars_to_scratch(nir, 0, glsl_get_natural_size_align_bytes,
+                                      glsl_get_word_size_align_bytes));
+      run_case(pctx, ctx, nir, &grid_32x4, takes_scratch, private_frames[i]);
+   }
 
    /* Small thread-private scratch (as in OpenCL register spills / private
     * arrays) requires COMPUTE_RESOURCES and carries primary_bytes = tps_size. */

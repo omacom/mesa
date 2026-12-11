@@ -392,3 +392,28 @@ TEST_F(ShrinkMemoryLoadsTest, KeepsLeadingChannelsOfSharedAddressLoads)
       }
    }
 }
+
+TEST_F(ShrinkMemoryLoadsTest, KeepsCoherentAndAtomicLoadsIntact)
+{
+   for (enum gl_access_qualifier acc : {ACCESS_COHERENT, ACCESS_ATOMIC}) {
+      nir_builder b = make_cs("keep_coherent");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+
+      /* Trailing-only and leading-only channel reads must neither narrow
+       * width nor shift base offset on coherent/atomic loads. */
+      nir_def *ld_x = nir_load_agx(&b, 4, 32, addr, idx, .access = acc,
+                                   .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *ld_z = nir_load_agx(&b, 4, 32, addr, idx, .access = acc,
+                                   .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *v =
+         nir_iadd(&b, nir_channel(&b, ld_x, 0), nir_channel(&b, ld_z, 2));
+      nir_store_global(&b, v, addr, .write_mask = 1, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_shrink_memory_loads(b.shader, true));
+      EXPECT_EQ(nir_def_as_intrinsic(ld_x)->def.num_components, 4u);
+      EXPECT_EQ(nir_def_as_intrinsic(ld_z)->def.num_components, 4u);
+      EXPECT_EQ(nir_intrinsic_base(nir_def_as_intrinsic(ld_z)), 2u);
+      ralloc_free(b.shader);
+   }
+}

@@ -1110,7 +1110,7 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
                            struct pipe_resource *pdst,
                            struct pipe_resource *psrc,
                            unsigned minimum_num_rebinds,
-                           uint32_t rebind_mask, uint32_t delete_buffer_id)
+                           uint64_t rebind_mask, uint32_t delete_buffer_id)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
@@ -2261,14 +2261,21 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
       c->fragment_helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). */
-   if (batch->timestamps.size > 0 ||
-       ((agx_device(batch->ctx->base.screen)->debug & AGX_DBG_STATS) &&
-        batch->ctx->timestamps)) {
+   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). Once
+    * a context uses PIPE_QUERY_TIMESTAMP, record frag_end on every render so a
+    * glQueryCounter(GL_TIMESTAMP) issued after glFlush() can still fold the
+    * flushed batch's GPU completion time. */
+   const bool stats = (dev->debug & AGX_DBG_STATS) && batch->ctx->timestamps;
+   if ((batch->timestamps.size > 0 && batch->ctx->timestamps) || stats) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
+   } else if (batch->ctx->uses_timestamp_queries && batch->ctx->timestamps) {
+      c->ts_frag.end.handle = batch->ctx->timestamp_handle;
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
    }
 }
 
@@ -2425,9 +2432,8 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   const bool stats = (agx_device(ctx->base.screen)->debug & AGX_DBG_STATS) &&
-                      ctx->timestamps;
-   if (batch->timestamps.size > 0 || stats) {
+   const bool stats = (dev->debug & AGX_DBG_STATS) && ctx->timestamps;
+   if ((batch->timestamps.size > 0 && ctx->timestamps) || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
@@ -2435,6 +2441,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
        * batches observe the real completion timestamp even without
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
+   } else if (ctx->uses_timestamp_queries && ctx->timestamps) {
+      cmdbuf->ts.end.handle = ctx->timestamp_handle;
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
    }
 }
 
@@ -2851,7 +2862,8 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_fs);
    agx_scratch_fini(&ctx->scratch_cs);
 
-   agx_destroy_command_queue(dev, ctx->queue_id);
+   if (ctx->queue_id != UINT32_MAX)
+      agx_destroy_command_queue(dev, ctx->queue_id);
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i) {
       if (ctx->sib.id[i] != UINT32_MAX)
          agx_destroy_command_queue(dev, ctx->sib.id[i]);
@@ -3065,25 +3077,33 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    else if (flags & (PIPE_CONTEXT_HIGH_PRIORITY | PIPE_CONTEXT_REALTIME_PRIORITY))
       priority = DRM_ASAHI_PRIORITY_HIGH;
 
-   ctx->queue_id = agx_create_async_command_queue(agx_device(screen), priority,
-                                                  &ctx->async_submit);
-
-   /* HIGH requires backend support and CAP_SYS_NICE or DRM master;
-    * otherwise fall back to MEDIUM.
+   /* Kernel queues come from a device-wide pool shared by every client, and
+    * many contexts never submit (share-group roots, probes). Create the
+    * queue at the first submission (agx_batch_submit), as Borealis does.
+    * HIGH needs backend support and CAP_SYS_NICE or DRM master, which only
+    * creating a queue tells; settle it now so the reported priority is the
+    * one the context gets, falling back to MEDIUM. The debug shared queue
+    * keeps its creator's priority, so it is created here too.
     */
-   if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
-      priority = DRM_ASAHI_PRIORITY_MEDIUM;
+   ctx->queue_id = UINT32_MAX;
+   if (priority == DRM_ASAHI_PRIORITY_HIGH ||
+       (agx_device(screen)->debug & AGX_DBG_1QUEUE)) {
       ctx->queue_id = agx_create_async_command_queue(
          agx_device(screen), priority, &ctx->async_submit);
-   }
-   if (ctx->queue_id == UINT32_MAX) {
-      if (ctx->timestamps) {
-         dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
-         agx_bo_unreference(dev, ctx->timestamps);
+      if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
+         priority = DRM_ASAHI_PRIORITY_MEDIUM;
+         ctx->queue_id = agx_create_async_command_queue(
+            agx_device(screen), priority, &ctx->async_submit);
       }
-      u_upload_destroy(pctx->stream_uploader);
-      ralloc_free(ctx);
-      return NULL;
+      if (ctx->queue_id == UINT32_MAX) {
+         if (ctx->timestamps) {
+            dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
+            agx_bo_unreference(dev, ctx->timestamps);
+         }
+         u_upload_destroy(pctx->stream_uploader);
+         ralloc_free(ctx);
+         return NULL;
+      }
    }
    if (agx_device(screen)->debug & AGX_DBG_1QUEUE)
       priority = agx_device(screen)->queue_priority;
@@ -3097,8 +3117,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sibling kernel queues are created on first use (agx_batch.c). Without
     * the private cumulative anchor that keeps completion ordered across
-    * them, the context keeps to its own queue. A kernel that overlaps
-    * independent compute on the context's own queue needs the anchor alone. */
+    * them, the context keeps to its own queue. Sibling 0 is the context's
+    * own queue: UINT32_MAX until the first submission creates it, unless
+    * created above. */
    ctx->sib.id[0] = ctx->queue_id;
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
       ctx->sib.id[i] = UINT32_MAX;
@@ -3496,6 +3517,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->compute = true;
    caps->int64 = true;
    caps->sample_shading = true;
+   caps->fs_sample_variables = true;
    caps->start_instance = true;
    caps->draw_parameters = true;
    caps->multi_draw_indirect = true;
@@ -3886,7 +3908,7 @@ agx_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_adjust_num_threads(&screen->shader_compiler_queue,
-                                    max_threads, false);
+                                    max_threads);
 }
 
 static bool
@@ -3990,11 +4012,14 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Forward no16 flag from driconf. This must happen after opening the device,
     * since agx_open_device sets debug.
+    * LEGACY-ASAHI(2027-02-28): accept asahi_* driconf names alongside aurora_*.
     */
-   if (driQueryOptionb(config->options, "asahi_no_fp16"))
+   if (driQueryOptionb(config->options, "aurora_no_fp16") ||
+       driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
 
-   if (driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+   if (driQueryOptionb(config->options, "aurora_hide_apple_renderer") ||
+       driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
       const struct agx_device *dev = &agx_screen->dev;
       snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
                "AGX G%u%c %02X", dev->params.gpu_generation,

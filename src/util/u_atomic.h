@@ -13,6 +13,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <assert.h>
 
 /* Favor OS-provided implementations.
  *
@@ -22,10 +23,10 @@
  */
 #if defined(__sun)
 #define PIPE_ATOMIC_OS_SOLARIS
+#elif defined(__GNUC__) || defined(__clang__)
+#define PIPE_ATOMIC_GCC_INTRINSIC
 #elif defined(_MSC_VER)
 #define PIPE_ATOMIC_MSVC_INTRINSIC
-#elif defined(__GNUC__)
-#define PIPE_ATOMIC_GCC_INTRINSIC
 #else
 #error "Unsupported platform"
 #endif
@@ -117,7 +118,6 @@
  * implementations where not.
  */
 #include <intrin.h>
-#include <assert.h>
 
 __forceinline char _interlockedadd8(char volatile * _Addend, char _Value)
 {
@@ -227,7 +227,6 @@ __forceinline short _interlockedadd16(short volatile * _Addend, short _Value)
 #define PIPE_ATOMIC "Solaris OS atomic functions"
 
 #include <atomic.h>
-#include <assert.h>
 
 #if defined(USE_GCC_ATOMIC_BUILTINS)
 #define p_atomic_read_relaxed(_v) __atomic_load_n((_v), __ATOMIC_RELAXED)
@@ -440,5 +439,84 @@ typedef struct {
 #endif
    uint64_t value;
 } p_atomic_uint64_t;
+
+static inline bool
+p_atomic_dec_not_one_8(uint8_t *counter)
+{
+   uint8_t old, val;
+
+   val = p_atomic_read(counter);
+   while (1) {
+      if (val == 1)
+         return false;
+
+      old = (uint8_t)p_atomic_cmpxchg(counter, val, val - 1);
+      if (old == val)
+         return true;
+
+      val = old;
+   }
+}
+
+static inline bool
+p_atomic_dec_not_one_16(uint16_t *counter)
+{
+   uint16_t old, val;
+
+   val = p_atomic_read(counter);
+   while (1) {
+      if (val == 1)
+         return false;
+
+      old = (uint16_t)p_atomic_cmpxchg(counter, val, val - 1);
+      if (old == val)
+         return true;
+
+      val = old;
+   }
+}
+
+static inline bool
+p_atomic_dec_not_one_32(uint32_t *counter)
+{
+   uint32_t old, val;
+
+   val = p_atomic_read(counter);
+   while (1) {
+      if (val == 1)
+         return false;
+
+      old = (uint32_t)p_atomic_cmpxchg(counter, val, val - 1);
+      if (old == val)
+         return true;
+
+      val = old;
+   }
+}
+
+static inline bool
+p_atomic_dec_not_one_64(uint64_t *counter)
+{
+   uint64_t old, val;
+
+   val = p_atomic_read(counter);
+   while (1) {
+      if (val == 1)
+         return false;
+
+      old = (uint64_t)p_atomic_cmpxchg(counter, val, val - 1);
+      if (old == val)
+         return true;
+
+      val = old;
+   }
+}
+
+#define p_atomic_dec_not_one(v) (\
+   sizeof(*(v)) == sizeof(uint8_t)  ? p_atomic_dec_not_one_8 ((uint8_t  *)(v)) : \
+   sizeof(*(v)) == sizeof(uint16_t) ? p_atomic_dec_not_one_16((uint16_t *)(v)) : \
+   sizeof(*(v)) == sizeof(uint32_t) ? p_atomic_dec_not_one_32((uint32_t *)(v)) : \
+   sizeof(*(v)) == sizeof(uint64_t) ? p_atomic_dec_not_one_64((uint64_t *)(v)) : \
+                                      (assert(!"should not get here"), 0))
 
 #endif /* U_ATOMIC_H */

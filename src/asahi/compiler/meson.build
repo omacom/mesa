@@ -18,6 +18,7 @@ libasahi_agx_files = files(
   'agx_nir_scalarize_int64.c',
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
+  'agx_nir_lower_shared_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
@@ -56,6 +57,9 @@ libasahi_agx_files = files(
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_fminmax.c',
   'agx_nir_lower_g18_ftz.c',
+  'agx_nir_lower_fp16_rtz.c',
+  'agx_nir_lower_fp16_ftz.c',
+  'agx_nir_lower_fp32_rtz.c',
   'agx_nir_lower_word_bounds.c',
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
@@ -687,6 +691,19 @@ if with_tests
   )
 
   test(
+    'agx3b_cmat16',
+    executable(
+      'agx3b_cmat16_test',
+      files('test/test-agx3b-cmat16.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_wide_imad',
     executable(
       'agx3_wide_imad_test',
@@ -859,6 +876,7 @@ if with_tests
          'test/test-rte-fma.cpp',
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
+         'test/test-shuffle-uniform-index.cpp',
          'test/test-agx3-ballot-modifiers.cpp',
          'test/test-border-index.cpp',
          'test/test-aligned-bounds.cpp',
@@ -867,6 +885,7 @@ if with_tests
          'test/test-float8.cpp',
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
+         'test/test-lower-shared-atomic64.cpp',
          'test/test-byte-swap.cpp',
          'test/test-bitfield-u2f.cpp',
          'test/test-minmax-canonical.cpp',
@@ -938,7 +957,11 @@ if with_tests
          'test/test-fminmax-constant-denorm.cpp',
          'test/test-denorm-preserve-fma.cpp',
          'test/test-g18g-icmpsel-uniform-ftz.cpp',
+         'test/test-fp16-rtz.cpp',
+         'test/test-fp16-ftz.cpp',
+         'test/test-fp32-rtz.cpp',
          'test/test-fminmax-signed-zero.cpp',
+         'test/test-drop-operand-flushes.cpp',
          'test/test-shared-byte-offsets.cpp',
          'test/test-agx3c-subgroup-reduce.cpp',
          'test/test-m5-runtime-loops.cpp',
@@ -950,6 +973,8 @@ if with_tests
          'test/test-lower-address-exact-scale.cpp',
          'test/test-lower-address-checked-offsets.cpp',
          'test/test-ftz-subgroup-minmax.cpp',
+         'test/test-lower-atomics.cpp',
+         'test/test-bfdot.cpp',
          'test/test-m5-half-widen-once.cpp',
          'test/test-shrink-memory-loads.cpp',
          'test/test-m5-byte-to-float.cpp',
@@ -959,6 +984,7 @@ if with_tests
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
+         'test/test-lane-function-shuffle.cpp',
          'test/test-m5-copy-schedule.cpp',
          'test/test-m5-frag-sample-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
@@ -986,6 +1012,7 @@ if with_tests
     ),
     suite : ['asahi'],
     protocol : 'gtest',
+    timeout : 120,
   )
 
   test(
@@ -1116,6 +1143,18 @@ if with_tests
     executable(
       'agx_nir_factor_loop_mac_test',
       files('test/test-factor-loop-mac.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_image_atomic_fences',
+    executable(
+      'agx_nir_image_atomic_fences_test',
+      files('test/test-image-atomic-fences.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -1295,6 +1334,21 @@ if with_tests
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
+  )
+
+  test(
+    'agx3b_subgroup_partitioned',
+    executable(
+      'agx3b_subgroup_partitioned_test',
+      files('test/test-agx3b-subgroup-partitioned.cpp', '../lib/agx_chip.c'),
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
   )
 
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU

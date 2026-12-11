@@ -11,6 +11,7 @@
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
+#include "panvk_image.h"
 
 #include "pan_props.h"
 
@@ -27,36 +28,26 @@ panvk_memory_emit_report(struct panvk_device *device,
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(device->vk.physical);
 
-   if (likely(!device->vk.memory_reports))
-      return;
+   const bool is_alloc = alloc_info != NULL;
 
    if (result != VK_SUCCESS) {
       const uint32_t heap_index =
          pdev->memory.types[alloc_info->memoryTypeIndex].heapIndex;
-      vk_emit_device_memory_report(
-         &device->vk, VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATION_FAILED_EXT,
-         /* mem_obj_id */ 0, alloc_info->allocationSize,
-         VK_OBJECT_TYPE_DEVICE_MEMORY,
-         /* obj_handle */ 0, heap_index);
+      vk_device_memory_report_emit(&device->vk, result, is_alloc,
+                                   /* is_import */ false,
+                                   /* mem_obj_id */ 0,
+                                   alloc_info->allocationSize,
+                                   VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                   /* obj_handle */ 0, heap_index);
       return;
-   }
-
-   VkDeviceMemoryReportEventTypeEXT type;
-   if (alloc_info) {
-      type = mem->vk.import_handle_type
-                ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT
-                : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
-   } else {
-      type = mem->vk.import_handle_type
-                ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT
-                : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
    }
 
    const uint32_t heap_index =
       pdev->memory.types[mem->vk.memory_type_index].heapIndex;
-   vk_emit_device_memory_report(&device->vk, type, mem->bo->handle,
-                                mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
-                                (uintptr_t)(mem), heap_index);
+   vk_device_memory_report_emit(
+      &device->vk, result, is_alloc, mem->vk.import_handle_type != 0,
+      mem->bo->handle, mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
+      (uintptr_t)(mem), heap_index);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -132,6 +123,31 @@ panvk_AllocateMemory(VkDevice _device,
       if (!mem->bo) {
          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_destroy_mem;
+      }
+
+      const VkMemoryDedicatedAllocateInfo *dedicated_info =
+         vk_find_struct_const(pAllocateInfo->pNext,
+                              MEMORY_DEDICATED_ALLOCATE_INFO);
+
+      const struct wsi_memory_allocate_info *wsi_info =
+         vk_find_struct_const(pAllocateInfo->pNext,
+                              WSI_MEMORY_ALLOCATE_INFO_MESA);
+
+      if (dedicated_info && dedicated_info->image) {
+         VK_FROM_HANDLE(panvk_image, image, dedicated_info->image);
+         if (image->wsi_swapchain_image) {
+            const struct pan_image_props *props = &image->planes[0].image.props;
+            char label[128];
+            snprintf(label, sizeof(label),
+                     "WSI swapchain image format=%s extent=%ux%u modifier=0x%" PRIx64,
+                     util_format_short_name(props->format),
+                     props->extent_px.width,
+                     props->extent_px.height,
+                     props->modifier);
+            pan_kmod_set_bo_label(device->kmod.dev, mem->bo, label);
+         }
+      } else if (wsi_info && dedicated_info && dedicated_info->buffer) {
+         pan_kmod_set_bo_label(device->kmod.dev, mem->bo, "WSI blit buffer");
       }
    }
 
@@ -225,8 +241,8 @@ panvk_AllocateMemory(VkDevice _device,
 
    panvk_memory_emit_report(device, mem, pAllocateInfo, VK_SUCCESS);
 
-   p_atomic_add(&physical_device->memory.heap_used,
-                (uint64_t)pan_kmod_bo_size(mem->bo));
+   vk_memory_budget_add(physical_device->memory.budget, 0,
+                        pan_kmod_bo_size(mem->bo));
 
    *pMem = panvk_device_memory_to_handle(mem);
 
@@ -260,8 +276,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    struct panvk_physical_device *physical_device =
       to_panvk_physical_device(device->vk.physical);
 
-   p_atomic_add(&physical_device->memory.heap_used,
-                -((int64_t)pan_kmod_bo_size(mem->bo)));
+   vk_memory_budget_sub(physical_device->memory.budget, 0,
+                        pan_kmod_bo_size(mem->bo));
 
    if (device->debug.decode_ctx) {
       pandecode_inject_free(device->debug.decode_ctx, mem->addr.dev,

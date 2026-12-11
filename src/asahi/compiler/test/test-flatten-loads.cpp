@@ -401,7 +401,7 @@ class FlattenLoadsKeeps : public ::testing::Test {
    }
 };
 
-/* An arm with a store, or a volatile or atomic load, stays an if. */
+/* An arm with a store, or a volatile, coherent, or atomic load, stays an if. */
 TEST_F(FlattenLoadsKeeps, StoresVolatileAndAtomicLoads)
 {
    EXPECT_FALSE(flattens(make_guarded_load(
@@ -411,6 +411,8 @@ TEST_F(FlattenLoadsKeeps, StoresVolatileAndAtomicLoads)
       })));
    EXPECT_FALSE(flattens(make_guarded_load(ARM_THEN, index_times_4,
                                            {.access = ACCESS_VOLATILE})));
+   EXPECT_FALSE(flattens(make_guarded_load(ARM_THEN, index_times_4,
+                                           {.access = ACCESS_COHERENT})));
    EXPECT_FALSE(flattens(make_guarded_load(ARM_THEN, index_times_4,
                                            {.access = ACCESS_ATOMIC})));
 }
@@ -950,6 +952,7 @@ TEST_F(FlattenLoadsKeeps, RefusesToSinkMismatchedSharedStores)
    } cases[] = {
       {1, (gl_access_qualifier)0, (gl_access_qualifier)0},
       {0, ACCESS_VOLATILE, ACCESS_VOLATILE},
+      {0, ACCESS_COHERENT, ACCESS_COHERENT},
       {0, ACCESS_COHERENT, (gl_access_qualifier)0},
    };
    for (const auto &test : cases) {

@@ -378,7 +378,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
    pool->nbos = 0;
    pool->size = 0;
    pool->center_bo_offset = 0;
-   pool->start_address = intel_canonical_address(start_address);
+   pool->start_address = intel_canonical_address(pool->device->info,start_address);
    pool->map = NULL;
 
    if (!pool->use_relocations) {
@@ -1555,7 +1555,8 @@ anv_bo_vma_alloc_or_close(struct anv_device *device,
                           uint64_t explicit_address)
 {
    assert(anv_bo_is_pinned(bo));
-   assert(explicit_address == intel_48b_address(explicit_address));
+   assert(explicit_address == intel_uncanonical_address(device->info,
+                                                        explicit_address));
 
    uint32_t align = 4096;
 
@@ -1734,7 +1735,8 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
                           "device address");
       }
 
-      if (client_address && client_address != intel_48b_address(bo->offset)) {
+      if (client_address &&
+          client_address != intel_uncanonical_address(device->info, bo->offset)) {
          pthread_mutex_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "The same BO was imported at two different "
@@ -1851,7 +1853,8 @@ anv_device_import_bo(struct anv_device *device,
                           "device address");
       }
 
-      if (client_address && client_address != intel_48b_address(bo->offset)) {
+      if (client_address &&
+          client_address != intel_uncanonical_address(device->info, bo->offset)) {
          pthread_mutex_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "The same BO was imported at two different "
@@ -1955,24 +1958,6 @@ anv_device_set_bo_tiling(struct anv_device *device,
    return VK_SUCCESS;
 }
 
-static bool
-atomic_dec_not_one(uint32_t *counter)
-{
-   uint32_t old, val;
-
-   val = *counter;
-   while (1) {
-      if (val == 1)
-         return false;
-
-      old = __sync_val_compare_and_swap(counter, val, val - 1);
-      if (old == val)
-         return true;
-
-      val = old;
-   }
-}
-
 void
 anv_device_release_bo(struct anv_device *device,
                       struct anv_bo *bo)
@@ -1984,7 +1969,7 @@ anv_device_release_bo(struct anv_device *device,
     * then the refcount has been decremented and we are not the last
     * reference.
     */
-   if (atomic_dec_not_one(&bo->refcount))
+   if (p_atomic_dec_not_one(&bo->refcount))
       return;
 
    pthread_mutex_lock(&cache->mutex);

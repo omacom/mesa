@@ -60,7 +60,6 @@ hk_min_ssbo_alignment(const struct agx_device *dev)
 #define HK_SSBO_BOUNDS_CHECK_ALIGNMENT 1
 #define HK_MAX_MULTIVIEW_VIEW_COUNT    32
 
-#define HK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
 /* M5 fills unbound sparse VA with scratch through the hypervisor's SPTM
  * provider, which spends one page-table frame of its own heap per 32 MiB of
  * filled VA and never returns it to the heap. Bound what one device fills.
@@ -114,6 +113,12 @@ struct hk_addr_range {
  * submission, so ray tracing stays off there instead of failing at submit. */
 #define HK_G17P_RT_KERNEL_FEATURES                                             \
    (DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS | DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
+
+static inline bool
+hk_chip_clears_spilled_attachments_by_draw(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
 
 /* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
  * (native mesh, software task). On G15/G16G this requires the kernel to
@@ -212,4 +217,45 @@ hk_rt_features_enabled(const struct vk_features *f)
           f->pipelineLibraryGroupHandles || f->rayTracingMaintenance1 ||
           f->rayTracingPipelineTraceRaysIndirect2 ||
           f->rayTracingPositionFetch || f->rayTracingInvocationReorder;
+}
+
+/* G18G custom sample locations require kernel admission support
+ * (DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS); older G18G kernels only admit
+ * standard MSAA sample positions and refuse custom positions with ENOTSUPP. */
+static inline bool
+hk_dev_has_sample_locations(const struct agx_device *dev)
+{
+   return dev->chip != AGX_CHIP_G18G ||
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0;
+}
+
+static inline bool
+hk_dev_has_variable_sample_locations(const struct agx_device *dev)
+{
+   return agx_chip_has_variable_sample_locations(dev->chip) ||
+          (dev->chip == AGX_CHIP_G18G &&
+           (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0);
+}
+
+/* G18G layered 2x/4x MSAA 48-byte (96 KiB tile) renders require kernel
+ * admission support (DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B); older G18G
+ * kernels only admit 8- and 16-byte layered MSAA tiles, where a layout like
+ * 2x RGB565 + 1x RGBA8 stays 16 bytes (6+6+4) under the 32 KiB allocator
+ * instead of widening to 8+8+4 -> 24 -> 48 bytes. */
+static inline bool
+hk_dev_has_g18_layered_msaa_48b(const struct agx_device *dev)
+{
+   return dev->chip == AGX_CHIP_G18G &&
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B) != 0;
+}
+
+/* G18G precise final depth/stencil store elision (zls_precise) requires a
+ * kernel whose partial-render store program forces depth store (bit 19) on
+ * TVB overflow even when zls_control clears depth store
+ * (DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE). */
+static inline bool
+hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
+{
+   return dev->chip == AGX_CHIP_G18G &&
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
 }

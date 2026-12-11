@@ -189,6 +189,86 @@ static void free_fake_bo(struct agx_bo *bo)
       free(bo);
    }
 }
+static void m5_capture_replay(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_g17p = dev.g17p_native_as;
+   static struct agx_va m5_va = {.addr = 0x3000000000};
+   dev.dev.chip = AGX_CHIP_G17G;
+   dev.g17p_native_as = false;
+   dev.m5_native_as = true;
+   dev.m5_as_table_va = &m5_va;
+   simple_mtx_init(&dev.m5_as_lock, mtx_plain);
+   util_dynarray_init(&dev.m5_ases, NULL);
+   util_dynarray_init(&dev.m5_as_table_pages, NULL);
+   util_dynarray_init(&dev.m5_pending_as_ids, NULL);
+
+   struct hk_buffer buffer = {0};
+   buffer.vk.device_address = 0x2000000000;
+   vk_object_base_init(&dev.vk, &buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
+
+   VkAccelerationStructureCreateInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+      .createFlags =
+         VK_ACCELERATION_STRUCTURE_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT_KHR,
+      .buffer = hk_buffer_to_handle(&buffer),
+      .offset = 256,
+      .size = 20000,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .deviceAddress = 0x2000000100,
+   };
+   VkAccelerationStructureKHR as = VK_NULL_HANDLE;
+   assert(hk_CreateAccelerationStructureKHR(
+             hk_device_to_handle(&dev), &info, NULL, &as) == VK_SUCCESS);
+   assert(as != VK_NULL_HANDLE);
+   const VkAccelerationStructureDeviceAddressInfoKHR addr_info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+      .accelerationStructure = as,
+   };
+   assert(hk_GetAccelerationStructureDeviceAddressKHR(
+             hk_device_to_handle(&dev), &addr_info) == 0x2000000100);
+   struct vk_acceleration_structure *as_obj =
+      vk_acceleration_structure_from_handle(as);
+   assert(as_obj->driver_resource_id == 1);
+   struct agx_bo *page0 = *util_dynarray_element(&dev.m5_as_table_pages,
+                                                 struct agx_bo *, 0);
+   assert(((uint64_t *)page0->_map)[2] == ALIGN_POT(0x2000000100ull, 1024ull));
+
+   /* Wrong replay address must fail cleanly without leaking a table slot. */
+   info.deviceAddress = 0x2000000200;
+   VkAccelerationStructureKHR bad = (VkAccelerationStructureKHR)(uintptr_t)0xdead;
+   assert(hk_CreateAccelerationStructureKHR(
+             hk_device_to_handle(&dev), &info, NULL, &bad) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   assert(bad == VK_NULL_HANDLE);
+   assert(util_dynarray_num_elements(&dev.m5_ases,
+                                     struct vk_acceleration_structure *) == 1);
+
+   /* An unbound buffer (device_address == 0) must not match offset alone. */
+   buffer.vk.device_address = 0;
+   info.deviceAddress = 256;
+   bad = (VkAccelerationStructureKHR)(uintptr_t)0xdead;
+   assert(hk_CreateAccelerationStructureKHR(
+             hk_device_to_handle(&dev), &info, NULL, &bad) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   assert(bad == VK_NULL_HANDLE);
+   assert(util_dynarray_num_elements(&dev.m5_ases,
+                                     struct vk_acceleration_structure *) == 1);
+
+   destroy(as);
+   vk_object_base_finish(&buffer.vk.base);
+   util_dynarray_foreach(&dev.m5_as_table_pages, struct agx_bo *, bo)
+      free_fake_bo(*bo);
+   util_dynarray_fini(&dev.m5_as_table_pages);
+   util_dynarray_fini(&dev.m5_pending_as_ids);
+   util_dynarray_fini(&dev.m5_ases);
+   simple_mtx_destroy(&dev.m5_as_lock);
+   dev.m5_as_table_va = NULL;
+   dev.m5_native_as = false;
+   dev.g17p_native_as = saved_g17p;
+   dev.dev.chip = saved_chip;
+   printf("PASS: M5 acceleration-structure capture/replay match and mismatch\n");
+}
 static double now(void)
 {
    struct timespec ts;clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -256,6 +336,7 @@ int main(void)
       }
    }
    windows();
+   m5_capture_replay();
    util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
       free_fake_bo(win->trampolines);
       free(win->va);

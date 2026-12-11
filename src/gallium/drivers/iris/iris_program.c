@@ -25,7 +25,9 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
+#include "intel/common/intel_common.h"
 #include "intel/compiler/brw/brw_compiler.h"
+#include "intel/compiler/brw/brw_eu.h"
 #include "intel/compiler/brw/brw_nir.h"
 #include "intel/compiler/intel_nir.h"
 #include "intel/compiler/intel_prim.h"
@@ -44,8 +46,9 @@ vue_layout(bool separate_shader)
    return separate_shader ? INTEL_VUE_LAYOUT_SEPARATE : INTEL_VUE_LAYOUT_FIXED;
 }
 
-#define KEY_INIT(prefix)                                   \
-   .prefix.program_string_id = ish->program_id
+#define KEY_INIT(prefix, efficient_64bit)                 \
+   .prefix.program_string_id = ish->program_id,           \
+   .prefix.use_efficient_64bit = efficient_64bit
 #define BRW_KEY_INIT(base_key, _vue_layout) \
    .base.vue_layout = _vue_layout
 
@@ -68,9 +71,8 @@ get_new_program_id(struct iris_screen *screen)
    return p_atomic_inc_return(&screen->program_id);
 }
 
-static const unsigned *
+static intel_shader_bin *
 iris_backend_compile(const struct iris_screen *screen,
-                     void *mem_ctx,
                      struct brw_compile_params *params)
 {
    assert(screen->brw);
@@ -78,223 +80,262 @@ iris_backend_compile(const struct iris_screen *screen,
    const struct intel_device_info *devinfo = screen->devinfo;
    nir_shader *nir = params->nir;
 
-   params->prog_data->source_hash = *(uint64_t *)nir->info.source_blake3;
+   params->source_hash = *(uint64_t *)nir->info.source_blake3;
 
-   if (intel_use_jay(devinfo, nir)) {
-      struct jay_shader_bin *bin =
-         jay_compile(devinfo, mem_ctx, nir,
-                     (union brw_any_prog_data *)params->prog_data,
-                     (union brw_any_prog_key *)params->key,
-                     params->archiver,
-                     NULL);
+   const bool use_jay = intel_use_jay(devinfo, nir);
+   brw_nir_select_divergence_options(screen->brw, nir, use_jay);
 
-      return bin->kernel;
+   if (use_jay) {
+      struct jay_compile_params jc_params = {
+         .mem_ctx = params->mem_ctx,
+         .nir = nir,
+         .key = (union brw_any_prog_key *)params->key,
+         .push_layout = params->push_layout,
+         .source_hash = params->source_hash,
+         .archiver = params->archiver,
+         .error_str = &params->error_str,
+      };
+      if (mesa_shader_stage_is_compute(nir->info.stage))
+         jc_params.cs.push = params->cs.push;
+
+      intel_shader_bin *bin = jay_compile(devinfo, &jc_params);
+
+      if (bin == NULL)
+         return NULL;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(bin->stats); i++) {
+         if (bin->stats[i].dispatch_width == 0)
+            break;
+
+         brw_shader_debug_log(screen->brw, params->log_data,
+                              "%s SIMD%d shader: %d inst, %d loops, %u cycles, "
+                              "%d:%d spills:fills, %u sends, "
+                              "scheduled with mode %s, "
+                              "Promoted %u constants, "
+                              "compacted %d to %d bytes.\n",
+                              _mesa_shader_stage_to_abbrev(nir->info.stage),
+                              bin->stats[i].dispatch_width,
+                              bin->stats[i].instrs,
+                              bin->stats[i].loops,
+                              bin->stats[i].cycles,
+                              bin->stats[i].spills,
+                              bin->stats[i].fills,
+                              bin->stats[i].sends,
+                              "jay",
+                              0, /* promoted_constants */
+                              bin->stats[i].code_size,
+                              bin->stats[i].code_size);
+      }
+
+      return bin;
    } else {
       return brw_compile(screen->brw, params);
    }
 }
 
 static void
-iris_apply_brw_fs_prog_data(struct iris_compiled_shader *shader,
-                            const struct brw_fs_prog_data *brw)
+iris_apply_brw_fs_info(struct iris_compiled_shader *shader)
 {
    assert(shader->stage == MESA_SHADER_FRAGMENT);
    struct iris_fs_data *iris = &shader->fs;
+   const struct intel_shader_info *info = &shader->info;
 
-   STATIC_ASSERT(ARRAY_SIZE(iris->urb_setup) == ARRAY_SIZE(brw->urb_setup));
-   STATIC_ASSERT(ARRAY_SIZE(iris->urb_setup_attribs) == ARRAY_SIZE(brw->urb_setup_attribs));
-   memcpy(iris->urb_setup, brw->urb_setup, sizeof(iris->urb_setup));
-   memcpy(iris->urb_setup_attribs, brw->urb_setup_attribs, brw->urb_setup_attribs_count);
-   iris->urb_setup_attribs_count = brw->urb_setup_attribs_count;
+   STATIC_ASSERT(ARRAY_SIZE(iris->urb_setup) == ARRAY_SIZE(info->fs.urb_setup));
+   STATIC_ASSERT(ARRAY_SIZE(iris->urb_setup_attribs) == ARRAY_SIZE(info->fs.urb_setup_attribs));
+   memcpy(iris->urb_setup, info->fs.urb_setup, sizeof(iris->urb_setup));
+   memcpy(iris->urb_setup_attribs, info->fs.urb_setup_attribs, info->fs.urb_setup_attribs_count);
+   iris->urb_setup_attribs_count = info->fs.urb_setup_attribs_count;
 
-   iris->num_varying_inputs   = brw->num_varying_inputs;
-   iris->flat_inputs          = brw->flat_inputs;
-   iris->inputs               = brw->inputs;
-   iris->computed_depth_mode  = brw->computed_depth_mode;
-   iris->max_polygons         = brw->max_polygons;
-   iris->dispatch_multi       = brw->dispatch_multi;
-   iris->computed_stencil     = brw->computed_stencil;
-   iris->early_fragment_tests = brw->early_fragment_tests;
-   iris->post_depth_coverage  = brw->post_depth_coverage;
-   iris->inner_coverage       = brw->inner_coverage;
-   iris->dispatch_8           = brw->dispatch_8;
-   iris->dispatch_16          = brw->dispatch_16;
-   iris->dispatch_32          = brw->dispatch_32;
-   iris->dual_src_blend       = brw->dual_src_blend;
-   iris->uses_pos_offset      = brw->uses_pos_offset;
-   iris->uses_omask           = brw->uses_omask;
-   iris->uses_kill            = brw->uses_kill;
-   iris->uses_src_depth       = brw->uses_src_depth;
-   iris->uses_src_w           = brw->uses_src_w;
-   iris->uses_sample_mask     = brw->uses_sample_mask;
-   iris->uses_vmask           = brw->uses_vmask;
-   iris->has_side_effects     = brw->has_side_effects;
-   iris->pulls_bary           = brw->pulls_bary;
+   iris->num_varying_inputs   = info->fs.num_varying_inputs;
+   iris->flat_inputs          = info->fs.flat_inputs;
+   iris->inputs               = info->fs.inputs;
+   iris->computed_depth_mode  = info->fs.computed_depth_mode;
+   iris->max_polygons         = info->fs.max_polygons;
+   iris->dispatch_multi       = info->fs.dispatch_multi;
+   iris->computed_stencil     = info->fs.computed_stencil;
+   iris->early_fragment_tests = info->fs.early_fragment_tests;
+   iris->post_depth_coverage  = info->fs.post_depth_coverage;
+   iris->inner_coverage       = info->fs.inner_coverage;
+   iris->dispatch_8           = info->fs.dispatch_8;
+   iris->dispatch_16          = info->fs.dispatch_16;
+   iris->dispatch_32          = info->fs.dispatch_32;
+   iris->dual_src_blend       = info->fs.dual_src_blend;
+   iris->uses_pos_offset      = info->fs.uses_pos_offset;
+   iris->uses_omask           = info->fs.uses_omask;
+   iris->uses_kill            = info->fs.uses_kill;
+   iris->uses_src_depth       = info->fs.uses_src_depth;
+   iris->uses_src_w           = info->fs.uses_src_w;
+   iris->uses_sample_mask     = info->fs.uses_sample_mask;
+   iris->uses_vmask           = info->fs.uses_vmask;
+   iris->has_side_effects     = info->fs.has_side_effects;
+   iris->pulls_bary           = info->fs.pulls_bary;
 
-   iris->uses_sample_offsets        = brw->uses_sample_offsets;
-   iris->uses_npc_bary_coefficients = brw->uses_npc_bary_coefficients;
-   iris->uses_pc_bary_coefficients  = brw->uses_pc_bary_coefficients;
-   iris->uses_depth_w_coefficients  = brw->uses_depth_w_coefficients;
+   iris->uses_sample_offsets        = info->fs.uses_sample_offsets;
+   iris->uses_npc_bary_coefficients = info->fs.uses_npc_bary_coefficients;
+   iris->uses_pc_bary_coefficients  = info->fs.uses_pc_bary_coefficients;
+   iris->uses_depth_w_coefficients  = info->fs.uses_depth_w_coefficients;
 
-   iris->uses_nonperspective_interp_modes = brw->uses_nonperspective_interp_modes;
-   iris->is_per_sample = brw->persample_dispatch;
+   iris->uses_nonperspective_interp_modes = info->fs.uses_nonperspective_interp_modes;
+   iris->is_per_sample = info->fs.persample_dispatch;
 }
 
 static void
-iris_apply_brw_cs_prog_data(struct iris_compiled_shader *shader,
-                            const struct brw_cs_prog_data *brw)
+iris_apply_brw_cs_info(struct iris_compiled_shader *shader)
 {
+   const struct intel_shader_info *info = &shader->info;
    assert(shader->stage == MESA_SHADER_COMPUTE);
    struct iris_cs_data *iris = &shader->cs;
 
-   iris->push.cross_thread.dwords = brw->push.cross_thread.dwords;
-   iris->push.cross_thread.regs   = brw->push.cross_thread.regs;
-   iris->push.cross_thread.size   = brw->push.cross_thread.size;
+   iris->push.cross_thread.dwords = info->cs.push.cross_thread.dwords;
+   iris->push.cross_thread.regs   = info->cs.push.cross_thread.regs;
+   iris->push.cross_thread.size   = info->cs.push.cross_thread.size;
 
-   iris->push.per_thread.dwords = brw->push.per_thread.dwords;
-   iris->push.per_thread.regs   = brw->push.per_thread.regs;
-   iris->push.per_thread.size   = brw->push.per_thread.size;
+   iris->push.per_thread.dwords = info->cs.push.per_thread.dwords;
+   iris->push.per_thread.regs   = info->cs.push.per_thread.regs;
+   iris->push.per_thread.size   = info->cs.push.per_thread.size;
 
-   iris->local_size[0]  = brw->local_size[0];
-   iris->local_size[1]  = brw->local_size[1];
-   iris->local_size[2]  = brw->local_size[2];
-   iris->prog_offset[0] = brw->prog_offset[0];
-   iris->prog_offset[1] = brw->prog_offset[1];
-   iris->prog_offset[2] = brw->prog_offset[2];
+   iris->local_size[0]  = info->wg.local_size[0];
+   iris->local_size[1]  = info->wg.local_size[1];
+   iris->local_size[2]  = info->wg.local_size[2];
+   iris->prog_offset[0] = info->wg.prog_offset[0];
+   iris->prog_offset[1] = info->wg.prog_offset[1];
+   iris->prog_offset[2] = info->wg.prog_offset[2];
 
-   iris->generate_local_id = brw->generate_local_id;
-   iris->walk_order        = brw->walk_order;
-   iris->uses_barrier      = brw->uses_barrier;
-   iris->uses_fence        = brw->uses_fence;
-   iris->uses_sampler      = brw->uses_sampler;
-   iris->prog_mask         = brw->prog_mask;
+   iris->generate_local_id = info->cs.generate_local_id;
+   iris->walk_order        = info->cs.walk_order;
+   iris->uses_barrier      = info->wg.uses_barrier;
+   iris->uses_fence        = info->cs.uses_fence;
+   iris->uses_sampler      = info->cs.uses_sampler;
+   iris->prog_mask         = info->wg.prog_mask;
 
    /* The pushed constants only contain the subgroup_id */
-   iris->first_param_is_builtin_subgroup_id = brw->base.push_sizes[0] > 0;
+   iris->first_param_is_builtin_subgroup_id =
+      shader->info.push_layout.push_sizes[0] > 0;
 }
 
 static void
-iris_apply_brw_vue_prog_data(const struct brw_vue_prog_data *brw,
-                             struct iris_vue_data *iris)
+iris_apply_brw_vue_info(const struct intel_shader_info *info,
+                        struct iris_vue_data *iris)
 {
-   memcpy(&iris->vue_map, &brw->vue_map, sizeof(struct intel_vue_map));
+   memcpy(&iris->vue_map, &info->vue.vue_map, sizeof(struct intel_vue_map));
 
-   iris->urb_read_length     = brw->urb_read_length;
-   iris->cull_distance_mask  = brw->cull_distance_mask;
-   iris->urb_entry_size      = brw->urb_entry_size;
-   iris->dispatch_mode       = brw->dispatch_mode;
-   iris->include_vue_handles = brw->include_vue_handles;
+   iris->urb_read_length     = info->vue.urb_read_length;
+   iris->cull_distance_mask  = info->vue.cull_distance_mask;
+   iris->urb_entry_size      = info->vue.urb_entry_size;
+   iris->dispatch_mode       = info->vue.dispatch_mode;
+   iris->include_vue_handles = info->vue.include_vue_handles;
 }
 
 static void
-iris_apply_brw_vs_prog_data(struct iris_compiled_shader *shader,
-                            const struct brw_vs_prog_data *brw)
+iris_apply_brw_vs_info(struct iris_compiled_shader *shader)
 {
    assert(shader->stage == MESA_SHADER_VERTEX);
    struct iris_vs_data *iris = &shader->vs;
+   const struct intel_shader_info *info = &shader->info;
 
-   iris_apply_brw_vue_prog_data(&brw->base, &iris->base);
+   iris_apply_brw_vue_info(info, &iris->base);
 
-   iris->uses_vertexid     = brw->uses_vertexid;
-   iris->uses_instanceid   = brw->uses_instanceid;
-   iris->uses_firstvertex  = brw->uses_firstvertex;
-   iris->uses_baseinstance = brw->uses_baseinstance;
-   iris->uses_drawid       = brw->uses_drawid;
+   iris->uses_vertexid     = info->vs.uses_vertexid;
+   iris->uses_instanceid   = info->vs.uses_instanceid;
+   iris->uses_firstvertex  = info->vs.uses_firstvertex;
+   iris->uses_baseinstance = info->vs.uses_baseinstance;
+   iris->uses_drawid       = info->vs.uses_drawid;
 }
 
 static void
-iris_apply_brw_tcs_prog_data(struct iris_compiled_shader *shader,
-                             const struct brw_tcs_prog_data *brw)
+iris_apply_brw_tcs_info(struct iris_compiled_shader *shader)
 {
    assert(shader->stage == MESA_SHADER_TESS_CTRL);
    struct iris_tcs_data *iris = &shader->tcs;
 
-   iris_apply_brw_vue_prog_data(&brw->base, &iris->base);
+   const struct intel_shader_info *info = &shader->info;
 
-   iris->instances             = brw->instances;
-   iris->patch_count_threshold = brw->patch_count_threshold;
-   iris->include_primitive_id  = brw->include_primitive_id;
+   iris_apply_brw_vue_info(info, &iris->base);
+
+   iris->instances             = info->tcs.instances;
+   iris->patch_count_threshold = info->tcs.patch_count_threshold;
+   iris->include_primitive_id  = info->tcs.include_primitive_id;
 }
 
 static void
-iris_apply_brw_tes_prog_data(struct iris_compiled_shader *shader,
-                             const struct brw_tes_prog_data *brw)
+iris_apply_brw_tes_info(struct iris_compiled_shader *shader)
 {
    assert(shader->stage == MESA_SHADER_TESS_EVAL);
    struct iris_tes_data *iris = &shader->tes;
 
-   iris_apply_brw_vue_prog_data(&brw->base, &iris->base);
+   const struct intel_shader_info *info = &shader->info;
 
-   iris->partitioning         = brw_tess_info_partitioning(brw->tess_info);
-   iris->output_topology      = brw_tess_info_output_topology(brw->tess_info);
-   iris->domain               = brw_tess_info_domain(brw->tess_info);
-   iris->include_primitive_id = brw->include_primitive_id;
+   iris_apply_brw_vue_info(info, &iris->base);
+
+   iris->partitioning         = brw_tess_info_partitioning(info->tes.tess_info);
+   iris->output_topology      = brw_tess_info_output_topology(info->tes.tess_info);
+   iris->domain               = brw_tess_info_domain(info->tes.tess_info);
+   iris->include_primitive_id = info->tes.include_primitive_id;
 }
 
 static void
-iris_apply_brw_gs_prog_data(struct iris_compiled_shader *shader,
-                            const struct brw_gs_prog_data *brw)
+iris_apply_brw_gs_info(struct iris_compiled_shader *shader)
 {
    assert(shader->stage == MESA_SHADER_GEOMETRY);
    struct iris_gs_data *iris = &shader->gs;
 
-   iris_apply_brw_vue_prog_data(&brw->base, &iris->base);
+   const struct intel_shader_info *info = &shader->info;
 
-   iris->vertices_in                     = brw->vertices_in;
-   iris->output_vertex_size_hwords       = brw->output_vertex_size_hwords;
-   iris->output_topology                 = brw->output_topology;
-   iris->control_data_header_size_hwords = brw->control_data_header_size_hwords;
-   iris->control_data_format             = brw->control_data_format;
-   iris->static_vertex_count             = brw->static_vertex_count;
-   iris->invocations                     = brw->invocations;
-   iris->include_primitive_id            = brw->include_primitive_id;
+   iris_apply_brw_vue_info(info, &iris->base);
+
+   iris->vertices_in                     = info->gs.vertices_in;
+   iris->output_vertex_size_hwords       = info->gs.output_vertex_size_hwords;
+   iris->output_topology                 = info->gs.output_topology;
+   iris->control_data_header_size_hwords = info->gs.control_data_header_size_hwords;
+   iris->control_data_format             = info->gs.control_data_format;
+   iris->static_vertex_count             = info->gs.static_vertex_count;
+   iris->invocations                     = info->gs.invocations;
+   iris->include_primitive_id            = info->gs.include_primitive_id;
 }
 
 void
-iris_apply_brw_prog_data(struct iris_compiled_shader *shader,
-                         struct brw_stage_prog_data *brw,
-                         struct iris_ubo_range *ubo_ranges)
+iris_apply_shader_bin(struct iris_compiled_shader *shader,
+                      const intel_shader_bin *bin,
+                      struct iris_ubo_range *ubo_ranges)
 {
+   assert(bin->info.stage == shader->stage);
+   shader->info = bin->info;
+
    if (ubo_ranges != NULL)
       memcpy(shader->ubo_ranges, ubo_ranges, sizeof(shader->ubo_ranges));
 
    for (int i = 0; i < ARRAY_SIZE(shader->push_sizes); i++)
-      shader->push_sizes[i] = brw->push_sizes[i];
+      shader->push_sizes[i] = bin->info.push_layout.push_sizes[i];
 
-   shader->total_scratch          = brw->total_scratch;
-   shader->total_shared           = brw->total_shared;
-   shader->program_size           = brw->program_size;
-   shader->const_data_offset      = brw->const_data_offset;
-   shader->dispatch_grf_start_reg = brw->dispatch_grf_start_reg;
-   shader->has_ubo_pull           = brw->has_ubo_pull;
+   shader->total_scratch          = bin->info.total_scratch;
+   shader->total_shared           = bin->info.total_shared;
+   shader->program_size           = bin->code_size;
+   shader->const_data_offset      = bin->info.const_data_offset;
+   shader->dispatch_grf_start_reg = bin->info.dispatch_grf_start_reg;
+   shader->has_ubo_pull           = bin->info.has_ubo_pull;
 
    switch (shader->stage) {
    case MESA_SHADER_FRAGMENT:
-      iris_apply_brw_fs_prog_data(shader, brw_fs_prog_data_const(brw));
+      iris_apply_brw_fs_info(shader);
       break;
    case MESA_SHADER_COMPUTE:
-      iris_apply_brw_cs_prog_data(shader, brw_cs_prog_data_const(brw));
+      iris_apply_brw_cs_info(shader);
       break;
    case MESA_SHADER_VERTEX:
-      iris_apply_brw_vs_prog_data(shader, brw_vs_prog_data_const(brw));
+      iris_apply_brw_vs_info(shader);
       break;
    case MESA_SHADER_TESS_CTRL:
-      iris_apply_brw_tcs_prog_data(shader, brw_tcs_prog_data_const(brw));
+      iris_apply_brw_tcs_info(shader);
       break;
    case MESA_SHADER_TESS_EVAL:
-      iris_apply_brw_tes_prog_data(shader, brw_tes_prog_data_const(brw));
+      iris_apply_brw_tes_info(shader);
       break;
    case MESA_SHADER_GEOMETRY:
-      iris_apply_brw_gs_prog_data(shader, brw_gs_prog_data_const(brw));
+      iris_apply_brw_gs_info(shader);
       break;
    default:
       UNREACHABLE("invalid shader stage");
    }
-
-   shader->brw_prog_data = brw;
-
-   ralloc_steal(shader, shader->brw_prog_data);
-   ralloc_steal(shader->brw_prog_data, (void *)brw->relocs);
 }
 
 #ifdef INTEL_USE_ELK
@@ -510,9 +551,10 @@ iris_finalize_program(struct iris_compiled_shader *shader,
 {
    /* There can be only one. */
 #ifdef INTEL_USE_ELK
-   assert((shader->brw_prog_data == NULL) != (shader->elk_prog_data == NULL));
+   assert((shader->info.stage != MESA_SHADER_NONE) !=
+          (shader->elk_prog_data != NULL));
 #else
-   assert(shader->brw_prog_data);
+   assert(shader->info.stage != MESA_SHADER_NONE);
 #endif
 
    shader->streamout = streamout;
@@ -532,6 +574,7 @@ iris_to_brw_vs_key(const struct iris_screen *screen,
    return (struct brw_vs_prog_key) {
       BRW_KEY_INIT(key->vue.base, key->vue.layout),
       .max_payload_percent = 90,
+      .base.use_efficient_64bit = key->vue.base.use_efficient_64bit,
    };
 }
 
@@ -545,6 +588,7 @@ iris_to_brw_tcs_key(const struct iris_screen *screen,
       .input_vertices = key->input_vertices,
       .patch_outputs_written = key->patch_outputs_written,
       .outputs_written = key->outputs_written,
+      .base.use_efficient_64bit = key->vue.base.use_efficient_64bit,
    };
 }
 
@@ -556,6 +600,7 @@ iris_to_brw_tes_key(const struct iris_screen *screen,
       BRW_KEY_INIT(key->vue.base, key->vue.layout),
       .patch_inputs_read = key->patch_inputs_read,
       .inputs_read = key->inputs_read,
+      .base.use_efficient_64bit = key->vue.base.use_efficient_64bit,
    };
 }
 
@@ -565,6 +610,7 @@ iris_to_brw_gs_key(const struct iris_screen *screen,
 {
    return (struct brw_gs_prog_key) {
       BRW_KEY_INIT(key->vue.base, key->vue.layout),
+      .base.use_efficient_64bit = key->vue.base.use_efficient_64bit,
    };
 }
 
@@ -580,6 +626,7 @@ iris_to_brw_fs_key(const struct iris_screen *screen,
       .persample_interp = key->persample_interp ? INTEL_ALWAYS : INTEL_NEVER,
       .multisample_fbo = key->multisample_fbo ? INTEL_ALWAYS : INTEL_NEVER,
       .ignore_sample_mask_out = !key->multisample_fbo,
+      .base.use_efficient_64bit = key->base.use_efficient_64bit,
    };
 }
 
@@ -589,6 +636,7 @@ iris_to_brw_cs_key(const struct iris_screen *screen,
 {
    return (struct brw_cs_prog_key) {
       BRW_KEY_INIT(key->base, INTEL_VUE_LAYOUT_SEPARATE),
+      .base.use_efficient_64bit = key->base.use_efficient_64bit,
    };
 }
 
@@ -678,7 +726,7 @@ upload_state(struct u_upload_mgr *uploader,
              unsigned alignment)
 {
    void *p = NULL;
-   u_upload_alloc_ref(uploader, 0, size, alignment, &ref->offset, &ref->res, &p);
+   iris_u_upload_alloc_ref_to_iris_state_ref(uploader, 0, size, alignment, ref, &p);
    return p;
 }
 
@@ -702,7 +750,8 @@ iris_upload_ubo_ssbo_surf_state(struct iris_context *ice,
 
    struct iris_resource *res = (void *) buf->buffer;
    struct iris_bo *surf_bo = iris_resource_bo(surf_state->res);
-   surf_state->offset += iris_bo_offset_from_base_address(surf_bo);
+   surf_state->offset += iris_bufmgr_is_eff_64bit_enabled(res->bo->bufmgr) ?
+                            res->bo->address : iris_bo_offset_from_base_address(surf_bo);
 
    const bool dataport =
       ssbo || !intel_indirect_ubos_use_sampler(screen->devinfo);
@@ -1342,6 +1391,156 @@ rewrite_src_with_bti(nir_builder *b, struct iris_binding_table *bt,
    nir_src_rewrite(src, bti);
 }
 
+/**
+ * Load the lower 32-bit GPU address of this stage's 64-bit binding table, i.e.
+ * the array of SURFACE_STATEs built by iris_populate_64bit_binding_table().
+ */
+static nir_def *
+iris_load_eff_64bit_surfaces_base_address(nir_builder *b)
+{
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+      return nir_load_inline_data_intel(b, 1, 32, nir_imm_int(b, 0),
+                                        .base = 0, .range = 4);
+   }
+
+   return nir_load_push_data_intel(b, 1, 32, nir_imm_int(b, 0),
+                                   .base = 0, .range = 4);
+}
+
+/**
+ * Load the lower 32-bit GPU address of this stage's sampler-state table, i.e.
+ * the array of SAMPLER_STATE_EXTENDED records built by
+ * iris_upload_sampler_states().
+ */
+static nir_def *
+iris_load_eff_64bit_sampler_base_address(nir_builder *b)
+{
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+      return nir_load_inline_data_intel(b, 1, 32, nir_imm_int(b, 0),
+                                        .base = 4, .range = 4);
+   }
+
+   return nir_load_push_data_intel(b, 1, 32, nir_imm_int(b, 0),
+                                   .base = 4, .range = 4);
+}
+
+static nir_def *
+iris_eff_64bit_surface_handle(nir_builder *b, nir_def *base_addr,
+                              nir_def *byte_offset)
+{
+   nir_def *reloc_high = nir_load_reloc_const_intel(b, BRW_SHADER_RELOC_DESCRIPTORS_INTERNAL_HIGH);
+   nir_def *addr = nir_vec2(b,
+                            nir_iadd(b, base_addr, byte_offset),
+                            reloc_high);
+
+   return nir_resource_intel(
+      b,
+      2, /* num_components */
+      32, /* bit size */
+      base_addr, /* set_offset */
+      addr, /* surface_index */
+      nir_imm_int(b, 0), /* array_index */
+      nir_imm_int(b, 0), /* bindless_base_offset*/
+      .desc_set = 0,
+      .binding = 0,
+      .resource_access_intel = nir_resource_intel_internal);
+}
+
+/**
+ * Rewrite a surface index source into a 64-bit surface-state address,
+ * wrapped in a nir_resource_intel handle, instead of a binding table index.
+ *
+ * This is used in efficient 64bit addressing mode, rather than looking up
+ * the surface through the binding table, the shader computes the GPU
+ * address of the SURFACE_STATE record directly.
+ * Each surface's slot within that array is still determined by the
+ * same <group, index> -> compacted-slot-number mapping used for BTIs
+ * (iris_group_index_to_bti()), just multiplied by the SURFACE_STATE size
+ * instead of being used as a raw binding table index.
+ */
+static void
+rewrite_src_with_surface_address(nir_builder *b,
+                                 struct iris_binding_table *bt,
+                                 nir_instr *instr, nir_src *src,
+                                 enum iris_surface_group group,
+                                 unsigned ss_size)
+{
+   assert(bt->surf_count[group] > 0);
+
+   b->cursor = nir_before_instr(instr);
+
+   nir_def *base_addr = iris_load_eff_64bit_surfaces_base_address(b);
+   nir_def *byte_offset;
+
+   if (nir_src_is_const(*src)) {
+      uint32_t index = nir_src_as_uint(*src);
+      uint32_t slot = iris_group_index_to_bti(bt, group, index);
+      byte_offset = nir_imm_int(b, slot * ss_size);
+   } else {
+      assert(bt->used_mask[group] == BITFIELD64_MASK(bt->surf_count[group]));
+      nir_def *slot = nir_iadd_imm(b, src->ssa, bt->offsets[group]);
+      byte_offset = nir_imul_imm(b, nir_u2u32(b, slot), ss_size);
+   }
+
+   nir_def *handle = iris_eff_64bit_surface_handle(b, base_addr, byte_offset);
+
+   /* brw_nir_pre_lower_texture() lowers image_size and get_ssbo_size to a
+    * resinfo tex instruction and only uses texture_handle (which accepts the
+    * vec2 handle) when the resource is flagged bindless, otherwise it uses
+    * texture_offset that only takes a single component.
+    */
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+
+      if (op == nir_intrinsic_image_size ||
+          op == nir_intrinsic_get_ssbo_size) {
+         nir_intrinsic_instr *rsrc = nir_def_as_intrinsic(handle);
+         nir_intrinsic_set_resource_access_intel(
+            rsrc, nir_intrinsic_resource_access_intel(rsrc) |
+                  nir_resource_intel_bindless);
+      }
+   }
+
+   nir_src_rewrite(src, handle);
+}
+
+/**
+ * Rewrite a nir_tex_instr's texture/sampler index into a 64-bit
+ * nir_resource_intel handle (nir_tex_src_texture_handle /
+ * nir_tex_src_sampler_handle), analogous to rewrite_src_with_surface_address().
+ *
+ * The texture handle addresses into the same 64-bit binding table used for
+ * UBO/SSBO/images (built by iris_populate_64bit_binding_table()).
+ * The sampler handle addresses into the separate sampler-state table instead,
+ * whose base address is delivered via a different push constant
+ * (see iris_load_eff_64bit_sampler_base_address()), its per-sampler stride is
+ * the SAMPLER_STATE_EXTENDED size instead of the SURFACE_STATE size.
+ */
+static void
+rewrite_tex_with_surface_address(nir_builder *b,
+                                 nir_tex_instr *tex,
+                                 nir_def *base_addr,
+                                 uint32_t slot,
+                                 nir_def *dynamic_index,
+                                 uint32_t state_size,
+                                 nir_tex_src_type src_type)
+{
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *byte_offset;
+
+   if (dynamic_index) {
+      nir_def *slot_def = nir_iadd_imm(b, dynamic_index, slot);
+
+      byte_offset = nir_imul_imm(b, nir_u2u32(b, slot_def), state_size);
+   } else {
+      byte_offset = nir_imm_int(b, slot * state_size);
+   }
+
+   nir_def *handle = iris_eff_64bit_surface_handle(b, base_addr, byte_offset);
+   nir_tex_instr_add_src(tex, src_type, handle);
+}
+
 static void
 mark_used_with_src(struct iris_binding_table *bt, nir_src *src,
                    enum iris_surface_group group)
@@ -1371,7 +1570,7 @@ skip_compacting_binding_tables(void)
  * Set up the binding table indices and apply to the shader.
  */
 static void
-iris_setup_binding_table(const struct intel_device_info *devinfo,
+iris_setup_binding_table(const struct iris_screen *screen,
                          struct nir_shader *nir,
                          struct iris_binding_table *bt,
                          unsigned num_render_targets,
@@ -1379,6 +1578,8 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
                          unsigned num_cbufs,
                          bool use_null_rt)
 {
+   const struct intel_device_info *devinfo = screen->devinfo;
+   const bool use_efficient_64bit = iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr);
    const struct shader_info *info = &nir->info;
 
    memset(bt, 0, sizeof(*bt));
@@ -1393,9 +1594,9 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
          BITFIELD64_MASK(num_render_targets);
 
       /* Setup render target read surface group in order to support non-coherent
-       * framebuffer fetch on Gfx8
+       * framebuffer fetch.
        */
-      if (devinfo->ver == 8 && info->outputs_read) {
+      if (!brw_can_coherent_fb_fetch(devinfo) && info->outputs_read) {
          bt->surf_count[IRIS_SURFACE_GROUP_RENDER_TARGET_READ] = num_render_targets;
          bt->used_mask[IRIS_SURFACE_GROUP_RENDER_TARGET_READ] =
             BITFIELD64_MASK(num_render_targets);
@@ -1408,7 +1609,7 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
 
    assert(ARRAY_SIZE(info->textures_used) >= 4);
    int max_tex = BITSET_LAST_BIT(info->textures_used);
-   assert(max_tex <= 128);
+   assert(max_tex <= IRIS_MAX_TEXTURES);
    bt->surf_count[IRIS_SURFACE_GROUP_TEXTURE_LOW64] = MIN2(64, max_tex);
    bt->surf_count[IRIS_SURFACE_GROUP_TEXTURE_HIGH64] = MAX2(0, max_tex - 64);
    bt->used_mask[IRIS_SURFACE_GROUP_TEXTURE_LOW64] =
@@ -1449,7 +1650,8 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
             break;
 
          case nir_intrinsic_load_output:
-            if (devinfo->ver == 8) {
+            if (!brw_can_coherent_fb_fetch(devinfo)) {
+               assert(screen->brw == NULL);
                mark_used_with_src(bt, &intrin->src[0],
                                   IRIS_SURFACE_GROUP_RENDER_TARGET_READ);
             }
@@ -1496,14 +1698,13 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
     * surfaces.  After this point, the functions to go between "group indices"
     * and binding table indices can be used.
     */
-   uint32_t next = 0;
+   bt->total_surf_count = 0;
    for (int i = 0; i < IRIS_SURFACE_GROUP_COUNT; i++) {
       if (bt->used_mask[i] != 0) {
-         bt->offsets[i] = next;
-         next += util_bitcount64(bt->used_mask[i]);
+         bt->offsets[i] = bt->total_surf_count;
+         bt->total_surf_count += util_bitcount64(bt->used_mask[i]);
       }
    }
-   bt->size_bytes = next * 4;
 
    if (INTEL_DEBUG(DEBUG_BT)) {
       iris_print_binding_table(stderr, mesa_shader_stage_name(info->stage), bt);
@@ -1519,14 +1720,74 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
       nir_foreach_instr_safe (instr, block) {
          if (instr->type == nir_instr_type_tex) {
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->texture_index < 64) {
-               tex->texture_index =
-                  iris_group_index_to_bti(bt, IRIS_SURFACE_GROUP_TEXTURE_LOW64,
-                                          tex->texture_index);
+            enum iris_surface_group group;
+            unsigned group_index;
+
+            /* Framebuffer reads use indices beyond the sampler-view range
+             * until they are mapped to render-target-read surfaces here.
+             */
+            if (tex->texture_index >= IRIS_MAX_TEXTURES) {
+               group = IRIS_SURFACE_GROUP_RENDER_TARGET_READ;
+               group_index = tex->texture_index - IRIS_MAX_TEXTURES;
+            } else if (tex->texture_index < 64) {
+               group = IRIS_SURFACE_GROUP_TEXTURE_LOW64;
+               group_index = tex->texture_index;
             } else {
-               tex->texture_index =
-                  iris_group_index_to_bti(bt, IRIS_SURFACE_GROUP_TEXTURE_HIGH64,
-                                          tex->texture_index - 64);
+               group = IRIS_SURFACE_GROUP_TEXTURE_HIGH64;
+               group_index = tex->texture_index - 64;
+            }
+
+            if (use_efficient_64bit) {
+               uint32_t slot = iris_group_index_to_bti(bt, group, group_index);
+
+               b.cursor = nir_before_instr(instr);
+
+               int tex_offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+               nir_def *tex_dynamic_index = NULL;
+
+               if (tex_offset_idx >= 0) {
+                  assert(bt->used_mask[group] == BITFIELD64_MASK(bt->surf_count[group]));
+                  tex_dynamic_index = tex->src[tex_offset_idx].src.ssa;
+                  nir_tex_instr_remove_src(tex, tex_offset_idx);
+               }
+
+               nir_def *surf_base_addr = iris_load_eff_64bit_surfaces_base_address(&b);
+               rewrite_tex_with_surface_address(&b, tex, surf_base_addr, slot,
+                                                tex_dynamic_index,
+                                                screen->isl_dev.ss.size,
+                                                nir_tex_src_texture_handle);
+               tex->texture_index = 0;
+
+               int sampler_offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
+
+               if (nir_tex_instr_need_sampler(tex)) {
+                  nir_def *sampler_base_addr = iris_load_eff_64bit_sampler_base_address(&b);
+                  uint32_t state_size = intel_sampler_state_size(use_efficient_64bit);
+                  nir_def *sampler_dynamic_index = NULL;
+
+                  if (sampler_offset_idx >= 0) {
+                     sampler_dynamic_index = tex->src[sampler_offset_idx].src.ssa;
+                     nir_tex_instr_remove_src(tex, sampler_offset_idx);
+                  }
+
+                  rewrite_tex_with_surface_address(&b, tex, sampler_base_addr,
+                                                   tex->sampler_index,
+                                                   sampler_dynamic_index,
+                                                   state_size,
+                                                   nir_tex_src_sampler_handle);
+               } else {
+                  /* Some instructions don't need a sampler, but may still carry
+                   * a leftover sampler_offset source from the front-end
+                   * (since texture and sampler indices are combined in GL).
+                   * Remove it instead of leaving a stale 32-bit offset behind,
+                   * which would later fail the 64-bit sampler assertion in the backend.
+                   */
+                  if (sampler_offset_idx >= 0)
+                     nir_tex_instr_remove_src(tex, sampler_offset_idx);
+               }
+               tex->sampler_index = 0;
+            } else {
+               tex->texture_index = iris_group_index_to_bti(bt, group, group_index);
             }
             continue;
          }
@@ -1543,29 +1804,55 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
          case nir_intrinsic_image_atomic_swap:
          case nir_intrinsic_image_load_raw_intel:
          case nir_intrinsic_image_store_raw_intel:
-            rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
-                                 IRIS_SURFACE_GROUP_IMAGE);
+            if (use_efficient_64bit) {
+               rewrite_src_with_surface_address(&b, bt, instr, &intrin->src[0],
+                                                IRIS_SURFACE_GROUP_IMAGE,
+                                                screen->isl_dev.ss.size);
+               /* intrinsic_image_* intrinsics only takes a single component
+                * handle, so here we rewrite as bindless to use a vec2 handle.
+                */
+               nir_rewrite_image_intrinsic(intrin, intrin->src[0].ssa,
+                                           nir_image_intrinsic_type_bindless);
+            } else {
+               rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
+                                    IRIS_SURFACE_GROUP_IMAGE);
+            }
             break;
 
          case nir_intrinsic_load_ubo:
-            rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
-                                 IRIS_SURFACE_GROUP_UBO);
+            if (use_efficient_64bit) {
+               rewrite_src_with_surface_address(&b, bt, instr, &intrin->src[0],
+                                                IRIS_SURFACE_GROUP_UBO,
+                                                screen->isl_dev.ss.size);
+            } else {
+               rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
+                                    IRIS_SURFACE_GROUP_UBO);
+            }
             break;
 
          case nir_intrinsic_store_ssbo:
-            rewrite_src_with_bti(&b, bt, instr, &intrin->src[1],
-                                 IRIS_SURFACE_GROUP_SSBO);
+            if (use_efficient_64bit) {
+               rewrite_src_with_surface_address(&b, bt, instr, &intrin->src[1],
+                                                IRIS_SURFACE_GROUP_SSBO,
+                                                screen->isl_dev.ss.size);
+            } else {
+               rewrite_src_with_bti(&b, bt, instr, &intrin->src[1],
+                                    IRIS_SURFACE_GROUP_SSBO);
+            }
             break;
 
          case nir_intrinsic_load_output:
-            if (devinfo->ver == 8) {
+            if (!brw_can_coherent_fb_fetch(devinfo)) {
+               /* load_output should have been lowered to texture ops by
+                * brw_nir_lower_fs_load_output()
+                */
+               assert(screen->brw == NULL);
                /* We're using a BTI as the load_output offset here which
                 * breaks newer NIR assumptions.
                 */
                nir_io_semantics io_sem = nir_intrinsic_io_semantics(intrin);
                io_sem.no_validate = true;
                nir_intrinsic_set_io_semantics(intrin, io_sem);
-
                rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
                                     IRIS_SURFACE_GROUP_RENDER_TARGET_READ);
             }
@@ -1575,24 +1862,44 @@ iris_setup_binding_table(const struct intel_device_info *devinfo,
          case nir_intrinsic_ssbo_atomic:
          case nir_intrinsic_ssbo_atomic_swap:
          case nir_intrinsic_load_ssbo:
-            rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
-                                 IRIS_SURFACE_GROUP_SSBO);
+            if (use_efficient_64bit) {
+               rewrite_src_with_surface_address(&b, bt, instr, &intrin->src[0],
+                                                IRIS_SURFACE_GROUP_SSBO,
+                                                screen->isl_dev.ss.size);
+            } else {
+               rewrite_src_with_bti(&b, bt, instr, &intrin->src[0],
+                                    IRIS_SURFACE_GROUP_SSBO);
+            }
             break;
 
-         case nir_intrinsic_load_num_workgroups:
+         case nir_intrinsic_load_num_workgroups: {
             b.cursor = nir_before_instr(instr);
+
+            nir_def *ubo_index;
+
+            if (use_efficient_64bit) {
+               uint32_t slot = iris_group_index_to_bti(bt, IRIS_SURFACE_GROUP_CS_WORK_GROUPS, 0);
+               nir_def *base_addr = iris_load_eff_64bit_surfaces_base_address(&b);
+               ubo_index = iris_eff_64bit_surface_handle(
+                  &b, base_addr, nir_imm_int(&b, slot * screen->isl_dev.ss.size));
+            } else {
+               uint32_t offset = bt->offsets[IRIS_SURFACE_GROUP_CS_WORK_GROUPS];
+
+               ubo_index = nir_imm_int(&b, offset);
+            }
+
             nir_def_replace(
                &intrin->def,
                nir_load_ubo(&b,
                             intrin->def.num_components,
                             intrin->def.bit_size,
-                            nir_imm_int(&b, bt->offsets[
-                                           IRIS_SURFACE_GROUP_CS_WORK_GROUPS]),
+                            ubo_index,
                             nir_imm_int(&b, 0),
                             .range_base = 0,
                             .range = intrin->def.num_components *
                                      intrin->def.bit_size / 8));
             break;
+         }
 
          default:
             break;
@@ -1829,6 +2136,9 @@ iris_debug_archiver_open(void *tmp_ctx, struct iris_screen *screen,
    if (!INTEL_DEBUG(DEBUG_MDA) || !screen->brw)
       return NULL;
 
+   if (nir->info.internal && !INTEL_DEBUG(DEBUG_INTERNAL))
+      return NULL;
+
    char name[BLAKE3_HEX_LEN + 5] = {};
    {
       blake3_hasher ctx;
@@ -1857,9 +2167,29 @@ static void
 brw_apply_ubo_ranges(const struct iris_screen *screen,
                      nir_shader *nir,
                      struct iris_ubo_range ubo_ranges[4],
-                     struct brw_stage_prog_data *prog_data)
+                     struct intel_push_layout *push_layout)
 {
-   iris_nir_analyze_ubo_ranges(screen->devinfo, nir, ubo_ranges);
+   const bool need_reserved_64bits_binding_tables = iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr) &&
+                                                    mesa_shader_stage_is_compute(nir->info.stage) == false;
+   struct iris_ubo_range *first_avail_ubo_range = ubo_ranges;
+   uint8_t used_push_regs = 0;
+   uint8_t ubo_range_len = 4;
+
+   /* When 64bits addressing mode is enabled the first register is reserved for
+    * the binding tables addresses
+    */
+   if (need_reserved_64bits_binding_tables) {
+      ubo_ranges[0].block = 0;
+      ubo_ranges[0].length = screen->devinfo->grf_size / REG_SIZE;
+      ubo_ranges[0].start = 0;
+      ubo_ranges[0].reserved_64bits_binding_tables = true;
+
+      first_avail_ubo_range = &ubo_ranges[1];
+      used_push_regs += ubo_ranges[0].length;
+      ubo_range_len--;
+   }
+
+   iris_nir_analyze_ubo_ranges(screen->devinfo, nir, first_avail_ubo_range, ubo_range_len, used_push_regs);
    NIR_PASS(_, nir, iris_nir_lower_ubo_ranges, ubo_ranges);
 
    if (ubo_ranges[0].length == 0 &&
@@ -1873,7 +2203,7 @@ brw_apply_ubo_ranges(const struct iris_screen *screen,
    }
 
    for (uint32_t i = 0; i < 4; i++)
-      prog_data->push_sizes[i] = ubo_ranges[i].length * 32;
+      push_layout->push_sizes[i] = ubo_ranges[i].length * 32;
 }
 
 /**
@@ -1914,36 +2244,34 @@ iris_compile_vs(struct iris_screen *screen,
                        &num_system_values, &num_cbufs);
 
    struct iris_binding_table bt;
-   iris_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+   iris_setup_binding_table(screen, nir, &bt, /* num_render_targets */ 0,
                             num_system_values, num_cbufs, false);
 
    const char *error;
    const unsigned *program;
+   intel_shader_bin *bin = NULL;
    if (screen->brw) {
-      struct brw_vs_prog_data *brw_prog_data =
-         rzalloc(mem_ctx, struct brw_vs_prog_data);
-
       struct iris_ubo_range ubo_ranges[4] = {};
-      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &brw_prog_data->base.base);
+      struct intel_push_layout push_layout = {};
+      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &push_layout);
 
       struct brw_vs_prog_key brw_key = iris_to_brw_vs_key(screen, key);
 
-      struct brw_compile_vs_params params = {
-         .base = {
-            .mem_ctx = mem_ctx,
-            .nir = nir,
-            .key = &brw_key.base,
-            .prog_data = (struct brw_stage_prog_data *)brw_prog_data,
-            .log_data = dbg,
-            .archiver = debug_archiver,
-         },
+      struct brw_compile_params params = {
+         .mem_ctx = mem_ctx,
+         .nir = nir,
+         .key = &brw_key.base,
+         .push_layout = push_layout,
+         .log_data = dbg,
+         .archiver = debug_archiver,
       };
 
-      program = iris_backend_compile(screen, mem_ctx, &params.base);
-      error = params.base.error_str;
+      bin = iris_backend_compile(screen, &params);
+      program = bin ? bin->code : NULL;
+      error = params.error_str;
       if (program) {
          iris_debug_recompile(dbg, ish, key);
-         iris_apply_brw_prog_data(shader, &brw_prog_data->base.base, ubo_ranges);
+         iris_apply_shader_bin(shader, bin, ubo_ranges);
       }
    } else {
 #ifdef INTEL_USE_ELK
@@ -2006,9 +2334,10 @@ iris_compile_vs(struct iris_screen *screen,
                          system_values, num_system_values, num_cbufs, &bt);
 
    iris_upload_shader(screen, ish, shader, NULL, uploader, IRIS_CACHE_VS,
-                      sizeof(*key), key, program);
+                      sizeof(*key), key, program, bin);
 
-   iris_disk_cache_store(screen->disk_cache, ish, shader, key, sizeof(*key));
+   iris_disk_cache_store(screen->disk_cache, ish, shader, bin,
+                         key, sizeof(*key));
 
    ralloc_free(mem_ctx);
 }
@@ -2028,7 +2357,7 @@ iris_update_compiled_vs(struct iris_context *ice)
       ice->shaders.uncompiled[MESA_SHADER_VERTEX];
 
    struct iris_vs_prog_key key = {
-      KEY_INIT(vue.base),
+      KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
       .vue.layout = vue_layout(ish->nir->info.separate_shader),
    };
    screen->vtbl.populate_vs_key(ice, &ish->nir->info, last_vue_stage(ice), &key);
@@ -2175,35 +2504,33 @@ iris_compile_tcs(struct iris_screen *screen,
 
    iris_setup_uniforms(devinfo, mem_ctx, nir, &system_values,
                        &num_system_values, &num_cbufs);
-   iris_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+   iris_setup_binding_table(screen, nir, &bt, /* num_render_targets */ 0,
                             num_system_values, num_cbufs, false);
 
    const char *error = NULL;
    const unsigned *program;
+   intel_shader_bin *bin = NULL;
    if (screen->brw) {
-      struct brw_tcs_prog_data *brw_prog_data =
-         rzalloc(mem_ctx, struct brw_tcs_prog_data);
-
       struct iris_ubo_range ubo_ranges[4] = {};
-      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &brw_prog_data->base.base);
+      struct intel_push_layout push_layout = {};
+      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &push_layout);
 
-      struct brw_compile_tcs_params params = {
-         .base = {
-            .mem_ctx = mem_ctx,
-            .nir = nir,
-            .key = &brw_key.base,
-            .prog_data = (struct brw_stage_prog_data *)brw_prog_data,
-            .log_data = dbg,
-            .archiver = debug_archiver,
-         },
+      struct brw_compile_params params = {
+         .mem_ctx = mem_ctx,
+         .nir = nir,
+         .key = &brw_key.base,
+         .push_layout = push_layout,
+         .log_data = dbg,
+         .archiver = debug_archiver,
       };
 
-      program = iris_backend_compile(screen, mem_ctx, &params.base);
-      error = params.base.error_str;
+      bin = iris_backend_compile(screen, &params);
+      program = bin ? bin->code : NULL;
+      error = params.error_str;
 
       if (program) {
          iris_debug_recompile(dbg, ish, key);
-         iris_apply_brw_prog_data(shader, &brw_prog_data->base.base, ubo_ranges);
+         iris_apply_shader_bin(shader, bin, ubo_ranges);
       }
    } else {
 #ifdef INTEL_USE_ELK
@@ -2252,10 +2579,11 @@ iris_compile_tcs(struct iris_screen *screen,
                          num_system_values, num_cbufs, &bt);
 
    iris_upload_shader(screen, ish, shader, passthrough_ht, uploader,
-                      IRIS_CACHE_TCS, sizeof(*key), key, program);
+                      IRIS_CACHE_TCS, sizeof(*key), key, program, bin);
 
    if (ish)
-      iris_disk_cache_store(screen->disk_cache, ish, shader, key, sizeof(*key));
+      iris_disk_cache_store(screen->disk_cache, ish, shader, bin,
+                            key, sizeof(*key));
 
    ralloc_free(mem_ctx);
 }
@@ -2280,6 +2608,7 @@ iris_update_compiled_tcs(struct iris_context *ice)
    struct iris_tcs_prog_key key = {
       .vue.base.program_string_id = tcs ? tcs->program_id : 0,
       .vue.layout = vue_layout(tcs ? tcs->nir->info.separate_shader : false),
+      .vue.base.use_efficient_64bit = iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr),
       ._tes_primitive_mode = tes_info->tess._primitive_mode,
       .input_vertices =
          !tcs || intel_use_tcs_multi_patch(devinfo) ? ice->state.vertices_per_patch : 0,
@@ -2376,18 +2705,17 @@ iris_compile_tes(struct iris_screen *screen,
                        &num_system_values, &num_cbufs);
 
    struct iris_binding_table bt;
-   iris_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+   iris_setup_binding_table(screen, nir, &bt, /* num_render_targets */ 0,
                             num_system_values, num_cbufs, false);
 
    const char *error;
    const unsigned *program;
+   intel_shader_bin *bin = NULL;
 
    if (screen->brw) {
-      struct brw_tes_prog_data *brw_prog_data =
-         rzalloc(mem_ctx, struct brw_tes_prog_data);
-
       struct iris_ubo_range ubo_ranges[4] = {};
-      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &brw_prog_data->base.base);
+      struct intel_push_layout push_layout = {};
+      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &push_layout);
 
       struct intel_vue_map input_vue_map;
       brw_compute_tess_vue_map(&input_vue_map, key->inputs_read,
@@ -2395,24 +2723,25 @@ iris_compile_tes(struct iris_screen *screen,
 
       struct brw_tes_prog_key brw_key = iris_to_brw_tes_key(screen, key);
 
-      struct brw_compile_tes_params params = {
-         .base = {
-            .mem_ctx = mem_ctx,
-            .nir = nir,
-            .key = &brw_key.base,
-            .prog_data = (struct brw_stage_prog_data *)brw_prog_data,
-            .log_data = dbg,
-            .archiver = debug_archiver,
+      struct brw_compile_params params = {
+         .mem_ctx = mem_ctx,
+         .nir = nir,
+         .key = &brw_key.base,
+         .push_layout = push_layout,
+         .log_data = dbg,
+         .tes = {
+            .input_vue_map = &input_vue_map,
          },
-         .input_vue_map = &input_vue_map,
+         .archiver = debug_archiver,
       };
 
-      program = iris_backend_compile(screen, mem_ctx, &params.base);
-      error = params.base.error_str;
+      bin = iris_backend_compile(screen, &params);
+      program = bin ? bin->code : NULL;
+      error = params.error_str;
 
       if (program) {
          iris_debug_recompile(dbg, ish, key);
-         iris_apply_brw_prog_data(shader, &brw_prog_data->base.base, ubo_ranges);
+         iris_apply_shader_bin(shader, bin, ubo_ranges);
       }
    } else {
 #ifdef INTEL_USE_ELK
@@ -2472,9 +2801,10 @@ iris_compile_tes(struct iris_screen *screen,
                          num_system_values, num_cbufs, &bt);
 
    iris_upload_shader(screen, ish, shader, NULL, uploader, IRIS_CACHE_TES,
-                      sizeof(*key), key, program);
+                      sizeof(*key), key, program, bin);
 
-   iris_disk_cache_store(screen->disk_cache, ish, shader, key, sizeof(*key));
+   iris_disk_cache_store(screen->disk_cache, ish, shader, bin,
+                         key, sizeof(*key));
 
    ralloc_free(mem_ctx);
 }
@@ -2494,7 +2824,7 @@ iris_update_compiled_tes(struct iris_context *ice)
       ice->shaders.uncompiled[MESA_SHADER_TESS_EVAL];
 
    struct iris_tes_prog_key key = {
-      KEY_INIT(vue.base),
+      KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
       .vue.layout = vue_layout(ish->nir->info.separate_shader),
    };
    get_unified_tess_slots(ice, &key.inputs_read, &key.patch_inputs_read);
@@ -2570,36 +2900,34 @@ iris_compile_gs(struct iris_screen *screen,
                        &num_system_values, &num_cbufs);
 
    struct iris_binding_table bt;
-   iris_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+   iris_setup_binding_table(screen, nir, &bt, /* num_render_targets */ 0,
                             num_system_values, num_cbufs, false);
 
    const char *error;
    const unsigned *program;
+   intel_shader_bin *bin = NULL;
    if (screen->brw) {
-      struct brw_gs_prog_data *brw_prog_data =
-         rzalloc(mem_ctx, struct brw_gs_prog_data);
-
       struct iris_ubo_range ubo_ranges[4] = {};
-      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &brw_prog_data->base.base);
+      struct intel_push_layout push_layout = {};
+      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &push_layout);
 
       struct brw_gs_prog_key brw_key = iris_to_brw_gs_key(screen, key);
 
-      struct brw_compile_gs_params params = {
-         .base = {
-            .mem_ctx = mem_ctx,
-            .nir = nir,
-            .key = &brw_key.base,
-            .prog_data = (struct brw_stage_prog_data *)brw_prog_data,
-            .log_data = dbg,
-            .archiver = debug_archiver,
-         },
+      struct brw_compile_params params = {
+         .mem_ctx = mem_ctx,
+         .nir = nir,
+         .key = &brw_key.base,
+         .push_layout = push_layout,
+         .log_data = dbg,
+         .archiver = debug_archiver,
       };
 
-      program = iris_backend_compile(screen, mem_ctx, &params.base);
-      error = params.base.error_str;
+      bin = iris_backend_compile(screen, &params);
+      program = bin ? bin->code : NULL;
+      error = params.error_str;
       if (program) {
          iris_debug_recompile(dbg, ish, key);
-         iris_apply_brw_prog_data(shader, &brw_prog_data->base.base, ubo_ranges);
+         iris_apply_shader_bin(shader, bin, ubo_ranges);
       }
    } else {
 #ifdef INTEL_USE_ELK
@@ -2659,9 +2987,10 @@ iris_compile_gs(struct iris_screen *screen,
                          num_system_values, num_cbufs, &bt);
 
    iris_upload_shader(screen, ish, shader, NULL, uploader, IRIS_CACHE_GS,
-                      sizeof(*key), key, program);
+                      sizeof(*key), key, program, bin);
 
-   iris_disk_cache_store(screen->disk_cache, ish, shader, key, sizeof(*key));
+   iris_disk_cache_store(screen->disk_cache, ish, shader, bin,
+                         key, sizeof(*key));
 
    ralloc_free(mem_ctx);
 }
@@ -2684,7 +3013,7 @@ iris_update_compiled_gs(struct iris_context *ice)
 
    if (ish) {
       struct iris_gs_prog_key key = {
-         KEY_INIT(vue.base),
+         KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
          .vue.layout = vue_layout(ish->nir->info.separate_shader),
       };
       screen->vtbl.populate_gs_key(ice, &ish->nir->info, last_vue_stage(ice), &key);
@@ -2726,6 +3055,24 @@ iris_force_dual_color_blend(nir_shader *nir)
       var->data.location = FRAG_RESULT_DATA0;
       var->data.index = 1;
    }
+
+   /* Update nir information. */
+   nir->info.fs.color_is_dual_source = true;
+}
+
+static nir_def *
+iris_rt_write_efficient_64bit(nir_builder *b, signed rt,
+                             struct intel_shader_info *info, void *data)
+{
+   const struct isl_device *isl_dev = data;
+   uint64_t offset = rt > 0 ? (uint32_t)(rt * isl_dev->ss.size) : 0;
+   nir_def *addr_lo = nir_iadd_imm(
+      b,
+      iris_load_eff_64bit_surfaces_base_address(b),
+      offset);
+   nir_def *reloc_high = nir_load_reloc_const_intel(b, BRW_SHADER_RELOC_DESCRIPTORS_INTERNAL_HIGH);
+
+   return nir_pack_64_2x32_split(b, addr_lo, reloc_high);
 }
 
 /**
@@ -2765,48 +3112,68 @@ iris_compile_fs(struct iris_screen *screen,
     * intrinsics to IRIS_SURFACE_GROUP_RENDER_TARGET_READ on Gfx8 for
     * non-coherent framebuffer fetches.
     */
-   elk_nir_lower_fs_outputs(nir);
+   if (!screen->brw)
+      elk_nir_lower_fs_outputs(nir);
 #endif
+
+   /* Lower non-coherent framebuffer reads to texture operations before
+    * binding-table setup.
+    * Reserve indices past the sampler views so iris_setup_binding_table() maps
+    * them to render-target-read surfaces.
+    * Coherent reads and the Elk path keep their load_output intrinsics.
+    */
+   if (screen->brw && !brw_can_coherent_fb_fetch(devinfo) &&
+       nir->info.outputs_read) {
+      struct brw_fs_prog_key brw_key = iris_to_brw_fs_key(screen, key);
+
+      brw_nir_lower_fs_outputs(nir);
+      NIR_PASS(_, nir, brw_nir_lower_fs_load_output, &brw_key,
+               IRIS_MAX_TEXTURES);
+   }
 
    int null_rts = key->nr_color_regions == 0 &&
       brw_nir_fs_needs_null_rt(devinfo, nir,
                                key->alpha_to_coverage) ? 1 : 0;
 
    struct iris_binding_table bt;
-   iris_setup_binding_table(devinfo, nir, &bt,
+   iris_setup_binding_table(screen, nir, &bt,
                             MAX2(key->nr_color_regions, null_rts),
                             num_system_values, num_cbufs, null_rts != 0);
 
    const char *error;
    const unsigned *program;
+   intel_shader_bin *bin = NULL;
 
    if (screen->brw) {
-      struct brw_fs_prog_data *brw_prog_data =
-         rzalloc(mem_ctx, struct brw_fs_prog_data);
-
       struct iris_ubo_range ubo_ranges[4] = {};
-      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &brw_prog_data->base);
+      struct intel_push_layout push_layout = {};
+      brw_apply_ubo_ranges(screen, nir, ubo_ranges, &push_layout);
 
       struct brw_fs_prog_key brw_key = iris_to_brw_fs_key(screen, key);
-      struct brw_compile_fs_params params = {
-         .base = {
-            .mem_ctx = mem_ctx,
-            .nir = nir,
-            .key = &brw_key.base,
-            .prog_data = (struct brw_stage_prog_data *)brw_prog_data,
-            .log_data = dbg,
-            .archiver = debug_archiver,
+      struct brw_compile_params params = {
+         .mem_ctx = mem_ctx,
+         .nir = nir,
+         .key = &brw_key.base,
+         .push_layout = push_layout,
+         .log_data = dbg,
+         .fs = {
+            .vue_map = vue_map,
+            .max_polygons = UCHAR_MAX,
          },
-
-         .max_polygons = UCHAR_MAX,
-         .vue_map = vue_map,
+         .archiver = debug_archiver,
       };
 
-      program = iris_backend_compile(screen, mem_ctx, &params.base);
-      error = params.base.error_str;
+      if (key->base.use_efficient_64bit) {
+         params.fs.rt_write_cb = iris_rt_write_efficient_64bit;
+         params.fs.rt_write_data = (void *)&screen->isl_dev;
+      }
+
+      bin = iris_backend_compile(screen, &params);
+      program = bin ? bin->code : NULL;
+      error = params.error_str;
       if (program) {
          iris_debug_recompile(dbg, ish, key);
-         iris_apply_brw_prog_data(shader, &brw_prog_data->base, ubo_ranges);
+         iris_apply_shader_bin(shader, bin, ubo_ranges);
       }
    } else {
 #ifdef INTEL_USE_ELK
@@ -2863,9 +3230,10 @@ iris_compile_fs(struct iris_screen *screen,
                          num_system_values, num_cbufs, &bt);
 
    iris_upload_shader(screen, ish, shader, NULL, uploader, IRIS_CACHE_FS,
-                      sizeof(*key), key, program);
+                      sizeof(*key), key, program, bin);
 
-   iris_disk_cache_store(screen->disk_cache, ish, shader, key, sizeof(*key));
+   iris_disk_cache_store(screen->disk_cache, ish, shader, bin,
+                         key, sizeof(*key));
 
    ralloc_free(mem_ctx);
 }
@@ -2884,7 +3252,7 @@ iris_update_compiled_fs(struct iris_context *ice)
       ice->shaders.uncompiled[MESA_SHADER_FRAGMENT];
    struct iris_screen *screen = (struct iris_screen *)ice->ctx.screen;
    struct iris_fs_prog_key key = {
-      KEY_INIT(base),
+      KEY_INIT(base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
       .vue_layout = vue_layout(ish->nir->info.separate_shader),
    };
    screen->vtbl.populate_fs_key(ice, &ish->nir->info, &key);
@@ -3117,44 +3485,44 @@ iris_compile_cs(struct iris_screen *screen,
                        &system_values, &num_system_values, &num_cbufs);
 
    struct iris_binding_table bt;
-   iris_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+   iris_setup_binding_table(screen, nir, &bt, /* num_render_targets */ 0,
                             num_system_values, num_cbufs, false);
 
    const char *error;
    const unsigned *program;
+   intel_shader_bin *bin = NULL;
 
    if (screen->brw) {
       struct brw_cs_prog_key brw_key = iris_to_brw_cs_key(screen, key);
 
-      struct brw_cs_prog_data *brw_prog_data =
-         rzalloc(mem_ctx, struct brw_cs_prog_data);
-
+      struct intel_push_layout push_layout = {};
+      struct brw_cs_push_const_info cs_push = {};
       bool subgroup_id_lowered = false;
       NIR_PASS(subgroup_id_lowered, nir, brw_nir_lower_cs_subgroup_id, devinfo, 0);
       if (subgroup_id_lowered) {
-         brw_prog_data->base.push_sizes[0] = 4;
-         brw_cs_fill_push_const_info(devinfo, brw_prog_data, 0);
-         brw_prog_data->base.push_sizes[0] = align(4, REG_SIZE);
+         push_layout.push_sizes[0] = 4;
+         brw_cs_fill_push_const_info(devinfo, &push_layout, 0, &cs_push);
+         push_layout.push_sizes[0] = align(4, REG_SIZE);
       } else {
-         brw_cs_fill_push_const_info(devinfo, brw_prog_data, -1);
+         brw_cs_fill_push_const_info(devinfo, &push_layout, -1, &cs_push);
       }
 
-      struct brw_compile_cs_params params = {
-         .base = {
-            .mem_ctx = mem_ctx,
-            .nir = nir,
-            .key = &brw_key.base,
-            .prog_data = (struct brw_stage_prog_data *)brw_prog_data,
-            .log_data = dbg,
-            .archiver = debug_archiver,
-         },
+      struct brw_compile_params params = {
+         .mem_ctx = mem_ctx,
+         .nir = nir,
+         .key = &brw_key.base,
+         .push_layout = push_layout,
+         .log_data = dbg,
+         .cs.push = cs_push,
+         .archiver = debug_archiver,
       };
 
-      program = iris_backend_compile(screen, mem_ctx, &params.base);
-      error = params.base.error_str;
+      bin = iris_backend_compile(screen, &params);
+      program = bin ? bin->code : NULL;
+      error = params.error_str;
       if (program) {
          iris_debug_recompile(dbg, ish, key);
-         iris_apply_brw_prog_data(shader, &brw_prog_data->base, NULL);
+         iris_apply_shader_bin(shader, bin, NULL);
       }
    } else {
 #ifdef INTEL_USE_ELK
@@ -3188,6 +3556,7 @@ iris_compile_cs(struct iris_screen *screen,
 
    if (program == NULL) {
       dbg_printf("Failed to compile compute shader: %s\n", error);
+      ralloc_free(mem_ctx);
 
       shader->compilation_failed = true;
       util_queue_fence_signal(&shader->ready);
@@ -3202,9 +3571,10 @@ iris_compile_cs(struct iris_screen *screen,
                          &bt);
 
    iris_upload_shader(screen, ish, shader, NULL, uploader, IRIS_CACHE_CS,
-                      sizeof(*key), key, program);
+                      sizeof(*key), key, program, bin);
 
-   iris_disk_cache_store(screen->disk_cache, ish, shader, key, sizeof(*key));
+   iris_disk_cache_store(screen->disk_cache, ish, shader, bin,
+                         key, sizeof(*key));
 
    ralloc_free(mem_ctx);
 }
@@ -3217,7 +3587,9 @@ iris_update_compiled_cs(struct iris_context *ice)
    struct iris_uncompiled_shader *ish =
       ice->shaders.uncompiled[MESA_SHADER_COMPUTE];
    struct iris_screen *screen = (struct iris_screen *)ice->ctx.screen;
-   struct iris_cs_prog_key key = { KEY_INIT(base) };
+   struct iris_cs_prog_key key = {
+      KEY_INIT(base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
+   };
    screen->vtbl.populate_cs_key(ice, &key);
 
    struct iris_compiled_shader *old = ice->shaders.prog[IRIS_CACHE_CS];
@@ -3269,10 +3641,106 @@ iris_fill_cs_push_const_buffer(struct iris_screen *screen,
       dst[8 * t] = t;
 }
 
+static struct iris_scratch_buffer *
+iris_scratch_buffer_create(struct iris_screen *screen,
+                           unsigned per_thread_scratch)
+{
+   const struct intel_device_info *devinfo = screen->devinfo;
+
+   assert(per_thread_scratch > 0);
+   struct iris_scratch_buffer *buf = malloc(sizeof(struct iris_scratch_buffer));
+   if (!buf)
+      return NULL;
+
+   pipe_reference_init(&buf->ref, 1);
+   buf->per_thread_scratch = per_thread_scratch;
+
+   uint32_t size = per_thread_scratch * devinfo->max_scratch_ids[MESA_SHADER_COMPUTE];
+   buf->bo = iris_bo_alloc(screen->bufmgr, "scratch", size, 1024,
+                           IRIS_MEMZONE_OTHER, BO_ALLOC_PLAIN);
+   if (!buf->bo) {
+      free(buf);
+      return NULL;
+   }
+
+   buf->surf_bo = iris_bo_alloc(screen->bufmgr, "scratch surface state",
+                                screen->isl_dev.ss.size, 64,
+                                IRIS_MEMZONE_SURFACE, BO_ALLOC_CPU_VISIBLE);
+   if (!buf->surf_bo) {
+      iris_bo_unreference(buf->bo);
+      free(buf);
+      return NULL;
+   }
+
+   void *map = iris_bo_map(NULL, buf->surf_bo, MAP_WRITE);
+   isl_buffer_fill_state(&screen->isl_dev, map,
+                         .address = buf->bo->address,
+                         .size_B = buf->bo->size,
+                         .format = ISL_FORMAT_RAW,
+                         .swizzle = ISL_SWIZZLE_IDENTITY,
+                         .usage = 0,
+                         .mocs = iris_mocs(buf->bo, &screen->isl_dev, 0),
+                         .stride_B = per_thread_scratch,
+                         .is_scratch = true);
+   iris_bo_unmap(buf->surf_bo);
+
+   return buf;
+}
+
+void
+iris_scratch_buffer_reference(struct iris_scratch_buffer **dst,
+                              struct iris_scratch_buffer *src)
+{
+   struct iris_scratch_buffer *old_dst = *dst;
+
+   if (pipe_reference(old_dst ? &old_dst->ref : NULL, src ? &src->ref : NULL)) {
+      iris_bo_unreference(old_dst->bo);
+      iris_bo_unreference(old_dst->surf_bo);
+      free(old_dst);
+   }
+
+   *dst = src;
+}
+
+/**
+ * Get a reference to the screen's shared scratch buffer for efficient
+ * 64-bit addressing mode, the caller owns and must eventually release
+ * with iris_scratch_buffer_reference(&ptr, NULL).
+ */
+struct iris_scratch_buffer *
+iris_get_shared_scratch_buffer(struct iris_screen *screen,
+                               unsigned per_thread_scratch)
+{
+   assert(iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr));
+   simple_mtx_lock(&screen->scratch_buffer_mutex);
+
+   struct iris_scratch_buffer *cur = screen->scratch_buffer;
+
+   per_thread_scratch = align(per_thread_scratch, 64);
+   if (!cur || cur->per_thread_scratch < per_thread_scratch) {
+      /* It has an initial reference count of 1 that iris_screen owns. */
+      struct iris_scratch_buffer *new = iris_scratch_buffer_create(screen, per_thread_scratch);
+
+      /* Update screen->scratch_buffer, descrese reference(iris_screen reference)
+       * of the old iris_scratch_buffer if any, increase reference of the new
+       * one for caller.
+       */
+      iris_scratch_buffer_reference(&screen->scratch_buffer, new);
+   } else {
+      struct iris_scratch_buffer *tmp = NULL;
+      /* Increase reference for caller, decreased in iris_delete_shader_variant() */
+      iris_scratch_buffer_reference(&tmp, screen->scratch_buffer);
+   }
+
+   simple_mtx_unlock(&screen->scratch_buffer_mutex);
+
+   return screen->scratch_buffer;
+}
+
 /**
  * Allocate scratch BOs as needed for the given per-thread size and stage.
  */
-struct iris_bo *
+static struct iris_bo *
 iris_get_scratch_space(struct iris_context *ice,
                        unsigned per_thread_scratch,
                        mesa_shader_stage stage)
@@ -3305,7 +3773,7 @@ iris_get_scratch_space(struct iris_context *ice,
    return *bop;
 }
 
-const struct iris_state_ref *
+static const struct iris_state_ref *
 iris_get_scratch_surf(struct iris_context *ice,
                       unsigned per_thread_scratch)
 {
@@ -3340,6 +3808,51 @@ iris_get_scratch_surf(struct iris_context *ice,
                          .is_scratch = true);
 
    return ref;
+}
+
+uint32_t
+iris_pin_scratch_space(struct iris_context *ice,
+                       struct iris_batch *batch,
+                       const struct iris_compiled_shader *shader)
+{
+   struct iris_screen *screen = (struct iris_screen *)ice->ctx.screen;
+   uint32_t scratch_addr = 0;
+
+   if (iris_bufmgr_is_eff_64bit_enabled(batch->screen->bufmgr)) {
+      /* The scratch surface address was already baked into the shader's
+       * instructions at compile time (see iris_upload_shader()).
+       * We just need to keep the buffer resident for this batch.
+       */
+      if (shader->scratch_buffer) {
+         iris_use_pinned_bo(batch, shader->scratch_buffer->bo,
+                            true, IRIS_DOMAIN_NONE);
+         iris_use_pinned_bo(batch, shader->scratch_buffer->surf_bo,
+                            false, IRIS_DOMAIN_NONE);
+      }
+
+      return 0;
+   }
+
+   if (shader->total_scratch > 0) {
+      struct iris_bo *scratch_bo =
+         iris_get_scratch_space(ice, shader->total_scratch, shader->stage);
+      iris_use_pinned_bo(batch, scratch_bo, true, IRIS_DOMAIN_NONE);
+
+      if (screen->devinfo->verx10 >= 125) {
+         const struct iris_state_ref *ref =
+            iris_get_scratch_surf(ice, shader->total_scratch);
+         iris_use_pinned_bo(batch, iris_resource_bo(ref->res),
+                            false, IRIS_DOMAIN_NONE);
+         scratch_addr = ref->offset +
+                        iris_resource_bo(ref->res)->address -
+                        IRIS_MEMZONE_SCRATCH_START;
+         assert(util_is_aligned(scratch_addr, 64) && scratch_addr < (1 << 26));
+      } else {
+         scratch_addr = scratch_bo->address;
+      }
+   }
+
+   return scratch_addr;
 }
 
 /* ------------------------------------------------------------------- */
@@ -3428,7 +3941,9 @@ iris_create_compute_state(struct pipe_context *ctx,
    // XXX: disallow more than 64KB of shared variables
 
    if (screen->precompile) {
-      struct iris_cs_prog_key key = { KEY_INIT(base) };
+      struct iris_cs_prog_key key = {
+         KEY_INIT(base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
+      };
 
       struct iris_compiled_shader *shader =
          iris_create_shader_variant(screen, NULL, MESA_SHADER_COMPUTE,
@@ -3474,7 +3989,9 @@ iris_get_compute_state_subgroup_size(struct pipe_context *ctx, void *state,
    struct u_upload_mgr *uploader = ice->shaders.uploader_driver;
    struct iris_uncompiled_shader *ish = state;
 
-   struct iris_cs_prog_key key = { KEY_INIT(base) };
+   struct iris_cs_prog_key key = {
+      KEY_INIT(base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
+   };
    screen->vtbl.populate_cs_key(ice, &key);
 
    bool added;
@@ -3554,15 +4071,14 @@ iris_create_shader_state(struct pipe_context *ctx,
          ish->nos |= (1ull << IRIS_NOS_RASTERIZER);
 
       key.vs = (struct iris_vs_prog_key) {
-         KEY_INIT(vue.base),
-         .vue.layout = vue_layout(ish->nir->info.separate_shader),
+         KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
       };
       key_size = sizeof(key.vs);
       break;
 
    case MESA_SHADER_TESS_CTRL: {
       key.tcs = (struct iris_tcs_prog_key) {
-         KEY_INIT(vue.base),
+         KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
          .vue.layout = vue_layout(ish->nir->info.separate_shader),
          // XXX: make sure the linker fills this out from the TES...
          ._tes_primitive_mode =
@@ -3590,7 +4106,7 @@ iris_create_shader_state(struct pipe_context *ctx,
          ish->nos |= (1ull << IRIS_NOS_RASTERIZER);
 
       key.tes = (struct iris_tes_prog_key) {
-         KEY_INIT(vue.base),
+         KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
          .vue.layout = vue_layout(ish->nir->info.separate_shader),
          // XXX: not ideal, need TCS output/TES input unification
          .inputs_read = info->inputs_read,
@@ -3604,7 +4120,7 @@ iris_create_shader_state(struct pipe_context *ctx,
       ish->nos |= (1ull << IRIS_NOS_RASTERIZER);
 
       key.gs = (struct iris_gs_prog_key) {
-         KEY_INIT(vue.base),
+         KEY_INIT(vue.base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
          .vue.layout = vue_layout(ish->nir->info.separate_shader),
       };
       key_size = sizeof(key.gs);
@@ -3638,7 +4154,7 @@ iris_create_shader_state(struct pipe_context *ctx,
          util_bitcount64(info->inputs_read & BRW_FS_VARYING_INPUT_MASK) <= 16;
 
       key.fs = (struct iris_fs_prog_key) {
-         KEY_INIT(base),
+         KEY_INIT(base, iris_bufmgr_is_eff_64bit_enabled(screen->bufmgr)),
          .vue_layout = vue_layout(ish->nir->info.separate_shader),
          .nr_color_regions = util_bitcount(color_outputs) ?: dual_color,
          .coherent_fb_fetch = devinfo->ver >= 9 && devinfo->ver < 20,
@@ -3931,8 +4447,7 @@ iris_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
                                      unsigned max_threads)
 {
    struct iris_screen *screen = (struct iris_screen *) pscreen;
-   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads,
-                                 false);
+   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads);
 }
 
 static bool
@@ -4002,19 +4517,18 @@ iris_get_cs_dispatch_info(const struct intel_device_info *devinfo,
                           const struct iris_compiled_shader *shader,
                           const uint32_t block[3])
 {
-   if (shader->brw_prog_data) {
-      return brw_cs_get_dispatch_info(devinfo,
-                                      brw_cs_prog_data(shader->brw_prog_data),
-                                      block);
-   } else {
+   if (shader->elk_prog_data) {
 #ifdef INTEL_USE_ELK
-      assert(shader->elk_prog_data);
       return elk_cs_get_dispatch_info(devinfo,
                                       elk_cs_prog_data(shader->elk_prog_data),
                                       block);
 #else
       UNREACHABLE("no elk support");
 #endif
+   } else {
+      return brw_cs_get_dispatch_info(devinfo,
+                                      &shader->info,
+                                      block);
    }
 }
 
@@ -4022,17 +4536,15 @@ unsigned
 iris_cs_push_const_total_size(const struct iris_compiled_shader *shader,
                               unsigned threads)
 {
-   if (shader->brw_prog_data) {
-      return brw_cs_push_const_total_size(brw_cs_prog_data(shader->brw_prog_data),
-                                          threads);
-   } else {
+   if (shader->elk_prog_data) {
 #ifdef INTEL_USE_ELK
-      assert(shader->elk_prog_data);
       return elk_cs_push_const_total_size(elk_cs_prog_data(shader->elk_prog_data),
                                           threads);
 #else
       UNREACHABLE("no elk support");
 #endif
+   } else {
+      return brw_cs_push_const_total_size(&shader->info, threads);
    }
 }
 
@@ -4040,16 +4552,15 @@ uint32_t
 iris_fs_barycentric_modes(const struct iris_compiled_shader *shader,
                           enum intel_fs_config pushed_fs_config)
 {
-   if (shader->brw_prog_data) {
-      return brw_fs_prog_data(shader->brw_prog_data)->barycentric_interp_modes;
-   } else {
+   if (shader->elk_prog_data) {
 #ifdef INTEL_USE_ELK
-      assert(shader->elk_prog_data);
       return elk_fs_prog_data_barycentric_modes(elk_fs_prog_data(shader->elk_prog_data),
                                                 pushed_fs_config);
 #else
       UNREACHABLE("no elk support");
 #endif
+   } else {
+      return shader->info.fs.barycentric_interp_modes;
    }
 }
 

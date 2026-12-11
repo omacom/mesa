@@ -1292,18 +1292,25 @@ enum gl_access_qualifier
    ACCESS_ESTREAM_PAN = (1 << 22),
 
    /**
+    * Whether a load has been speculated. This means the load may be
+    * out-of-bounds, even if the application has not enabled robustness
+    * features.
+    */
+   ACCESS_IS_SPECULATED = (1 << 23),
+
+   /**
     * The Asahi backend lowered an imageBuffer operation to a 2D image while
     * retaining the buffer-view descriptor ABI.  Keep this distinction until
     * native descriptor routing is selected; Gen9's direct state-0 image path
     * is valid for image views but not for linear buffer-view descriptors.
     */
-   ACCESS_BUFFER_AGX = (1 << 23),
+   ACCESS_BUFFER_AGX = (1 << 24),
 
    /**
     * On Asahi, this load reads a valid buffer descriptor: its vec4 is the
     * address and the bound size in bytes, whatever path the program takes.
     */
-   ACCESS_BUFFER_DESCRIPTOR_AGX = (1 << 24),
+   ACCESS_BUFFER_DESCRIPTOR_AGX = (1 << 25),
 
    /**
     * On Asahi, this load reads a buffer binding descriptor (address low,
@@ -1312,7 +1319,7 @@ enum gl_access_qualifier
     * or dynamically indexed, so this identifies the descriptor's origin only
     * when an access through it executes (never that speculation is safe).
     */
-   ACCESS_BUFFER_BINDING_AGX = (1 << 25),
+   ACCESS_BUFFER_BINDING_AGX = (1 << 26),
 };
 
 enum gl_tess_spacing

@@ -601,6 +601,20 @@ check_m5_direct_refit_batches(void)
    assert(direct[HK_M5_DIRECT_REFIT_GENERIC].count == 5);
    for (unsigned i = 0; i < 5; ++i)
       assert(grouped[HK_M5_DIRECT_REFIT_GENERIC][i] == i + 3);
+
+   /* Indirect triangle updates must bypass direct refit and stay in the
+    * retained-plan batched fallback so leaf.h reads GPU indirect ranges. */
+   states[0].indirect_addr = 0x4000;
+   states[0].indirect_stride = sizeof(VkAccelerationStructureBuildRangeInfoKHR);
+   for (unsigned i = 0; i < N; ++i)
+      order[i] = i;
+   for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
+      direct[mode].count = 0;
+   bottom = N - 1;
+   assert(hk_m5_partition_updates(states, order, N, &bottom, direct) == 3);
+   assert(bottom == 2 && order[0] == 0 && order[1] == 8 && order[2] == 9);
+   assert(direct[HK_M5_DIRECT_REFIT_F32].count == 1 &&
+          grouped[HK_M5_DIRECT_REFIT_F32][0] == 1);
 }
 
 int

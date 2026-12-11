@@ -25,6 +25,10 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+
+#include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -34,16 +38,22 @@
 #include <stdarg.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
 
+#include "c11/threads.h"
 #include "util/detect_os.h"
 #include "util/disk_cache_os.h"
 #include "util/disk_cache.h"
+#include "util/hash_table.h"
+#include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 
 #ifdef FOZ_DB_UTIL_DYNAMIC_LIST
 #include <sys/inotify.h>
@@ -1521,3 +1531,611 @@ TEST_F(Cache, DeleteOldCache)
    rmdir(dir_name);
 #endif
 }
+
+#ifdef ENABLE_SHADER_CACHE
+struct in_flight_blocker {
+   mtx_t lock;
+   cnd_t entered_cnd;
+   cnd_t release_cnd;
+   unsigned entered;
+   bool release;
+};
+
+static void
+in_flight_blocker_execute(void *job, void *gdata, int thread_index)
+{
+   struct in_flight_blocker *b = (struct in_flight_blocker *)job;
+
+   mtx_lock(&b->lock);
+   b->entered++;
+   cnd_signal(&b->entered_cnd);
+   while (!b->release)
+      cnd_wait(&b->release_cnd, &b->lock);
+   mtx_unlock(&b->lock);
+}
+
+static uint32_t
+in_flight_entry_count(struct disk_cache *cache)
+{
+   uint32_t count = 0;
+
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (cache->in_flight_table)
+      count = _mesa_hash_table_num_entries(cache->in_flight_table);
+   simple_mtx_unlock(&cache->in_flight_lock);
+
+   return count;
+}
+#endif
+
+TEST_F(Cache, InFlightPutAndGet)
+{
+#ifndef ENABLE_SHADER_CACHE
+   GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
+#elif DETECT_OS_ANDROID
+   GTEST_SKIP() << "Android uses blob callbacks instead of disk files.";
+#else
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "false", true);
+   os_set_option("MESA_DISK_CACHE_DATABASE", "false", true);
+   os_set_option("MESA_DISK_CACHE_MULTI_FILE", "true", true);
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1M", true);
+   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP "/in-flight", true);
+
+   struct disk_cache *cache = disk_cache_create("in_flight_test", "make_check", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_EQ(cache->type, DISK_CACHE_MULTI_FILE);
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+
+   /* Park all queue worker threads so subsequent puts stay in flight until we
+    * release them, proving disk_cache_get() serves them before the files exist. */
+   util_queue_adjust_num_threads(&cache->cache_queue,
+                                 cache->cache_queue.max_threads);
+   const unsigned nthreads = cache->cache_queue.num_threads;
+   ASSERT_GT(nthreads, 0u);
+
+   struct InFlightBlockerGuard {
+      struct in_flight_blocker blocker = {};
+      struct util_queue_fence *fences = nullptr;
+      unsigned nthreads = 0;
+      bool released = false;
+
+      InFlightBlockerGuard(struct util_queue *q, unsigned n) : nthreads(n) {
+         mtx_init(&blocker.lock, mtx_plain);
+         cnd_init(&blocker.entered_cnd);
+         cnd_init(&blocker.release_cnd);
+         fences = (struct util_queue_fence *)calloc(n, sizeof(*fences));
+         if (fences) {
+            for (unsigned i = 0; i < n; i++) {
+               util_queue_fence_init(&fences[i]);
+               util_queue_add_job(q, &blocker, &fences[i],
+                                  in_flight_blocker_execute, NULL, 0);
+            }
+            mtx_lock(&blocker.lock);
+            while (blocker.entered < n)
+               cnd_wait(&blocker.entered_cnd, &blocker.lock);
+            mtx_unlock(&blocker.lock);
+         }
+      }
+
+      void release() {
+         if (released)
+            return;
+         released = true;
+         if (fences) {
+            mtx_lock(&blocker.lock);
+            blocker.release = true;
+            cnd_broadcast(&blocker.release_cnd);
+            mtx_unlock(&blocker.lock);
+            for (unsigned i = 0; i < nthreads; i++) {
+               util_queue_fence_wait(&fences[i]);
+               util_queue_fence_destroy(&fences[i]);
+            }
+            free(fences);
+            fences = nullptr;
+         }
+         cnd_destroy(&blocker.release_cnd);
+         cnd_destroy(&blocker.entered_cnd);
+         mtx_destroy(&blocker.lock);
+      }
+
+      ~InFlightBlockerGuard() { release(); }
+   };
+
+   const char blob1[] = "in-flight put payload one";
+   const char blob2[] = "in-flight nocopy payload two";
+   const char blob3_v1[] = "in-flight overwrite version one";
+   const char blob3_v2[] = "in-flight overwrite version two (newer)";
+   const char blob4[] = "in-flight removed payload";
+   uint8_t key1[BLAKE3_KEY_LEN];
+   uint8_t key2[BLAKE3_KEY_LEN];
+   uint8_t key3[BLAKE3_KEY_LEN];
+   uint8_t key4[BLAKE3_KEY_LEN];
+   disk_cache_compute_key(cache, blob1, sizeof(blob1), key1);
+   disk_cache_compute_key(cache, blob2, sizeof(blob2), key2);
+   disk_cache_compute_key(cache, blob3_v1, sizeof(blob3_v1), key3);
+   disk_cache_compute_key(cache, blob4, sizeof(blob4), key4);
+
+   char *filename1 = disk_cache_get_cache_filename(cache, key1);
+   char *filename2 = disk_cache_get_cache_filename(cache, key2);
+   ASSERT_NE(filename1, nullptr);
+   ASSERT_NE(filename2, nullptr);
+
+   struct stat st;
+   size_t size = 0;
+   char *result = nullptr;
+   {
+      InFlightBlockerGuard guard(&cache->cache_queue, nthreads);
+      ASSERT_NE(guard.fences, nullptr);
+
+      /* 1. disk_cache_put() followed by immediate disk_cache_get() before write. */
+      disk_cache_put(cache, key1, blob1, sizeof(blob1), NULL);
+      EXPECT_NE(stat(filename1, &st), 0) << "file should not exist before worker runs";
+
+      size = 0;
+      result = (char *)disk_cache_get(cache, key1, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, sizeof(blob1));
+      EXPECT_STREQ(result, blob1);
+      free(result);
+
+      /* 2. disk_cache_put_nocopy() followed by immediate disk_cache_get(). */
+      char *nocopy_buf = (char *)malloc(sizeof(blob2));
+      ASSERT_NE(nocopy_buf, nullptr);
+      memcpy(nocopy_buf, blob2, sizeof(blob2));
+      disk_cache_put_nocopy(cache, key2, nocopy_buf, sizeof(blob2), NULL);
+      EXPECT_NE(stat(filename2, &st), 0) << "file should not exist before worker runs";
+
+      size = 0;
+      result = (char *)disk_cache_get(cache, key2, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, sizeof(blob2));
+      EXPECT_STREQ(result, blob2);
+      free(result);
+
+      /* 3. Overwriting an in-flight key returns the latest put's data. */
+      disk_cache_put(cache, key3, blob3_v1, sizeof(blob3_v1), NULL);
+      disk_cache_put(cache, key3, blob3_v2, sizeof(blob3_v2), NULL);
+      size = 0;
+      result = (char *)disk_cache_get(cache, key3, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, sizeof(blob3_v2));
+      EXPECT_STREQ(result, blob3_v2);
+      free(result);
+
+      /* 4. disk_cache_remove() drops an in-flight entry and cancels its write. */
+      disk_cache_put(cache, key4, blob4, sizeof(blob4), NULL);
+      EXPECT_EQ(in_flight_entry_count(cache), 4u);
+      disk_cache_remove(cache, key4);
+      EXPECT_EQ(in_flight_entry_count(cache), 3u);
+      size = 0;
+      result = (char *)disk_cache_get(cache, key4, &size);
+      EXPECT_EQ(result, nullptr);
+      EXPECT_EQ(size, 0u);
+   }
+
+   disk_cache_wait_for_idle(cache);
+
+   /* Once the async put jobs finish, all in-flight entries must be gone. */
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+   EXPECT_EQ(stat(filename1, &st), 0) << "file1 should exist on disk after idle";
+   EXPECT_EQ(stat(filename2, &st), 0) << "file2 should exist on disk after idle";
+
+   /* Removed in-flight entry must not be written to disk after unblocking. */
+   size = 0;
+   result = (char *)disk_cache_get(cache, key4, &size);
+   EXPECT_EQ(result, nullptr);
+   EXPECT_EQ(size, 0u);
+
+   /* Superseded in-flight entry must not overwrite the newer payload on disk. */
+   size = 0;
+   result = (char *)disk_cache_get(cache, key3, &size);
+   ASSERT_NE(result, nullptr);
+   EXPECT_EQ(size, sizeof(blob3_v2));
+   EXPECT_STREQ(result, blob3_v2);
+   free(result);
+
+   /* Disk hits must succeed and must NOT repopulate the in-flight table. */
+   size = 0;
+   result = (char *)disk_cache_get(cache, key1, &size);
+   ASSERT_NE(result, nullptr);
+   EXPECT_EQ(size, sizeof(blob1));
+   EXPECT_STREQ(result, blob1);
+   free(result);
+
+   size = 0;
+   result = (char *)disk_cache_get(cache, key2, &size);
+   ASSERT_NE(result, nullptr);
+   EXPECT_EQ(size, sizeof(blob2));
+   EXPECT_STREQ(result, blob2);
+   free(result);
+
+   EXPECT_EQ(in_flight_entry_count(cache), 0u)
+      << "disk hits must not populate in-flight table";
+
+   /* Removing the on-disk file directly must cause a miss, proving no copy
+    * lingered in memory after job completion. */
+   EXPECT_EQ(unlink(filename1), 0);
+   size = 0;
+   result = (char *)disk_cache_get(cache, key1, &size);
+   EXPECT_EQ(result, nullptr);
+   EXPECT_EQ(size, 0u);
+
+   /* Exercise concurrent puts, nocopy puts, gets, and removes with live workers. */
+   for (unsigned i = 0; i < 64; i++) {
+      char payload[64];
+      int len = snprintf(payload, sizeof(payload), "concurrent-item-%u", i);
+      ASSERT_GT(len, 0);
+      uint8_t k[BLAKE3_KEY_LEN];
+      disk_cache_compute_key(cache, payload, (size_t)len + 1, k);
+      if (i % 2 == 0) {
+         disk_cache_put(cache, k, payload, (size_t)len + 1, NULL);
+      } else {
+         char *copy = (char *)malloc((size_t)len + 1);
+         ASSERT_NE(copy, nullptr);
+         memcpy(copy, payload, (size_t)len + 1);
+         disk_cache_put_nocopy(cache, k, copy, (size_t)len + 1, NULL);
+      }
+      size = 0;
+      result = (char *)disk_cache_get(cache, k, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, (size_t)len + 1);
+      EXPECT_STREQ(result, payload);
+      free(result);
+      if (i % 4 == 3)
+         disk_cache_remove(cache, k);
+   }
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+
+   free(filename1);
+   free(filename2);
+   disk_cache_destroy(cache);
+
+   os_unset_option("MESA_SHADER_CACHE_DIR");
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+   os_unset_option("MESA_DISK_CACHE_MULTI_FILE");
+   os_unset_option("MESA_DISK_CACHE_DATABASE");
+   os_unset_option("MESA_DISK_CACHE_SINGLE_FILE");
+   os_unset_option("MESA_SHADER_CACHE_DISABLE");
+
+   int err = rmrf_local(CACHE_TEST_TMP);
+   EXPECT_EQ(err, 0) << "Removing " CACHE_TEST_TMP;
+#endif
+}
+
+class CacheMultiFile : public Cache {
+protected:
+   struct disk_cache *cache = NULL;
+
+   void SetUp() override {
+#if !defined(ENABLE_SHADER_CACHE)
+      GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
+#elif DETECT_OS_ANDROID
+      GTEST_SKIP() << "Android does not write cache files to disk.";
+#else
+#ifdef SHADER_CACHE_DISABLE_BY_DEFAULT
+      os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+#endif /* SHADER_CACHE_DISABLE_BY_DEFAULT */
+      os_set_option("MESA_DISK_CACHE_MULTI_FILE", "true", true);
+      os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP "/multi-file", true);
+      os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1M", true);
+      open_cache();
+#endif
+   }
+
+   void TearDown() override {
+#if defined(ENABLE_SHADER_CACHE) && !DETECT_OS_ANDROID
+      close_cache();
+      os_set_option("MESA_DISK_CACHE_MULTI_FILE", "false", true);
+      os_unset_option("MESA_SHADER_CACHE_DIR");
+      os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+      rmrf_local(CACHE_TEST_TMP);
+#endif
+   }
+
+#if defined(ENABLE_SHADER_CACHE) && !DETECT_OS_ANDROID
+   void open_cache() {
+      cache = disk_cache_create("test", "make_check", 0);
+      ASSERT_NE(cache, nullptr);
+      ASSERT_EQ(cache->type, DISK_CACHE_MULTI_FILE);
+   }
+
+   void close_cache() {
+      if (cache)
+         disk_cache_destroy(cache);
+      cache = NULL;
+   }
+
+   uint64_t counter() {
+      return p_atomic_read(&cache->size->value);
+   }
+
+   void set_counter(uint64_t value) {
+      p_atomic_set(&cache->size->value, value);
+   }
+
+   void put(unsigned seed, size_t size, cache_key key) {
+      uint8_t *data = (uint8_t *) malloc(size);
+      uint32_t state = seed * 2654435761u + 1;
+      for (size_t i = 0; i < size; i++) {
+         state = state * 1664525u + 1013904223u;
+         data[i] = state >> 24;
+      }
+      disk_cache_compute_key(cache, data, size, key);
+      disk_cache_put(cache, key, data, size, NULL);
+      disk_cache_wait_for_idle(cache);
+      free(data);
+   }
+
+   std::string item_dir(const cache_key key) {
+      char *filename = disk_cache_get_cache_filename(cache, key);
+      std::string dir(filename);
+      free(filename);
+      return dir.substr(0, dir.rfind('/'));
+   }
+
+   uint64_t size_on_disk() {
+      uint64_t total = 0;
+      for (unsigned i = 0; i < 256; i++) {
+         char *dir_path = ralloc_asprintf(mem_ctx, "%s/%02x", cache->path, i);
+         DIR *dir = opendir(dir_path);
+         if (!dir)
+            continue;
+         struct dirent *ent;
+         while ((ent = readdir(dir)) != NULL) {
+            size_t len = strlen(ent->d_name);
+            if (len >= 4 && !strcmp(&ent->d_name[len - 4], ".tmp"))
+               continue;
+            char *path = ralloc_asprintf(mem_ctx, "%s/%s", dir_path, ent->d_name);
+            struct stat sb;
+            if (lstat(path, &sb) == 0 && S_ISREG(sb.st_mode))
+               total += (uint64_t) sb.st_blocks * 512;
+         }
+         closedir(dir);
+      }
+      return total;
+   }
+
+   void write_counter_to_index(const std::string &cache_path, uint64_t value) {
+      std::string index = cache_path + "/index";
+      int fd = open(index.c_str(), O_WRONLY);
+      ASSERT_NE(fd, -1);
+      ASSERT_EQ(pwrite(fd, &value, sizeof(value), 0), (ssize_t) sizeof(value));
+      close(fd);
+   }
+
+   void reopen_with_counter(uint64_t value) {
+      std::string cache_path(cache->path);
+      close_cache();
+      write_counter_to_index(cache_path, value);
+      open_cache();
+   }
+
+   static void create_file(const std::string &path, time_t mtime) {
+      static const char data[4096] = { 1 };
+      int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      ASSERT_NE(fd, -1);
+      ASSERT_EQ(write(fd, data, sizeof(data)), (ssize_t) sizeof(data));
+      close(fd);
+      struct utimbuf times = { mtime, mtime };
+      ASSERT_EQ(utime(path.c_str(), &times), 0);
+   }
+
+   static bool is_readable_memory(const void *ptr) {
+      int fds[2];
+      if (pipe(fds) != 0)
+         return false;
+      ssize_t ret = write(fds[1], ptr, 1);
+      close(fds[0]);
+      close(fds[1]);
+      return ret == 1;
+   }
+#endif
+};
+
+#if defined(ENABLE_SHADER_CACHE) && !DETECT_OS_ANDROID
+
+#define IMPOSSIBLE_UNALIGNED_SIZE UINT64_C(0xefffffbd7fa092)
+#define IMPOSSIBLE_HUGE_SIZE (UINT64_MAX & ~UINT64_C(511))
+
+TEST_F(CacheMultiFile, SizeIsValid)
+{
+   set_counter(0);
+   EXPECT_TRUE(disk_cache_size_is_valid(cache));
+
+   set_counter(512);
+   EXPECT_TRUE(disk_cache_size_is_valid(cache));
+
+   set_counter(513);
+   EXPECT_FALSE(disk_cache_size_is_valid(cache));
+
+   set_counter(IMPOSSIBLE_UNALIGNED_SIZE);
+   EXPECT_FALSE(disk_cache_size_is_valid(cache));
+
+   set_counter(IMPOSSIBLE_HUGE_SIZE);
+   EXPECT_FALSE(disk_cache_size_is_valid(cache));
+
+   set_counter(0);
+}
+
+TEST_F(CacheMultiFile, RecomputeUnalignedSizeOnOpen)
+{
+   cache_key keys[3];
+   put(1, 100, keys[0]);
+   put(2, 5000, keys[1]);
+   put(3, 20000, keys[2]);
+
+   const uint64_t expected = size_on_disk();
+   ASSERT_GT(expected, 0u);
+   EXPECT_EQ(counter(), expected);
+
+   reopen_with_counter(IMPOSSIBLE_UNALIGNED_SIZE);
+
+   EXPECT_EQ(counter(), expected);
+   for (unsigned i = 0; i < ARRAY_SIZE(keys); i++)
+      EXPECT_TRUE(does_cache_contain(cache, keys[i]));
+}
+
+TEST_F(CacheMultiFile, RecomputeHugeSizeOnOpen)
+{
+   cache_key keys[2];
+   put(1, 3000, keys[0]);
+   put(2, 9000, keys[1]);
+
+   const uint64_t expected = size_on_disk();
+   ASSERT_GT(expected, 0u);
+
+   reopen_with_counter(IMPOSSIBLE_HUGE_SIZE);
+
+   EXPECT_EQ(counter(), expected);
+   for (unsigned i = 0; i < ARRAY_SIZE(keys); i++)
+      EXPECT_TRUE(does_cache_contain(cache, keys[i]));
+}
+
+TEST_F(CacheMultiFile, RecomputeEmptyCacheOnOpen)
+{
+   reopen_with_counter(IMPOSSIBLE_UNALIGNED_SIZE);
+
+   EXPECT_EQ(counter(), 0u);
+
+   cache_key key;
+   put(1, 3000, key);
+   EXPECT_TRUE(does_cache_contain(cache, key));
+   EXPECT_EQ(counter(), size_on_disk());
+}
+
+TEST_F(CacheMultiFile, PutWithImpossibleSizeDoesNotEvict)
+{
+   cache_key first, second;
+   put(1, 3000, first);
+   ASSERT_TRUE(does_cache_contain(cache, first));
+
+   set_counter(IMPOSSIBLE_UNALIGNED_SIZE);
+   put(2, 3000, second);
+
+   EXPECT_TRUE(does_cache_contain(cache, first));
+   EXPECT_TRUE(does_cache_contain(cache, second));
+   EXPECT_EQ(counter(), size_on_disk());
+}
+
+TEST_F(CacheMultiFile, PutWithOvercountedSizeRecomputes)
+{
+   cache_key first, second;
+   put(1, 3000, first);
+   ASSERT_TRUE(does_cache_contain(cache, first));
+
+   set_counter(64 * 1024 * 1024);
+   ASSERT_TRUE(disk_cache_size_is_valid(cache));
+   put(2, 3000, second);
+
+   EXPECT_TRUE(does_cache_contain(cache, second));
+   EXPECT_EQ(counter(), size_on_disk());
+}
+
+TEST_F(CacheMultiFile, PutIntoEmptyCacheWithOvercountedSizeRecomputes)
+{
+   set_counter(64 * 1024 * 1024);
+   ASSERT_TRUE(disk_cache_size_is_valid(cache));
+
+   cache_key key;
+   put(1, 3000, key);
+
+   EXPECT_TRUE(does_cache_contain(cache, key));
+   EXPECT_EQ(counter(), size_on_disk());
+}
+
+TEST_F(CacheMultiFile, EvictLruItemReportsWhetherItRemovedAFile)
+{
+   EXPECT_FALSE(disk_cache_evict_lru_item(cache));
+   EXPECT_EQ(counter(), 0u);
+
+   cache_key key;
+   put(1, 3000, key);
+   ASSERT_GT(counter(), 0u);
+
+   EXPECT_TRUE(disk_cache_evict_lru_item(cache));
+   EXPECT_FALSE(does_cache_contain(cache, key));
+   EXPECT_EQ(counter(), 0u);
+
+   EXPECT_FALSE(disk_cache_evict_lru_item(cache));
+   EXPECT_EQ(counter(), 0u);
+}
+
+TEST_F(CacheMultiFile, RemoveKeepsSizeWhenUnlinkFails)
+{
+   if (geteuid() == 0)
+      GTEST_SKIP() << "Directory permissions do not stop root from unlinking.";
+
+   cache_key key;
+   put(1, 3000, key);
+   ASSERT_TRUE(does_cache_contain(cache, key));
+
+   const uint64_t before = counter();
+   ASSERT_GT(before, 0u);
+
+   const std::string dir = item_dir(key);
+   ASSERT_EQ(chmod(dir.c_str(), 0555), 0);
+   disk_cache_remove(cache, key);
+   EXPECT_EQ(chmod(dir.c_str(), 0755), 0);
+
+   EXPECT_EQ(counter(), before);
+   EXPECT_TRUE(does_cache_contain(cache, key));
+
+   disk_cache_remove(cache, key);
+   EXPECT_EQ(counter(), 0u);
+   EXPECT_FALSE(does_cache_contain(cache, key));
+}
+
+TEST_F(CacheMultiFile, RecomputeRemovesStaleTmpFiles)
+{
+   cache_key key;
+   put(1, 3000, key);
+
+   const std::string dir = item_dir(key);
+   const std::string stale = dir + "/stale.tmp";
+   const std::string fresh = dir + "/fresh.tmp";
+   const time_t now = time(NULL);
+
+   create_file(stale, now - 2 * 60 * 60);
+   create_file(fresh, now);
+
+#ifdef HAVE_FLOCK
+   const std::string locked = dir + "/locked.tmp";
+   create_file(locked, now - 2 * 60 * 60);
+   int locked_fd = open(locked.c_str(), O_WRONLY);
+   ASSERT_NE(locked_fd, -1);
+   ASSERT_EQ(flock(locked_fd, LOCK_EX | LOCK_NB), 0);
+#endif
+
+   const uint64_t expected = size_on_disk();
+   reopen_with_counter(IMPOSSIBLE_UNALIGNED_SIZE);
+
+   struct stat sb;
+   EXPECT_EQ(stat(stale.c_str(), &sb), -1);
+   EXPECT_EQ(errno, ENOENT);
+   EXPECT_EQ(stat(fresh.c_str(), &sb), 0);
+#ifdef HAVE_FLOCK
+   EXPECT_EQ(stat(locked.c_str(), &sb), 0);
+   close(locked_fd);
+#endif
+
+   EXPECT_EQ(counter(), expected);
+   EXPECT_TRUE(does_cache_contain(cache, key));
+}
+
+TEST_F(CacheMultiFile, IndexMappingHasGuardPages)
+{
+   const size_t page_size = sysconf(_SC_PAGESIZE);
+
+   ASSERT_NE(cache->index_reserve, nullptr);
+   EXPECT_EQ(cache->index_reserve + page_size, cache->index_mmap);
+
+   EXPECT_TRUE(is_readable_memory(cache->index_mmap));
+   EXPECT_FALSE(is_readable_memory(cache->index_mmap - 1));
+   EXPECT_FALSE(is_readable_memory(cache->index_reserve));
+   EXPECT_FALSE(is_readable_memory(cache->index_reserve +
+                                   cache->index_reserve_size - 1));
+}
+
+#endif /* ENABLE_SHADER_CACHE && !DETECT_OS_ANDROID */

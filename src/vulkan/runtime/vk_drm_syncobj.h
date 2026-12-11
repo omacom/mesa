@@ -34,6 +34,18 @@ extern "C" {
 struct vk_drm_syncobj {
    struct vk_sync base;
    uint32_t syncobj;
+
+   /* Last host-visible submit sequence recorded for this timeline (see
+    * vk_device::host_seq_passed): once \c host_seq of \c host_seq_src has
+    * passed, every point <= \c host_seq_value is signaled.  NULL source
+    * means no record.  \c host_seq_seen is the highest point a fast wait
+    * or a value query has already reported through such a record; later
+    * records don't lower it.  Protected by vk_device::host_seq_mtx.
+    */
+   const void *host_seq_src;
+   uint64_t host_seq_value;
+   uint64_t host_seq_seen;
+   uint32_t host_seq;
 };
 
 void vk_drm_syncobj_finish(struct vk_device *device,
@@ -70,6 +82,11 @@ VkResult vk_drm_syncobj_copy_payloads(struct vk_device *device,
 
 struct util_sync_provider;
 struct vk_sync_type vk_drm_syncobj_get_type_from_provider(struct util_sync_provider *sync);
+void vk_drm_syncobj_set_host_seq(struct vk_device *device,
+                                 struct vk_sync *sync,
+                                 const void *src, uint32_t seq,
+                                 uint64_t value);
+
 struct vk_sync_type vk_drm_syncobj_get_type(int drm_fd);
 
 #ifdef __cplusplus

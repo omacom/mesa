@@ -93,6 +93,7 @@ nvk_init_debug_flags(struct nvk_instance *instance)
       { "gart", NVK_DEBUG_FORCE_GART },
       { "coherent", NVK_DEBUG_FORCE_COHERENT },
       { "no_compression", NVK_DEBUG_NO_COMPRESSION },
+      { "no_host_seq", NVK_DEBUG_NO_HOST_SEQ },
       { NULL, 0 },
    };
 

@@ -69,12 +69,14 @@ agx_lower_spill(agx_context *ctx)
 
       /* Texture gradient sources can be vec6, and if such a vector is spilled,
        * we need to be able to spill/fill a vec6. Since stack_store/stack_load
-       * only work up to vec4, we break up into (at most) vec4 components.
+       * only work up to four 32-bit words, we break up into (at most) vec4
+       * components, or vec2 for 64-bit values, which take two words each.
        */
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      unsigned chunk = size == AGX_SIZE_64 ? 2 : 4;
 
-      for (unsigned c = 0; c < channels; c += 4) {
-         spill_fill(&b, I, size, MIN2(channels - c, 4), c);
+      for (unsigned c = 0; c < channels; c += chunk) {
+         spill_fill(&b, I, size, MIN2(channels - c, chunk), c);
       }
 
       agx_remove_instruction(I);

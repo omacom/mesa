@@ -289,7 +289,8 @@ normalized_intrinsic_const_indices(const nir_intrinsic_instr *instr,
    const nir_intrinsic_info *info = &nir_intrinsic_infos[instr->intrinsic];
 
    if (!nir_intrinsic_has_fp_math_ctrl(instr) &&
-       !nir_intrinsic_has_io_semantics(instr))
+       !nir_intrinsic_has_io_semantics(instr) &&
+       !nir_intrinsic_has_access(instr))
       return instr->const_index;
 
    memcpy(const_index, instr->const_index,
@@ -306,6 +307,10 @@ normalized_intrinsic_const_indices(const nir_intrinsic_instr *instr,
       nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
       sem.no_signed_zero = false;
       memcpy(&const_index[offset], &sem, sizeof(sem));
+   }
+   if (nir_intrinsic_has_access(instr)) {
+      unsigned offset = info->index_map[NIR_INTRINSIC_ACCESS] - 1;
+      const_index[offset] = nir_intrinsic_access(instr) & ~ACCESS_IS_SPECULATED;
    }
 
    return const_index;
@@ -407,6 +412,7 @@ hash_tex(uint64_t hash, const nir_tex_instr *instr)
    hash = hash_mix64(hash, tg4);
    hash = hash_mix64(hash, ((uint64_t)instr->sampler_index << 32) |
                            instr->backend_flags);
+   hash = hash_mix64(hash, (instr->def.num_components << 8) | instr->dest_type);
 
    uint64_t sum = 0;
    uint64_t prod = 1;
@@ -831,7 +837,9 @@ nir_instrs_equal(const nir_instr *instr1, const nir_instr *instr2)
 
       if (tex1->texture_index != tex2->texture_index ||
           tex1->sampler_index != tex2->sampler_index ||
-          tex1->backend_flags != tex2->backend_flags)
+          tex1->backend_flags != tex2->backend_flags ||
+          tex1->def.num_components != tex2->def.num_components ||
+          tex1->dest_type != tex2->dest_type)
          return false;
 
       return true;
@@ -942,6 +950,11 @@ rewrite_matched_instr(nir_instr *instr, nir_instr *match)
          unsigned fp_math_ctrl = nir_intrinsic_fp_math_ctrl(match_intr);
          fp_math_ctrl |= nir_intrinsic_fp_math_ctrl(intr);
          nir_intrinsic_set_fp_math_ctrl(match_intr, fp_math_ctrl);
+      }
+      if (nir_intrinsic_has_access(intr)) {
+         enum gl_access_qualifier access = nir_intrinsic_access(match_intr);
+         access |= nir_intrinsic_access(intr);
+         nir_intrinsic_set_access(match_intr, access);
       }
    }
 

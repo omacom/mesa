@@ -409,13 +409,13 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
                                                          V_0367B8_REG_INCLUDE_GFXUDEC | V_0367B8_REG_INCLUDE_COMP |
                                                          V_0367B8_REG_INCLUDE_CONTEXT | V_0367B8_REG_INCLUDE_CONFIG);
 
-         /* Performance counters with SQTT are considered deprecated. */
-         uint32_t token_exclude = 0;
+         /* These two tokens aren't used by any tooling. */
+         uint32_t token_exclude = V_0367B8_TOKEN_EXCLUDE_VMEMEXEC |
+                                  V_0367B8_TOKEN_EXCLUDE_ALUEXEC;
 
          if (!instruction_timing_enabled) {
             /* Reduce SQTT traffic when instruction timing isn't enabled. */
-            token_exclude |= V_0367B8_TOKEN_EXCLUDE_VMEMEXEC | V_0367B8_TOKEN_EXCLUDE_ALUEXEC |
-                             V_0367B8_TOKEN_EXCLUDE_VALUINST | V_0367B8_TOKEN_EXCLUDE_IMMEDIATE |
+            token_exclude |= V_0367B8_TOKEN_EXCLUDE_VALUINST | V_0367B8_TOKEN_EXCLUDE_IMMEDIATE |
                              V_0367B8_TOKEN_EXCLUDE_INST;
          }
 
@@ -450,13 +450,16 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
                                                          V_008D18_REG_INCLUDE_GFXUDEC | V_008D18_REG_INCLUDE_COMP |
                                                          V_008D18_REG_INCLUDE_CONTEXT | V_008D18_REG_INCLUDE_CONFIG);
 
-         /* Performance counters with SQTT are considered deprecated. */
-         uint32_t token_exclude = V_008D18_TOKEN_EXCLUDE_PERF;
+         /* Performance counters with SQTT are considered deprecated and the
+          * two other tokens aren't used by any tooling.
+          */
+         uint32_t token_exclude = V_008D18_TOKEN_EXCLUDE_PERF |
+                                  V_008D18_TOKEN_EXCLUDE_VMEMEXEC |
+                                  V_008D18_TOKEN_EXCLUDE_ALUEXEC;
 
          if (!instruction_timing_enabled) {
             /* Reduce SQTT traffic when instruction timing isn't enabled. */
-            token_exclude |= V_008D18_TOKEN_EXCLUDE_VMEMEXEC | V_008D18_TOKEN_EXCLUDE_ALUEXEC |
-                             V_008D18_TOKEN_EXCLUDE_VALUINST | V_008D18_TOKEN_EXCLUDE_IMMEDIATE |
+            token_exclude |= V_008D18_TOKEN_EXCLUDE_VALUINST | V_008D18_TOKEN_EXCLUDE_IMMEDIATE |
                              V_008D18_TOKEN_EXCLUDE_INST;
          }
          sqtt_token_mask |=
@@ -524,7 +527,10 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
 
    /* Start the thread trace with a different event based on the queue. */
    if (is_compute_queue) {
-      ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(1));
+      if (info->gfx_level >= GFX13)
+         ac_pm4_set_reg(pm4, R_00B868_COMPUTE_THREAD_TRACE_ENABLE, S_00B868_THREAD_TRACE_ENABLE(1));
+      else
+         ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(1));
    } else {
       ac_pm4_cmd_add(pm4, PKT3(PKT3_EVENT_WRITE, 0, 0));
       ac_pm4_cmd_add(pm4, EVENT_TYPE(V_028A90_THREAD_TRACE_START) | EVENT_INDEX(0));
@@ -617,7 +623,10 @@ ac_sqtt_emit_stop(const struct radeon_info *info, struct ac_pm4_state *pm4,
 {
    /* Stop the thread trace with a different event based on the queue. */
    if (is_compute_queue) {
-      ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(0));
+      if (info->gfx_level >= GFX13)
+         ac_pm4_set_reg(pm4, R_00B868_COMPUTE_THREAD_TRACE_ENABLE, S_00B868_THREAD_TRACE_ENABLE(0));
+      else
+         ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(0));
    } else {
       ac_pm4_cmd_add(pm4, PKT3(PKT3_EVENT_WRITE, 0, 0));
       ac_pm4_cmd_add(pm4, EVENT_TYPE(V_028A90_THREAD_TRACE_STOP) | EVENT_INDEX(0));

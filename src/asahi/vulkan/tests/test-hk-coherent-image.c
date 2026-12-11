@@ -123,6 +123,65 @@ check(bool coherent_images_in_memory, enum pipe_format format)
    free(layout);
 }
 
+/* Verify that running nir_lower_memory_model() before nir_opt_access() keeps
+ * ACCESS_COHERENT on read-only MakePointerVisible and write-only
+ * MakePointerAvailable global/SSBO accesses. */
+static void
+check_memory_model_before_opt_access(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "vkmm_order");
+   const struct glsl_type *u32_arr = glsl_array_type(glsl_uint_type(), 0, 4);
+   nir_variable *ro_ssbo = nir_variable_create(b.shader, nir_var_mem_ssbo,
+                                               u32_arr, "ro_ssbo");
+   nir_variable *wo_ssbo = nir_variable_create(b.shader, nir_var_mem_ssbo,
+                                               u32_arr, "wo_ssbo");
+   ro_ssbo->data.access = ACCESS_RESTRICT;
+   wo_ssbo->data.access = ACCESS_RESTRICT;
+   ro_ssbo->data.binding = 0;
+   wo_ssbo->data.binding = 1;
+
+   nir_deref_instr *ro_elem = nir_build_deref_array_imm(
+      &b, nir_build_deref_var(&b, ro_ssbo), 0);
+   nir_deref_instr *wo_elem = nir_build_deref_array_imm(
+      &b, nir_build_deref_var(&b, wo_ssbo), 0);
+
+   nir_barrier(&b, .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_QUEUE_FAMILY,
+               .memory_semantics = NIR_MEMORY_MAKE_VISIBLE,
+               .memory_modes = nir_var_mem_ssbo | nir_var_mem_global);
+   nir_def *v = nir_load_deref(&b, ro_elem);
+   nir_store_deref(&b, wo_elem, v, 1);
+   nir_barrier(&b, .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_QUEUE_FAMILY,
+               .memory_semantics = NIR_MEMORY_MAKE_AVAILABLE,
+               .memory_modes = nir_var_mem_ssbo | nir_var_mem_global);
+
+   NIR_PASS(_, b.shader, nir_lower_memory_model);
+   const nir_opt_access_options opt_access = {.is_vulkan = true};
+   NIR_PASS(_, b.shader, nir_opt_access, &opt_access);
+
+   unsigned loads = 0, stores = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               loads++;
+               CHECK(nir_intrinsic_access(intr) & ACCESS_COHERENT);
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               stores++;
+               CHECK(nir_intrinsic_access(intr) & ACCESS_COHERENT);
+            }
+         }
+      }
+   }
+   CHECK(loads == 1 && stores == 1);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -131,6 +190,7 @@ main(void)
    check(true, PIPE_FORMAT_R32_UINT);
    /* Texels that are not their memory words keep the texture/PBE path. */
    check(true, PIPE_FORMAT_R8G8B8A8_UINT);
+   check_memory_model_before_opt_access();
    glsl_type_singleton_decref();
    return 0;
 }

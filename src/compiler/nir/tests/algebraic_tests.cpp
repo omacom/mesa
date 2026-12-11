@@ -30,6 +30,14 @@ extern "C" {
 #include <vector>
 #include <utility>
 
+/* Every source of a hand-built transition table maps all states to 0. */
+static const per_src_filter unfiltered_srcs[NIR_MAX_VEC_COMPONENTS] = {
+   {nullptr, 1}, {nullptr, 1}, {nullptr, 1}, {nullptr, 1},
+   {nullptr, 1}, {nullptr, 1}, {nullptr, 1}, {nullptr, 1},
+   {nullptr, 1}, {nullptr, 1}, {nullptr, 1}, {nullptr, 1},
+   {nullptr, 1}, {nullptr, 1}, {nullptr, 1}, {nullptr, 1},
+};
+
 namespace {
 
 class algebraic_test_base : public nir_test {
@@ -211,11 +219,11 @@ TEST_F(nir_opt_algebraic_test, matched_variable_preserves_def_bits_and_swizzles)
             const uint16_t transition[] = {2};
             std::vector<per_op_table> operations(nir_num_search_ops);
             for (per_op_table &op : operations) {
-               op.num_filtered_states = 1;
+               op.srcs = unfiltered_srcs;
                op.table = transition;
             }
             const struct transform transforms[] = {
-               {static_cast<uint16_t>(depth), static_cast<uint16_t>(depth + 2), 0}, {0, 0, ~0u},
+               {static_cast<uint16_t>(depth), static_cast<uint16_t>(depth + 2), 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
             };
             const uint16_t offsets[] = {1, 1, 0};
             const nir_search_expression_cond conditions[] = {
@@ -322,7 +330,7 @@ TEST_F(nir_opt_algebraic_test, initial_worklist_order_and_flags)
          const uint16_t transition[] = {2};
          std::vector<per_op_table> operations(nir_num_search_ops);
          for (per_op_table &op : operations) {
-            op.num_filtered_states = 1;
+            op.srcs = unfiltered_srcs;
             op.table = transition;
          }
          nir_search_value_union values[2] = {};
@@ -335,7 +343,7 @@ TEST_F(nir_opt_algebraic_test, initial_worklist_order_and_flags)
          values[1].expression.swizzle = -1;
          values[1].expression.comm_expr_mask = 0;
          values[1].expression.cond_index = 0;
-         const struct transform transforms[] = {{1, 0, 0}, {0, 0, ~0u}};
+         const struct transform transforms[] = {{1, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX}};
          const uint16_t offsets[] = {1, 1, 0};
          const nir_search_expression_cond conditions[] = {
             record_initial_worklist_visit,
@@ -413,10 +421,10 @@ TEST_F(nir_opt_algebraic_test, absent_opcodes_keep_state_zero_rules)
       const uint16_t transition[] = {0};
       std::vector<per_op_table> operations(nir_num_search_ops);
       if (supported) {
-         operations[nir_op_inot].num_filtered_states = 1;
+         operations[nir_op_inot].srcs = unfiltered_srcs;
          operations[nir_op_inot].table = transition;
       }
-      const struct transform transforms[] = {{2, 0, 0}, {0, 0, ~0u}};
+      const struct transform transforms[] = {{2, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX}};
       const uint16_t offsets[] = {0, 1, 1};
       nir_algebraic_table table = {};
       table.transforms = transforms;
@@ -458,15 +466,17 @@ TEST_F(nir_opt_algebraic_test, newly_eligible_users_remain_queued)
    filter_expression(values[2], nir_op_inot, 1, 0, 0);
    filter_expression(values[3], nir_op_ineg, 0);
    filter_expression(values[4], nir_op_ineg, 3, 0, 0);
-   const uint16_t not_filter[] = {0, 0, 1, 1, 0, 0};
-   const uint16_t neg_filter[] = {0, 0, 0, 0, 1, 1};
+   const uint8_t not_filter[] = {0, 0, 1, 1, 0, 0};
+   const uint8_t neg_filter[] = {0, 0, 0, 0, 1, 1};
+   const per_src_filter not_srcs[] = {{not_filter, 2}};
+   const per_src_filter neg_srcs[] = {{neg_filter, 2}};
    const uint16_t not_transition[] = {2, 3};
    const uint16_t neg_transition[] = {4, 5};
    std::vector<per_op_table> operations(nir_num_search_ops);
-   operations[nir_op_inot] = {not_filter, 2, not_transition};
-   operations[nir_op_ineg] = {neg_filter, 2, neg_transition};
+   operations[nir_op_inot] = {not_srcs, not_transition};
+   operations[nir_op_ineg] = {neg_srcs, neg_transition};
    const struct transform transforms[] = {
-      {0, 0, ~0u}, {2, 0, 0}, {0, 0, ~0u}, {4, 0, 0}, {0, 0, ~0u},
+      {0, 0, UINT16_MAX, UINT16_MAX}, {2, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX}, {4, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
    };
    const uint16_t offsets[] = {0, 0, 0, 1, 0, 3};
    const nir_search_expression_cond conditions[] = {record_filter_eligible};
@@ -501,8 +511,8 @@ TEST_F(nir_opt_algebraic_test, filtered_opcodes_use_conversion_search_class)
    filter_expression(values[3], nir_search_op_i2i, 0, 64);
    const uint16_t transition[] = {2};
    std::vector<per_op_table> operations(nir_num_search_ops);
-   operations[nir_search_op_i2i] = {nullptr, 1, transition};
-   const struct transform transforms[] = {{2, 3, 0}, {0, 0, ~0u}};
+   operations[nir_search_op_i2i] = {unfiltered_srcs, transition};
+   const struct transform transforms[] = {{2, 3, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX}};
    const uint16_t offsets[] = {1, 1, 0};
    nir_algebraic_table table = {};
    table.transforms = transforms;
@@ -532,7 +542,7 @@ TEST_F(nir_opt_algebraic_test, skipped_opcodes_have_flags_cleared)
       }
    }
    std::vector<per_op_table> operations(nir_num_search_ops);
-   const struct transform transforms[] = {{0, 0, ~0u}};
+   const struct transform transforms[] = {{0, 0, UINT16_MAX, UINT16_MAX}};
    const uint16_t offsets[] = {0, 0};
    nir_search_value_union values[1] = {};
    nir_algebraic_table table = {};
@@ -606,9 +616,9 @@ TEST_F(nir_opt_algebraic_test, root_header_guards_preserve_source_visits)
             values[2].expression.swizzle = mode == 4 ? 1 : 0;
          const uint16_t transition[] = {2};
          std::vector<per_op_table> operations(nir_num_search_ops);
-         operations[nir_op_fadd] = {nullptr, 1, transition};
+         operations[nir_op_fadd] = {unfiltered_srcs, transition};
          const struct transform transforms[] = {
-            {0, 0, ~0u}, {2, 0, 0}, {0, 0, ~0u},
+            {0, 0, UINT16_MAX, UINT16_MAX}, {2, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
          };
          const uint16_t offsets[] = {0, 0, 1};
          const nir_search_variable_cond conditions[] = {record_root_source};
@@ -660,9 +670,9 @@ TEST_F(nir_opt_algebraic_test, root_expression_conditions_keep_direction_order)
          values[2].expression.comm_expr_mask = 1;
          const uint16_t transition[] = {2};
          std::vector<per_op_table> operations(nir_num_search_ops);
-         operations[nir_op_fadd] = {nullptr, 1, transition};
+         operations[nir_op_fadd] = {unfiltered_srcs, transition};
          const struct transform transforms[] = {
-            {0, 0, ~0u}, {2, 0, 0}, {0, 0, ~0u},
+            {0, 0, UINT16_MAX, UINT16_MAX}, {2, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
          };
          const uint16_t offsets[] = {0, 0, 1};
          const nir_search_expression_cond expression_conditions[] = {root_condition_second_try};
@@ -720,9 +730,9 @@ TEST_F(nir_opt_algebraic_test, root_fp_controls_reach_replacement)
          values[3].expression.srcs[1] = 1;
          const uint16_t transition[] = {2};
          std::vector<per_op_table> operations(nir_num_search_ops);
-         operations[nir_op_fadd] = {nullptr, 1, transition};
+         operations[nir_op_fadd] = {unfiltered_srcs, transition};
          const struct transform transforms[] = {
-            {0, 0, ~0u}, {2, 3, 0}, {0, 0, ~0u},
+            {0, 0, UINT16_MAX, UINT16_MAX}, {2, 3, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
          };
          const uint16_t offsets[] = {0, 0, 1};
          nir_algebraic_table table = {};
@@ -767,9 +777,9 @@ TEST_F(nir_opt_algebraic_test, fixed_output_root_preserves_input_components)
       values[2].expression.swizzle = swizzle;
       const uint16_t transition[] = {2};
       std::vector<per_op_table> operations(nir_num_search_ops);
-      operations[nir_op_fdot4] = {nullptr, 1, transition};
+      operations[nir_op_fdot4] = {unfiltered_srcs, transition};
       const struct transform transforms[] = {
-         {0, 0, ~0u}, {2, 0, 0}, {0, 0, ~0u},
+         {0, 0, UINT16_MAX, UINT16_MAX}, {2, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
       };
       const uint16_t offsets[] = {0, 0, 1};
       const nir_search_variable_cond conditions[] = {record_root_source};
@@ -828,9 +838,9 @@ TEST_F(nir_opt_algebraic_test, repeated_binding_keeps_first_active_swizzle)
          values[1].expression.srcs[1] = 0;
          const uint16_t transition[] = {2};
          std::vector<per_op_table> operations(nir_num_search_ops);
-         operations[nir_op_iadd] = {nullptr, 1, transition};
+         operations[nir_op_iadd] = {unfiltered_srcs, transition};
          const struct transform transforms[] = {
-            {0, 0, ~0u}, {1, 0, 0}, {0, 0, ~0u},
+            {0, 0, UINT16_MAX, UINT16_MAX}, {1, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
          };
          const uint16_t offsets[] = {0, 0, 1};
          nir_algebraic_table table = {};
@@ -883,9 +893,9 @@ TEST_F(nir_opt_algebraic_test, conditioned_and_direct_bindings_keep_direction_st
    values[2].expression.comm_expr_mask = 1;
    const uint16_t transition[] = {2};
    std::vector<per_op_table> operations(nir_num_search_ops);
-   operations[nir_op_iadd] = {nullptr, 1, transition};
+   operations[nir_op_iadd] = {unfiltered_srcs, transition};
    const struct transform transforms[] = {
-      {0, 0, ~0u}, {2, 1, 0}, {0, 0, ~0u},
+      {0, 0, UINT16_MAX, UINT16_MAX}, {2, 1, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
    };
    const uint16_t offsets[] = {0, 0, 1};
    const nir_search_variable_cond conditions[] = {binding_accepts_flipped_source};
@@ -931,9 +941,9 @@ TEST_F(nir_opt_algebraic_test, rejected_constant_binding_does_not_commit_state)
       values[4].expression.comm_expr_mask = 1;
       const uint16_t transition[] = {2};
       std::vector<per_op_table> operations(nir_num_search_ops);
-      operations[nir_op_iadd] = {nullptr, 1, transition};
+      operations[nir_op_iadd] = {unfiltered_srcs, transition};
       const struct transform transforms[] = {
-         {0, 0, ~0u}, {3, 1, 0}, {4, 1, 0}, {0, 0, ~0u},
+         {0, 0, UINT16_MAX, UINT16_MAX}, {3, 1, 0, UINT16_MAX}, {4, 1, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
       };
       const uint16_t offsets[] = {0, 0, 1};
       nir_algebraic_table table = {};
@@ -981,9 +991,9 @@ TEST_F(nir_opt_algebraic_test, seen_binding_conditions_precede_SSA_rejection)
       values[2].expression.comm_expr_mask = 1;
       const uint16_t transition[] = {2};
       std::vector<per_op_table> operations(nir_num_search_ops);
-      operations[nir_op_iadd] = {nullptr, 1, transition};
+      operations[nir_op_iadd] = {unfiltered_srcs, transition};
       const struct transform transforms[] = {
-         {0, 0, ~0u}, {2, 0, 0}, {0, 0, ~0u},
+         {0, 0, UINT16_MAX, UINT16_MAX}, {2, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
       };
       const uint16_t offsets[] = {0, 0, 1};
       const nir_search_variable_cond conditions[] = {record_seen_binding_callback};
@@ -1026,9 +1036,9 @@ TEST_F(nir_opt_algebraic_test, same_variable_loads_keep_distinct_SSA_bindings)
       values[1].expression.srcs[1] = 0;
       const uint16_t transition[] = {2};
       std::vector<per_op_table> operations(nir_num_search_ops);
-      operations[nir_op_iadd] = {nullptr, 1, transition};
+      operations[nir_op_iadd] = {unfiltered_srcs, transition};
       const struct transform transforms[] = {
-         {0, 0, ~0u}, {1, 0, 0}, {0, 0, ~0u},
+         {0, 0, UINT16_MAX, UINT16_MAX}, {1, 0, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX},
       };
       const uint16_t offsets[] = {0, 0, 1};
       nir_algebraic_table table = {};
@@ -1343,7 +1353,7 @@ TEST_F(nir_opt_algebraic_test, commutation_masks_preserve_direction_order)
                   static_cast<uint8_t>(1u << bit) : 0;
                values[2].expression.comm_exprs = static_cast<uint8_t>(bit + 1);
                std::vector<per_op_table> operations(nir_num_search_ops);
-               const struct transform transforms[] = {{2, 1, 0}, {0, 0, ~0u}};
+               const struct transform transforms[] = {{2, 1, 0, UINT16_MAX}, {0, 0, UINT16_MAX, UINT16_MAX}};
                const uint16_t offsets[] = {0, 1, 1};
                const nir_search_expression_cond predicates[] = {
                   record_commutation_attempt,

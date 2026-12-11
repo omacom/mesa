@@ -62,6 +62,8 @@ bool agx_nir_lower_vbo_raw(nir_shader *shader, const struct agx_velem_key *attri
 
 enum pipe_format agx_vbo_internal_format(enum pipe_format format);
 
+bool agx_vbo_format_is_raw_64bit(enum pipe_format format);
+
 bool agx_vbo_supports_format(enum pipe_format format);
 
 #ifdef __cplusplus

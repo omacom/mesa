@@ -34,6 +34,7 @@
 
 #include "util/u_idalloc.h"
 #include "util/u_math.h"
+#include <limits.h>
 #include <stdlib.h>
 
 ASSERTED static bool
@@ -68,61 +69,73 @@ util_idalloc_fini(struct util_idalloc *buf)
    free(buf->data);
 }
 
-static bool
-util_idalloc_try_alloc(struct util_idalloc *buf, unsigned max_elements,
-                      unsigned *id)
+/* Allocate an ID below max_elements * 32, or return UINT_MAX. */
+static unsigned
+idalloc_alloc(struct util_idalloc *buf, unsigned max_elements)
 {
    unsigned num_elements = MIN2(buf->num_elements, max_elements);
 
-   unsigned i = buf->lowest_free_idx;
-   while (i < num_elements && buf->data[i] == UINT32_MAX)
-      i++;
+   for (unsigned i = buf->lowest_free_idx; i < num_elements; i++) {
+      if (buf->data[i] == 0xffffffff)
+         continue;
 
-   buf->lowest_free_idx = i;
-   if (i >= max_elements)
-      return false;
+      unsigned bit = ffs(~buf->data[i]) - 1;
+      buf->data[i] |= 1u << bit;
+      buf->lowest_free_idx = i;
+      buf->num_set_elements = MAX2(buf->num_set_elements, i + 1);
+      return i * 32 + bit;
+   }
 
-   if (i == num_elements)
-      util_idalloc_resize(buf, MIN2(MAX2(num_elements, 1) * 2, max_elements));
+   if (num_elements == max_elements) {
+      buf->lowest_free_idx = max_elements;
+      return UINT_MAX;
+   }
 
-   unsigned bit = ffs(~buf->data[i]) - 1;
-   buf->data[i] |= 1u << bit;
-   buf->num_set_elements = MAX2(buf->num_set_elements, i + 1);
-   *id = i * 32 + bit;
-   return true;
+   /* No slots available, resize and return the first free. */
+   util_idalloc_resize(buf, MIN2(MAX2(num_elements, 1) * 2, max_elements));
+
+   buf->lowest_free_idx = num_elements;
+   buf->data[num_elements] |= 1;
+   buf->num_set_elements = MAX2(buf->num_set_elements, num_elements + 1);
+   return num_elements * 32;
 }
 
 unsigned
 util_idalloc_alloc(struct util_idalloc *buf)
 {
-   unsigned id;
-   if (!util_idalloc_try_alloc(buf, UINT32_MAX / 32 + 1, &id)) {
-      fprintf(stderr, "mesa: util_idalloc_alloc: all 2^32 IDs are used\n");
-      abort();
-   }
-   return id;
+   return idalloc_alloc(buf, UINT_MAX);
 }
 
 static unsigned
-find_free_block(struct util_idalloc *buf, unsigned start)
+find_free_block(struct util_idalloc *buf, unsigned start, unsigned end)
 {
-   for (unsigned i = start; i < buf->num_elements; i++) {
+   for (unsigned i = start; i < end; i++) {
       if (!buf->data[i])
          return i;
    }
-   return buf->num_elements;
+   return end;
 }
 
-/* Allocate a range of consecutive IDs. Return the first ID. */
-unsigned
-util_idalloc_alloc_range(struct util_idalloc *buf, unsigned num)
+/* Allocate a range of consecutive IDs below max_elements * 32. Return the
+ * first ID, or UINT_MAX.
+ */
+static unsigned
+idalloc_alloc_range(struct util_idalloc *buf, unsigned num,
+                    unsigned max_elements)
 {
    if (num == 1)
-      return util_idalloc_alloc(buf);
+      return idalloc_alloc(buf, max_elements);
 
    unsigned num_alloc = DIV_ROUND_UP(num, 32);
-   unsigned num_elements = buf->num_elements;
-   unsigned base = find_free_block(buf, buf->lowest_free_idx);
+
+   /* Nothing below lowest_free_idx is free, so skip the scan if the range
+    * can't fit above it.
+    */
+   if (num_alloc > max_elements - buf->lowest_free_idx)
+      return UINT_MAX;
+
+   unsigned num_elements = MIN2(buf->num_elements, max_elements);
+   unsigned base = find_free_block(buf, buf->lowest_free_idx, num_elements);
 
    while (1) {
       unsigned i;
@@ -139,8 +152,11 @@ util_idalloc_alloc_range(struct util_idalloc *buf, unsigned num)
       base = !buf->data[i] ? i : i + 1;
    }
 
+   if (base + num_alloc > max_elements)
+      return UINT_MAX;
+
    /* No slots available, allocate more. */
-   util_idalloc_resize(buf, num_elements * 2 + num_alloc);
+   util_idalloc_resize(buf, MIN2(num_elements * 2 + num_alloc, max_elements));
 
 ret:
    /* Mark the bits as used. */
@@ -161,6 +177,13 @@ ret:
    return base * 32;
 }
 
+/* Allocate a range of consecutive IDs. Return the first ID. */
+unsigned
+util_idalloc_alloc_range(struct util_idalloc *buf, unsigned num)
+{
+   return idalloc_alloc_range(buf, num, UINT_MAX);
+}
+
 void
 util_idalloc_free(struct util_idalloc *buf, unsigned id)
 {
@@ -179,15 +202,22 @@ util_idalloc_free(struct util_idalloc *buf, unsigned id)
    }
 }
 
-void
-util_idalloc_reserve(struct util_idalloc *buf, unsigned id)
+/* Reserve an ID below max_elements * 32. */
+static void
+idalloc_reserve(struct util_idalloc *buf, unsigned id, unsigned max_elements)
 {
    unsigned idx = id / 32;
 
    if (idx >= buf->num_elements)
-      util_idalloc_resize(buf, (idx + 1) * 2);
+      util_idalloc_resize(buf, MIN2((idx + 1) * 2, max_elements));
    buf->data[idx] |= 1u << (id % 32);
    buf->num_set_elements = MAX2(buf->num_set_elements, idx + 1);
+}
+
+void
+util_idalloc_reserve(struct util_idalloc *buf, unsigned id)
+{
+   idalloc_reserve(buf, id, UINT_MAX);
 }
 
 /*********************************************
@@ -271,8 +301,9 @@ util_idalloc_sparse_alloc(struct util_idalloc_sparse *buf)
 
    /* The last word may have filled since the free index was recorded. */
    for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
-      unsigned id;
-      if (util_idalloc_try_alloc(&buf->segment[i], max_elements, &id))
+      unsigned id = idalloc_alloc(&buf->segment[i],
+                                  UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+      if (id != UINT_MAX)
          return max_ids * i + id;
    }
 
@@ -289,21 +320,18 @@ util_idalloc_sparse_alloc_range(struct util_idalloc_sparse *buf, unsigned num)
       return util_idalloc_sparse_alloc(buf);
 
    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
-   unsigned num_elems = DIV_ROUND_UP(num, 32);
 
-   /* TODO: This doesn't try to find a range that spans 2 different segments */
+   /* TODO: This doesn't try to find a range that spans 2 different segments,
+    * so a range larger than a segment always fails. Callers handle 0.
+    */
+   if (num > max_ids)
+      return 0;
+
    for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
-      if (buf->segment[i].lowest_free_idx + num_elems <=
-          UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf)) {
-         unsigned base = util_idalloc_alloc_range(&buf->segment[i], num);
-
-         if (base + num <= max_ids)
-            return max_ids * i + base;
-
-         /* Back off the allocation and try again with the next segment. */
-         for (unsigned j = 0; j < num; j++)
-            util_idalloc_free(&buf->segment[i], base + j);
-      }
+      unsigned base = idalloc_alloc_range(&buf->segment[i], num,
+                                          UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+      if (base != UINT_MAX)
+         return max_ids * i + base;
    }
 
    fprintf(stderr, "mesa: util_idalloc_sparse_alloc_range: can't find a free consecutive range of IDs\n");
@@ -322,5 +350,6 @@ void
 util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id)
 {
    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
-   util_idalloc_reserve(&buf->segment[id / max_ids], id % max_ids);
+   idalloc_reserve(&buf->segment[id / max_ids], id % max_ids,
+                   UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
 }

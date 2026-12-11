@@ -11,7 +11,6 @@
 
 #include <stdio.h>
 
-#include "tools/radv_debug.h"
 #include "radv_amdgpu_bo.h"
 
 #include <inttypes.h>
@@ -29,6 +28,7 @@
 #include "util/u_memory.h"
 
 static void radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+static void radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace);
 
 static int
 radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t offset, uint64_t size, uint64_t addr,
@@ -56,7 +56,7 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
        * are actually done but this is deep UB territory. Also the BO VA will be only visible to the
        * application after VM updates are done, so it should be safe in most scenarios.
        */
-      assert(ops == AMDGPU_VA_OP_MAP);
+      assert(!ws->info.is_virtio && ops == AMDGPU_VA_OP_MAP);
 
       simple_mtx_lock(&ws->vm_ioctl_lock);
 
@@ -377,13 +377,19 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
       return;
    }
 
-   if (bo->cpu_map)
-      munmap(bo->cpu_map, bo->base.size);
+   radv_amdgpu_winsys_bo_unmap(_ws, _bo, false);
 
    if (ws->debug_all_bos)
       radv_amdgpu_global_bo_list_del(ws, bo);
 
    const uint64_t va_size = radv_amdgpu_bo_va_size(bo->base.size, bo->flags);
+
+   if (bo->flags & RADEON_FLAG_VM_PAD_1PAGE) {
+      /* Unmap the VM padding separately because the ioctl can only unmap one mapping at a time. */
+      radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, 4096, bo->base.va + align64(bo->base.size, 4096), 0, 0,
+                           AMDGPU_VA_OP_UNMAP);
+   }
+
    radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
    ac_drm_bo_free(ws->dev, bo->bo);
 
@@ -548,8 +554,8 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
                              (flags & RADEON_FLAG_REPLAYABLE ? AMDGPU_VA_RANGE_REPLAYABLE : 0);
    uint64_t va_gap_size = ws->debug_vm ? MAX2(4 * virt_alignment, 64 * 1024) : 0;
 
-   r = ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, va_size + va_gap_size, virt_alignment, replay_address,
-                             &va, &va_handle, va_flags);
+   r = ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, va_size + va_gap_size, virt_alignment,
+                             replay_address, &va, &va_handle, va_flags);
    if (r) {
       result = replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto error_va_alloc;
@@ -564,6 +570,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
 
    if (initial_domain & RADEON_DOMAIN_VRAM) {
       request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
+      request.flags |= AMDGPU_GEM_CREATE_CPU_GTT_USWC;
 
       /* Since VRAM and GTT have almost the same performance on
        * APUs, we could just set GTT. However, in order to decrease
@@ -580,7 +587,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
        * e.g. Horizon Zero Dawn allocates more memory than we have
        * VRAM.
        */
-      if (!(ws->perftest & RADV_PERFTEST_NO_GTT_SPILL))
+      if (ws->gtt_spill)
          request.preferred_heap |= AMDGPU_GEM_DOMAIN_GTT;
    }
 
@@ -602,7 +609,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
    if (!(flags & RADEON_FLAG_IMPLICIT_SYNC))
       request.flags |= AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
    if ((initial_domain & RADEON_DOMAIN_VRAM_GTT) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
-       ((ws->perftest & RADV_PERFTEST_LOCAL_BOS) || (flags & RADEON_FLAG_PREFER_LOCAL_BO))) {
+       (ws->always_valid_bos || (flags & RADEON_FLAG_PREFER_LOCAL_BO))) {
       bo->base.is_local = true;
       request.flags |= AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
    }
@@ -725,6 +732,8 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
 
       if (ac_drm_bo_cpu_map(ws->dev, bo->bo, &data))
          return NULL;
+
+      bo->cpu_map = data;
       return data;
    }
 #endif
@@ -928,6 +937,7 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
 
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) {
       bo->base.vram_no_cpu_access = !!(info.alloc_flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
+      bo->base.gfx12_allow_dcc = !!(info.alloc_flags & AMDGPU_GEM_CREATE_GFX12_DCC);
       initial |= RADEON_DOMAIN_VRAM;
    }
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_GTT)

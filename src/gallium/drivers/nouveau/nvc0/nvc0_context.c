@@ -21,6 +21,7 @@
  */
 
 #include "pipe/p_defines.h"
+#include "util/u_draw.h"
 #include "util/u_framebuffer.h"
 #include "util/u_upload_mgr.h"
 
@@ -181,12 +182,6 @@ nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
    }
 }
 
-static enum pipe_reset_status
-nvc0_get_device_reset_status(struct pipe_context *pipe)
-{
-   return PIPE_NO_RESET;
-}
-
 static void
 nvc0_context_unreference_resources(struct nvc0_context *nvc0)
 {
@@ -239,6 +234,9 @@ static void
 nvc0_destroy(struct pipe_context *pipe)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
+
+   memset(&nvc0->base.device_reset_callback, 0,
+          sizeof(nvc0->base.device_reset_callback));
 
    simple_mtx_lock(&nvc0->screen->state_lock);
    if (nvc0->screen->cur_ctx == nvc0) {
@@ -447,6 +445,7 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    pipe->destroy = nvc0_destroy;
 
    pipe->draw_vbo = nvc0_draw_vbo;
+   pipe->draw_vbo_buffers = util_draw_vbo_buffers;
    pipe->clear = nvc0_clear;
    pipe->launch_grid = (nvc0->screen->base.class_3d >= NVE4_3D_CLASS) ?
       nve4_launch_grid : nvc0_launch_grid;
@@ -458,7 +457,6 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    pipe->memory_barrier = nvc0_memory_barrier;
    pipe->get_sample_position = nvc0_context_get_sample_position;
    pipe->emit_string_marker = nvc0_emit_string_marker;
-   pipe->get_device_reset_status = nvc0_get_device_reset_status;
 
    nvc0_init_query_functions(nvc0);
    nvc0_init_surface_functions(nvc0);

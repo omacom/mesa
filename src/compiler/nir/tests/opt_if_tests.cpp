@@ -118,7 +118,8 @@ TEST_F(nir_opt_if_test, opt_if_simplification_single_source_phi_after_if)
 
    nir_builder_instr_insert(b, &phi->instr);
 
-   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false |
+                                     nir_opt_if_avoid_fusing_successors));
 
    nir_validate_shader(b->shader, NULL);
 
@@ -323,15 +324,18 @@ TEST_P(nir_opt_if_merge_test, opt_if_merge)
 
    if (return_location == nir_opt_if_merge_test_config::RETURN_IN_2ND_THEN ||
        return_location == nir_opt_if_merge_test_config::RETURN_IN_2ND_ELSE) {
-      ASSERT_FALSE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+      ASSERT_FALSE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false |
+                                         nir_opt_if_avoid_fusing_successors));
    } else if (return_location == nir_opt_if_merge_test_config::NO_RETURN) {
-      ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+      ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false |
+                                        nir_opt_if_avoid_fusing_successors));
       instr_in_1st_then += instr_in_2nd_then;
       instr_in_1st_else += instr_in_2nd_else;
       instr_in_2nd_then = 0;
       instr_in_2nd_else = 0;
    } else {
-      ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+      ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false |
+                                        nir_opt_if_avoid_fusing_successors));
    }
 
    nir_validate_shader(b->shader, NULL);
@@ -383,4 +387,279 @@ TEST_F(nir_opt_if_test, opt_if_merge_run)
    ASSERT_EQ(adds, 3u);
 
    ASSERT_FALSE(nir_opt_if_merge(b->shader));
+}
+
+TEST_F(nir_opt_if_test, opt_if_merge_redundant_bcsel_of_phi)
+{
+   /* Redundant bcsel(cond, phi(then: x, else: 0), 0) and its logical inverse
+    * bcsel(!cond, 0, phi(then: x, else: 0)) simplify to phi, allowing
+    * consecutive same-condition ifs to merge.
+    */
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *cond = nir_ine(b, in_def, zero);
+   nir_def *ncond = nir_inot(b, cond);
+
+   nir_if *first = nir_push_if(b, cond);
+   nir_def *a = nir_iadd_imm(b, in_def, 1);
+   nir_pop_if(b, NULL);
+   nir_def *p1 = nir_if_phi(b, a, zero);
+   nir_def *s1 = nir_bcsel(b, cond, p1, zero);
+
+   nir_push_if(b, cond);
+   nir_def *bval = nir_iadd_imm(b, s1, 2);
+   nir_pop_if(b, NULL);
+   nir_def *p2 = nir_if_phi(b, bval, zero);
+   nir_def *s2 = nir_bcsel(b, ncond, zero, p2);
+
+   nir_push_if(b, cond);
+   nir_def *cval = nir_iadd_imm(b, s2, 3);
+   nir_pop_if(b, NULL);
+   nir_def *p3 = nir_if_phi(b, cval, zero);
+
+   /* Non-matching fallback value must NOT be simplified away. */
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *keep = nir_bcsel(b, cond, p3, one);
+   nir_store_var(b, out_var, keep, 1);
+
+   ASSERT_TRUE(nir_opt_if_merge(b->shader));
+   nir_validate_shader(b->shader, NULL);
+
+   unsigned ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b->impl->body)
+      ifs += node->type == nir_cf_node_if;
+   ASSERT_EQ(ifs, 1u);
+
+   unsigned bcsels = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         bcsels += instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel;
+      }
+   }
+   ASSERT_EQ(bcsels, 1u);
+
+   unsigned adds = 0;
+   nir_foreach_instr(instr, nir_if_first_then_block(first)) {
+      adds += instr->type == nir_instr_type_alu &&
+              nir_instr_as_alu(instr)->op == nir_op_iadd;
+   }
+   ASSERT_EQ(adds, 3u);
+
+   ASSERT_FALSE(nir_opt_if_merge(b->shader));
+}
+
+TEST_F(nir_opt_if_test, opt_if_fuse_successor_recursive)
+{
+   /* Tests that opt_if_fuse_successor recursively fuses the successor
+    * and removes phis from unreachable blocks when at least one half
+    * always ends in some kind of unconditional jump.
+    *
+    * block b0: // preds:
+    * 32    %0 = deref_var &in (shader_in int)
+    * 32    %1 = @load_deref (%0) (access=none)
+    * 32    %2 = load_const (0x00000000)
+    * 1     %3 = ine %1, %2 (0x0)
+    * if %3 {
+    *     block b1: // preds: b0
+    *     32     %4 = @read_first_invocation (%1)
+    * } else {
+    *     block b2: // preds: b0
+    *     32    %5 = load_const (0x00000001)
+    *     1     %6 = ine %1, %5 (0x1)
+    *     if %6 {
+    *         block b3: // preds: b2
+    *         return
+    *     } else {
+    *         block b4: // preds: b2
+    *         halt
+    *     }
+    *     block b5: // preds:
+    *     32     %7 = undefined
+    * }
+    * block b6: // preds: b1, b5
+    * 32    %8 = phi b1: %4 b5: %7
+    * 32    %9 = deref_var &out (shader_out int)
+    *            @store_deref (%9, %8) (wrmask=x, access=none)
+    * block b7:
+    *
+    */
+
+   nir_def *dummy_1, *dummy_2;
+
+   nir_push_if(b, nir_ine_imm(b, in_def, 0));
+   {
+      dummy_1 = nir_read_first_invocation(b, in_def);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_push_if(b, nir_ine_imm(b, in_def, 1));
+      {
+         nir_jump(b, nir_jump_return);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_jump(b, nir_jump_halt);
+      }
+      nir_pop_if(b, NULL);
+
+      dummy_2 = nir_undef(b, 1, 32);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def *dummy_phi = nir_if_phi(b, dummy_1, dummy_2);
+
+   nir_store_var(b, out_var, dummy_phi, 1);
+
+   ASSERT_TRUE(nir_opt_if(b->shader, (nir_opt_if_options) 0));
+
+   nir_validate_shader(b->shader, NULL);
+
+   check_nir_string(NIR_REFERENCE_SHADER(R"(
+      shader: MESA_SHADER_COMPUTE
+      name: nir_opt_if_test
+      workgroup_size: 1, 1, 1
+      max_subgroup_size: 128
+      min_subgroup_size: 1
+      decl_var shader_in INTERP_MODE_SMOOTH none int in (0.x, 0, 0)
+      decl_var shader_out INTERP_MODE_SMOOTH none int out (0.x, 0, 0)
+      decl_function main () (entrypoint)
+
+      impl main {
+          block b0:   // preds:
+          32     %0 = undefined
+          32     %1 = deref_var &in (shader_in int)
+          32     %2 = @load_deref (%1) (access=none)
+          32     %3 = load_const (0x00000000)
+          1      %4 = ine %2, %3 (0x0)
+          1      %5 = inot %4
+                      // succs: b1 b5
+          if %5 {
+              block b1:   // preds: b0
+              32     %6 = load_const (0x00000001)
+              1      %7 = ine %3 (0x0), %6 (0x1)
+                          // succs: b2 b3
+              if %7 {
+                  block b2:// preds: b1
+                  return
+                  // succs: b7
+              } else {
+                  block b3:  // preds: b1, succs: b4
+              }
+              block b4:// preds: b3
+              halt
+              // succs: b7
+          } else {
+              block b5:  // preds: b0, succs: b6
+          }
+          block b6:   // preds: b5
+          32     %8 = @read_first_invocation (%2)
+          32     %9 = deref_var &out (shader_out int)
+                      @store_deref (%9, %8) (wrmask=x, access=none)
+                      // succs: b7
+          block b7:
+      }
+   )"));
+}
+
+TEST_F(nir_opt_if_test, opt_if_fuse_successor_break)
+{
+   /* We need to make sure phi sources are updated when a break block is moved.
+    * Earlier versions had lowered phi sources to registers to avoid verifying
+    * that these cases are handled correctly.
+    *
+    * block b0: // preds:
+    * 32    %0 = deref_var &in (shader_in int)
+    * 32    %1 = @load_deref (%0) (access=none)
+    * loop {
+    *     block b1: // preds: b0
+    *     32    %2 = load_const (0x00000000)
+    *     1     %3 = ine %1, %2 (0x0)
+    *     if %3 {
+    *         block b2: // preds: b1
+    *         32    %4 = load_const (0x00000001)
+    *         break
+    *     } else {
+    *         block b3: // preds: b1
+    *         32    %5 = load_const (0x00000002)
+    *         break
+    *     }
+    *     block b4: // preds:
+    * }
+    * block b5:   // preds: b2, b3
+    * 32    %6 = phi b2: %4 b3: %5
+    * 32    %7 = deref_var &out (shader_out int)
+    *            @store_deref (%7, %6) (wrmask=x, access=none)
+    * block b6:
+    */
+
+   nir_def *dummy_1, *dummy_2;
+
+   nir_push_loop(b);
+   {
+      nir_push_if(b, nir_ine_imm(b, in_def, 0));
+      {
+         dummy_1 = nir_imm_int(b, 1);
+         nir_jump(b, nir_jump_break);
+      }
+      nir_push_else(b, NULL);
+      {
+         dummy_2 = nir_imm_int(b, 2);
+         nir_jump(b, nir_jump_break);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_phi_instr *phi_instr = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi_instr->instr, &phi_instr->def, 1, 32);
+   nir_phi_instr_add_src(phi_instr, nir_def_block(dummy_1), dummy_1);
+   nir_phi_instr_add_src(phi_instr, nir_def_block(dummy_2), dummy_2);
+   nir_builder_instr_insert(b, &phi_instr->instr);
+   nir_store_var(b, out_var, &phi_instr->def, 1);
+
+   ASSERT_TRUE(nir_opt_if(b->shader, (nir_opt_if_options) 0));
+
+   nir_validate_shader(b->shader, NULL);
+
+   check_nir_string(NIR_REFERENCE_SHADER(R"(
+      shader: MESA_SHADER_COMPUTE
+      name: nir_opt_if_test
+      workgroup_size: 1, 1, 1
+      max_subgroup_size: 128
+      min_subgroup_size: 1
+      decl_var shader_in INTERP_MODE_SMOOTH none int in (0.x, 0, 0)
+      decl_var shader_out INTERP_MODE_SMOOTH none int out (0.x, 0, 0)
+      decl_function main () (entrypoint)
+
+      impl main {
+          block b0:  // preds:
+          32    %0 = deref_var &in (shader_in int)
+          32    %1 = @load_deref (%0) (access=none)
+                     // succs: b1
+          loop {
+              block b1:  // preds: b0
+              32    %2 = load_const (0x00000000)
+              1     %3 = ine %1, %2 (0x0)
+                         // succs: b2 b3
+              if %3 {
+                  block b2:  // preds: b1
+                  32    %4 = load_const (0x00000001)
+                             break
+                             // succs: b5
+              } else {
+                  block b3:  // preds: b1, succs: b4
+              }
+              block b4:  // preds: b3
+              32    %5 = load_const (0x00000002)
+                         break
+                         // succs: b5
+          }
+          block b5:  // preds: b2 b4
+          32    %6 = phi b2: %4 (0x1), b4: %5 (0x2)
+          32    %7 = deref_var &out (shader_out int)
+                     @store_deref (%7, %6) (wrmask=x, access=none)
+                     // succs: b6
+          block b6:
+      }
+   )"));
 }

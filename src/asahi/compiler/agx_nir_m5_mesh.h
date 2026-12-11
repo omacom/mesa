@@ -51,6 +51,9 @@ struct agx_m5_mesh_varyings {
    /* G17P and M5 lines: root byte offset of the signed line row bias
     * (0: none), see agx_nir_lower_gen1_mesh and m5_mesh_line_bias. */
    uint16_t line_bias_root_B;
+   /* G17P and M5 lines: root byte offset of viewport/flags for Bresenham line
+    * stipple setup (0: none). */
+   uint16_t line_stipple_root_B;
    /* G17P: the layer is a per-vertex VARYING_SLOT_LAYER output that every
     * vertex of a workgroup writes with the same value (hk's multiview
     * lowering writes the view index). It goes straight to each vertex's
@@ -77,8 +80,8 @@ void agx_mesh_spill_claim(nir_builder *b, unsigned root_B, unsigned word_B,
 void agx_mesh_spill_store(nir_builder *b, const struct agx_mesh_spill *spill,
                           nir_def *value, nir_def *offset, unsigned align);
 void agx_mesh_spill_return(nir_builder *b, const struct agx_mesh_spill *spill,
-                           unsigned lanes, const unsigned (*ranges)[2],
-                           unsigned count);
+                           unsigned lanes, const unsigned (*ranges)[3],
+                           unsigned count, bool release);
 
 
 
@@ -97,6 +100,13 @@ bool agx_nir_lower_m5_task(nir_shader *shader, unsigned max_payload_B,
                            bool grid_record);
 bool agx_nir_lower_m5_mesh_task_record(nir_shader *shader);
 bool agx_gen1_mesh_gather_varyings(const nir_shader *, struct agx_m5_mesh_varyings *);
+void agx_mesh_reserve_line_stipple(struct agx_m5_mesh_varyings *v, bool m5_mesh,
+                                   uint16_t root_B);
+struct nir_def *agx_nir_mesh_line_stipple_record(struct nir_builder *b,
+                                                 struct nir_def *p0,
+                                                 struct nir_def *p1,
+                                                 uint16_t root_B,
+                                                 bool z_already_0_1);
 bool agx_nir_lower_gen1_mesh(nir_shader *, struct agx_m5_mesh_varyings *);
 void agx_gen1_mesh_record_layout(struct agx_m5_mesh_varyings *);
 bool agx_nir_lower_gen1_mesh_fragment_layout(nir_shader *, const struct agx_m5_mesh_varyings *);

@@ -533,7 +533,8 @@ instr_may_alias_or_sync(const nir_instr *instr)
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    if (nir_intrinsic_has_access(intr) &&
-       (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return true;
 
    switch (intr->intrinsic) {

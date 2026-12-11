@@ -23,6 +23,7 @@ uint64_t hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
 struct hk_agx3_plan_args;
 
 void hk_gen1_rq_finish(struct hk_device *dev);
+void hk_host_as_device_finish(struct hk_device *dev);
 VkResult hk_device_init_accel_struct_state(struct hk_device *device);
 void hk_device_finish_accel_struct_state(struct hk_device *device);
 void hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer);

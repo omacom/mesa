@@ -600,7 +600,7 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     * 32-bit pointer for this in 3D rather than a full 48 like we have for
     * compute.
     */
-   P_IMMD(p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, 0xff << 24);
+   P_IMMD(p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, 0xffu << 24);
 
    for (uint32_t group = 0; group < 5; group++) {
       for (uint32_t slot = 0; slot < 16; slot++) {
@@ -1115,7 +1115,6 @@ get_depth_stencil_plane_params(struct nvk_image_view *iview,
                                uint32_t plane,
                                uint32_t layer_count,
                                uint64_t *addr_out,
-                               uint32_t *base_array_layer_out,
                                uint32_t *mip_level_out,
                                struct nil_image *image_out)
 {
@@ -1124,7 +1123,6 @@ get_depth_stencil_plane_params(struct nvk_image_view *iview,
 
    uint64_t addr = nvk_image_base_address(image, plane);
    uint32_t mip_level = iview->vk.base_mip_level;
-   uint32_t base_array_layer = iview->vk.base_array_layer;
 
    if (nil_image.dim == NIL_IMAGE_DIM_3D) {
       uint64_t level_offset_B;
@@ -1132,7 +1130,6 @@ get_depth_stencil_plane_params(struct nvk_image_view *iview,
                                                  &level_offset_B);
       addr += level_offset_B;
       mip_level = 0;
-      base_array_layer = 0;
       assert(layer_count <= iview->vk.extent.depth);
    } else {
       assert(layer_count <= iview->vk.layer_count);
@@ -1142,7 +1139,6 @@ get_depth_stencil_plane_params(struct nvk_image_view *iview,
    addr += level->offset_B;
 
    *addr_out = addr;
-   *base_array_layer_out = base_array_layer;
    *mip_level_out = mip_level;
    *image_out = nil_image;
 }
@@ -1395,10 +1391,10 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       const struct nvk_image *image = (struct nvk_image *)iview->vk.image;
 
       uint64_t addr;
-      uint32_t base_array_layer, mip_level;
+      uint32_t mip_level;
       struct nil_image nil_image;
       get_depth_stencil_plane_params(iview, 0, layer_count, &addr,
-                                     &base_array_layer, &mip_level,
+                                     &mip_level,
                                      &nil_image);
 
       const struct nil_image_level *level = &nil_image.levels[mip_level];
@@ -1452,11 +1448,11 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       P_NV9097_SET_ZT_SIZE_A(p, row_stride_el);
       P_NV9097_SET_ZT_SIZE_B(p, level_extent_sa.height);
       P_NV9097_SET_ZT_SIZE_C(p, {
-         .third_dimension  = base_array_layer + layer_count,
+         .third_dimension  = iview->vk.base_array_layer + layer_count,
          .control          = CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
       });
 
-      P_IMMD(p, NV9097, SET_ZT_LAYER, base_array_layer);
+      P_IMMD(p, NV9097, SET_ZT_LAYER, iview->vk.base_array_layer);
 
       P_IMMD(p, NV9097, SET_Z_COMPRESSION, image->is_compressed);
       if (nvk_cmd_buffer_3d_cls(cmd) >= MAXWELL_B) {
@@ -1472,8 +1468,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if (nvk_cmd_buffer_3d_cls(cmd) >= BLACKWELL_A &&
           (image->separate_zs || image->vk.format == VK_FORMAT_S8_UINT)) {
          get_depth_stencil_plane_params(iview, image->separate_zs, layer_count,
-                                        &addr, &base_array_layer, &mip_level,
-                                        &nil_image);
+                                        &addr, &mip_level, &nil_image);
          struct nil_Extent4D_Samples level_extent_sa =
             nil_image_level_extent_sa(&nil_image, mip_level);
          p_format = nil_image.format.p_format;
@@ -2563,6 +2558,11 @@ nvk_flush_ia_state(struct nvk_cmd_buffer *cmd)
       P_IMMD(p, NV9097, SET_DA_PRIMITIVE_RESTART,
              dyn->ia.primitive_restart_enable && !has_mesh_shader);
    }
+
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX)) {
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+      P_IMMD(p, NV9097, SET_DA_PRIMITIVE_RESTART_INDEX, dyn->ia.primitive_restart_index);
+   }
 }
 
 static void
@@ -2729,9 +2729,12 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
    struct nv_push *p =
       nvk_cmd_buffer_push(cmd, 18 * viewport_count + 4 * NVK_MAX_VIEWPORTS);
 
-   /* Nothing to do for MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT */
-
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+   /* The runtime only flags viewports and scissors that changed, but slots
+    * at or past the old count may never have been written to the hardware,
+    * so re-emit them all when the count changes.
+    */
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE) ||
        vp_broadcast_dirty) {
@@ -2753,7 +2756,9 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
          P_IMMD(p, NV9097, SET_SCISSOR_ENABLE(i), V_FALSE);
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) || vp_broadcast_dirty) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+       vp_broadcast_dirty) {
       for (unsigned i = 0; i < scissor_count; i++) {
          const VkRect2D *s = &dyn->vp.scissors[need_turing_vp_broadcast ? 0 : i];
          nvk_emit_scissor(cmd, p, s, i);
@@ -4037,7 +4042,7 @@ nvk_mme_set_write_mask(struct mme_builder *b)
       mme_free_reg(b, val);
 
       /* Check if all masks are common */
-      struct mme_value temp = mme_add(b, mask, mme_imm(BITFIELD_RANGE(0, 4)));
+      struct mme_value temp = mme_and(b, mask, mme_imm(BITFIELD_RANGE(0, 4)));
       mme_if(b, ine, first, temp) {
          mme_mov_to(b, common_mask, mme_zero());
       }
@@ -4051,6 +4056,50 @@ nvk_mme_set_write_mask(struct mme_builder *b)
    mme_mthd(b, NV9097_SET_SINGLE_CT_WRITE_CONTROL);
    mme_emit(b, common_mask);
 }
+
+const struct nvk_mme_test_case nvk_mme_set_write_mask_tests[] = {{
+   .params = (uint32_t[]) { 1, 0x0 },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x0000 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
+      { }
+   },
+}, {
+   .params = (uint32_t[]) { 1, 0xf },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x1111 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
+      { }
+   },
+}, {
+   .params = (uint32_t[]) { 8, 0x0f0f8421 },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x0001 },
+      { NV9097_SET_CT_WRITE(1), 0x0010 },
+      { NV9097_SET_CT_WRITE(2), 0x0100 },
+      { NV9097_SET_CT_WRITE(3), 0x1000 },
+      { NV9097_SET_CT_WRITE(4), 0x1111 },
+      { NV9097_SET_CT_WRITE(5), 0x0000 },
+      { NV9097_SET_CT_WRITE(6), 0x1111 },
+      { NV9097_SET_CT_WRITE(7), 0x0000 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 0 },
+      { }
+   },
+}, {
+   .params = (uint32_t[]) { 8, 0xffffffff },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x1111 },
+      { NV9097_SET_CT_WRITE(1), 0x1111 },
+      { NV9097_SET_CT_WRITE(2), 0x1111 },
+      { NV9097_SET_CT_WRITE(3), 0x1111 },
+      { NV9097_SET_CT_WRITE(4), 0x1111 },
+      { NV9097_SET_CT_WRITE(5), 0x1111 },
+      { NV9097_SET_CT_WRITE(6), 0x1111 },
+      { NV9097_SET_CT_WRITE(7), 0x1111 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
+      { }
+   },
+}, {}};
 
 static void
 nvk_flush_cb_state(struct nvk_cmd_buffer *cmd)
@@ -4184,6 +4233,23 @@ nvk_flush_cb_state(struct nvk_cmd_buffer *cmd)
    }
 }
 
+static void
+nvk_flush_feedback_loops_state(struct nvk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+      bool zs_loop_enable = dyn->feedback_loops &
+         (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
+      P_IMMD_WORD(p, NV9097, SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS,
+                  zs_loop_enable ? ACCUMULATED_PRIM_AREA_THRESHOLD_LATEZ_ALWAYS
+                                 : ACCUMULATED_PRIM_AREA_THRESHOLD__512);
+   }
+}
+
 void
 nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
 {
@@ -4203,6 +4269,7 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
    nvk_flush_ms_state(cmd);
    nvk_flush_ds_state(cmd);
    nvk_flush_cb_state(cmd);
+   nvk_flush_feedback_loops_state(cmd);
 
    vk_dynamic_graphics_state_clear_dirty(dyn);
 }
@@ -4403,6 +4470,8 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
 static void
 nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
 {
+   nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
    nvk_cmd_flush_gfx_dynamic_state(cmd);
    nvk_cmd_flush_gfx_shaders(cmd);
@@ -4500,6 +4569,20 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    const VkDeviceAddressRangeKHR addr_range = pInfo->addressRange;
+
+   /* From the Vulkan 1.4.348 spec, vkCmdSetPrimitiveRestartIndexEXT():
+    *
+    *    "Binding an index buffer invalidates the custom index value."
+    *
+    * Index buffer binding can happen via CmdBindIndexBuffer3KHR() or DGC with
+    * VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT and are handled by the
+    * MME macro.
+    *
+    * This macro already invalidate the primitive restart index so we skip
+    * dynanmic state invalidation here.
+    */
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_index =
+      vk_index_to_restart(pInfo->indexType);
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_IB));

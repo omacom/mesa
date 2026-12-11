@@ -2,6 +2,10 @@
 #include <gtest/gtest.h>
 #include "agx_builder.h"
 #include "agx_test.h"
+extern "C" {
+#include "agx3_transcode.h"
+#include "util/u_dynarray.h"
+}
 
 /* A cube sample gets its own CEM scratch: an undefined four-word vector it
  * reads, defined right before it, so RA places the scratch rather than the
@@ -299,4 +303,77 @@ TEST(AGX3CubeScratch, Agx3bOwnScratchHardwareAndOptionalBudgets)
       agx_validate(b->shader, "agx3b cube plus 2d-array offset");
       ralloc_free(mem);
    }
+}
+
+/* On G18G (AGX3D), 2D multisample-array loads need four scratch halves below
+ * half 128 for normalized layer and 32-bit sample staging. Reserving the
+ * AGX3C low scratch bank lets high-pressure shaders keep the full register
+ * file while still packing and transcoding cleanly. */
+TEST(AGX3CubeScratch, G18GMsArrayUsesLowScratchUnderHighPressure)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   agx_shader_info out = {};
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index p4 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index p6 = agx_preload(b, agx_register(12, AGX_SIZE_32));
+
+   /* Push live register pressure above half 128 across the MS-array load. */
+   const unsigned nr_live = 72;
+   agx_index live[72];
+   for (unsigned i = 0; i < nr_live; ++i)
+      live[i] = agx_iadd(b, p4, agx_immediate(i + 1), 0);
+
+   agx_index c_vals[3];
+   for (unsigned c = 0; c < 3; ++c)
+      c_vals[c] = agx_mov_imm(b, 32, c);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_instr *collect = agx_collect_to(b, coords, 3);
+   for (unsigned c = 0; c < 3; ++c)
+      collect->src[c] = c_vals[c];
+
+   agx_index loaded = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_load_to(b, loaded, coords, agx_immediate(0),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       agx_immediate(0), agx_null(), AGX_DIM_2D_MS_ARRAY,
+                       AGX_LOD_MODE_AUTO_LOD, 0xf, false, false);
+   agx_instr *split = agx_split(b, 4, loaded);
+   for (unsigned c = 0; c < 4; ++c)
+      split->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index acc = agx_iadd(b, p4, p6, 0);
+   acc = agx_iadd(b, acc, split->dest[0], 0);
+   for (unsigned i = 0; i < nr_live; ++i)
+      acc = agx_iadd(b, acc, live[i], 0);
+   agx_export(b, acc, 16);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   ASSERT_TRUE(b->shader->agx3_cem_low_scratch);
+   EXPECT_GE(b->shader->max_reg, 128u);
+   agx_validate(b->shader, "g18g ms-array high pressure");
+   agx_lower_pseudo(b->shader);
+
+   struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+      << "G18G MS-array pack failed: " << agx3_last_pack_refusal();
+   const char *why = NULL;
+   unsigned fail_off = 0;
+   EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+      << "G18G MS-array transcode failed: " << (why ? why : "?");
+   util_dynarray_fini(&bin);
+   ralloc_free(mem);
 }

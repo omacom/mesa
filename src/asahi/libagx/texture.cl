@@ -388,10 +388,13 @@ libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
     */
    uint64_t addr =
       d.address + ((uint64_t)(coord * 3 + d.buffer_offset_sw)) * 4;
-   typedef uint3 __attribute__((aligned(4))) uint3_align4;
-   constant uint3_align4 *data = (constant uint3_align4 *)addr;
+   /* vload3 reads exactly three words. Dereferencing a uint3 pointer may load
+    * four (an OpenCL uint3 occupies 16 bytes), which runs past the end of the
+    * buffer on its last element.
+    */
+   uint3 data = vload3(0, (constant uint *)addr);
 
-   return (uint4)(*data, is_float ? as_uint(1.0f) : 1);
+   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
 }
 
 uint

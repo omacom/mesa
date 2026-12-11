@@ -137,6 +137,10 @@ enum
    DBG_NO_FAST_DISPLAY_LIST,
    DBG_NO_DMA_SHADERS,
    DBG_IB_CACHES_FLUSH,
+   DBG_BO_HISTORY,
+   DBG_BO_LIST_ALL,
+   DBG_NO_COMPUTE,
+   DBG_NO_DMA,
 
    /* 3D engine options: */
    DBG_NO_NGG,
@@ -158,7 +162,6 @@ enum
    DBG_DCC_STORE,
    DBG_NO_DCC_MSAA,
    DBG_NO_FMASK,
-   DBG_NO_DMA,
 
    DBG_FORCE_GFX_BLIT,
    DBG_FORCE_COMPUTE_BLIT,
@@ -175,6 +178,8 @@ enum
    DBG_SAFE,
    DBG_SAFER,
    DBG_SAFEST,
+
+   DBG_USE_RADEON,
 
    DBG_COUNT
 };
@@ -233,23 +238,23 @@ enum
 #define DBG(name)       (1ull << DBG_##name)
 
 #define SI_BIND_CONSTANT_BUFFER_SHIFT     0
-#define SI_BIND_SHADER_BUFFER_SHIFT       6
-#define SI_BIND_IMAGE_BUFFER_SHIFT        12
-#define SI_BIND_SAMPLER_BUFFER_SHIFT      18
-#define SI_BIND_OTHER_BUFFER_SHIFT        24
+#define SI_BIND_SHADER_BUFFER_SHIFT       SI_NUM_SHADERS
+#define SI_BIND_IMAGE_BUFFER_SHIFT        (SI_NUM_SHADERS * 2)
+#define SI_BIND_SAMPLER_BUFFER_SHIFT      (SI_NUM_SHADERS * 3)
+#define SI_BIND_OTHER_BUFFER_SHIFT        (SI_NUM_SHADERS * 4)
 
-/* Bind masks for all 6 shader stages. */
-#define SI_BIND_CONSTANT_BUFFER_ALL       (0x3f << SI_BIND_CONSTANT_BUFFER_SHIFT)
-#define SI_BIND_SHADER_BUFFER_ALL         (0x3f << SI_BIND_SHADER_BUFFER_SHIFT)
-#define SI_BIND_IMAGE_BUFFER_ALL          (0x3f << SI_BIND_IMAGE_BUFFER_SHIFT)
-#define SI_BIND_SAMPLER_BUFFER_ALL        (0x3f << SI_BIND_SAMPLER_BUFFER_SHIFT)
+/* Bind masks for all shader stages. */
+#define SI_BIND_CONSTANT_BUFFER_ALL       (BITFIELD64_MASK(SI_NUM_SHADERS) << SI_BIND_CONSTANT_BUFFER_SHIFT)
+#define SI_BIND_SHADER_BUFFER_ALL         (BITFIELD64_MASK(SI_NUM_SHADERS) << SI_BIND_SHADER_BUFFER_SHIFT)
+#define SI_BIND_IMAGE_BUFFER_ALL          (BITFIELD64_MASK(SI_NUM_SHADERS) << SI_BIND_IMAGE_BUFFER_SHIFT)
+#define SI_BIND_SAMPLER_BUFFER_ALL        (BITFIELD64_MASK(SI_NUM_SHADERS) << SI_BIND_SAMPLER_BUFFER_SHIFT)
 
-#define SI_BIND_CONSTANT_BUFFER(shader)   ((1 << (shader)) << SI_BIND_CONSTANT_BUFFER_SHIFT)
-#define SI_BIND_SHADER_BUFFER(shader)     ((1 << (shader)) << SI_BIND_SHADER_BUFFER_SHIFT)
-#define SI_BIND_IMAGE_BUFFER(shader)      ((1 << (shader)) << SI_BIND_IMAGE_BUFFER_SHIFT)
-#define SI_BIND_SAMPLER_BUFFER(shader)    ((1 << (shader)) << SI_BIND_SAMPLER_BUFFER_SHIFT)
-#define SI_BIND_VERTEX_BUFFER             (1 << (SI_BIND_OTHER_BUFFER_SHIFT + 0))
-#define SI_BIND_STREAMOUT_BUFFER          (1 << (SI_BIND_OTHER_BUFFER_SHIFT + 1))
+#define SI_BIND_CONSTANT_BUFFER(shader)   (BITFIELD64_BIT(shader) << SI_BIND_CONSTANT_BUFFER_SHIFT)
+#define SI_BIND_SHADER_BUFFER(shader)     (BITFIELD64_BIT(shader) << SI_BIND_SHADER_BUFFER_SHIFT)
+#define SI_BIND_IMAGE_BUFFER(shader)      (BITFIELD64_BIT(shader) << SI_BIND_IMAGE_BUFFER_SHIFT)
+#define SI_BIND_SAMPLER_BUFFER(shader)    (BITFIELD64_BIT(shader) << SI_BIND_SAMPLER_BUFFER_SHIFT)
+#define SI_BIND_VERTEX_BUFFER             BITFIELD64_BIT(SI_BIND_OTHER_BUFFER_SHIFT + 0)
+#define SI_BIND_STREAMOUT_BUFFER          BITFIELD64_BIT(SI_BIND_OTHER_BUFFER_SHIFT + 1)
 
 /* Only 32-bit buffer allocations are supported, gallium doesn't support more
  * at the moment.
@@ -271,7 +276,7 @@ struct si_resource {
    uint8_t bo_alignment_log2;
    enum radeon_bo_domain domains:8;
    enum radeon_bo_flag flags:16;
-   unsigned bind_history; /* bitmask of SI_BIND_xxx_BUFFER */
+   uint64_t bind_history; /* bitmask of SI_BIND_xxx_BUFFER */
 
    /* The buffer range which is initialized (with a write transfer,
     * streamout, DMA, or as a random access target). The rest of
@@ -349,7 +354,7 @@ struct si_texture {
    bool db_compatible : 1;
    bool can_sample_z : 1;
    bool can_sample_s : 1;
-   bool need_flush_after_depth_decompression: 1;
+   bool htile_pipe_misaligned : 1; /* see ac_surface_is_meta_pipe_misaligned */
    bool gfx12_force_disable_hiz : 1;
 
    /* We need to track DCC dirtiness, because st/dri usually calls
@@ -707,6 +712,7 @@ struct si_framebuffer {
    bool any_dst_linear;
    bool CB_has_shader_readable_metadata;
    bool DB_has_shader_readable_metadata;
+   bool DB_meta_pipe_misaligned;
    bool all_DCC_pipe_aligned;
    bool has_dcc_msaa;
    bool disable_vrs_flat_shading;
@@ -853,7 +859,8 @@ struct si_small_prim_cull_info {
 struct si_vertex_state {
    struct pipe_vertex_state b;
    struct si_vertex_elements velems;
-   uint32_t descriptors[4 * SI_MAX_ATTRIBS];
+   /* GFX13: 5 dwords per descriptor; GFX6-12: 4 dwords per descriptor. */
+   uint32_t descriptors[5 * SI_MAX_ATTRIBS];
 };
 
 typedef void (*pipe_draw_vertex_state_func)(struct pipe_context *ctx,
@@ -1272,14 +1279,26 @@ struct si_context {
    void (*emit_spi_map[33])(struct si_context *sctx, unsigned index);
 
    /* SQTT */
-   struct ac_sqtt *sqtt;
-   struct ac_spm spm;
-   struct pipe_fence_handle *last_sqtt_fence;
-   enum rgp_sqtt_marker_event_type sqtt_next_event;
-   bool sqtt_enabled;
-   struct si_sqtt_timestamp sqtt_timestamp;
-   uint64_t sqtt_device_id;
-   uint32_t sqtt_cb_id;
+   struct {
+      struct ac_sqtt *data;
+      struct radeon_cmdbuf *start_cs[2];
+      struct radeon_cmdbuf *stop_cs[2];
+      struct ac_spm spm;
+      struct pipe_fence_handle *last_fence;
+      enum rgp_sqtt_marker_event_type next_event;
+      enum {
+         SQTT_STATUS_OFF,
+         SQTT_STATUS_TRACING,
+         SQTT_STATUS_STOPPING
+      } status;
+      struct si_sqtt_timestamp timestamp;
+      uint64_t device_id;
+      uint32_t cb_id;
+
+      enum ac_rgp_capture_mode mode;
+      int start_frame, end_frame;
+      char *trigger_file;
+   } sqtt;
 
    bool perfetto_enabled;
 
@@ -1348,7 +1367,7 @@ void si_barrier_after_simple_buffer_op(struct si_context *sctx, unsigned flags,
 void si_fb_barrier_before_rendering(struct si_context *sctx);
 void si_fb_barrier_after_rendering(struct si_context *sctx, unsigned flags);
 void si_barrier_before_image_fast_clear(struct si_context *sctx, unsigned types);
-void si_barrier_after_image_fast_clear(struct si_context *sctx);
+void si_barrier_after_image_fast_clear(struct si_context *sctx, unsigned types);
 void si_init_barrier_functions(struct si_context *sctx);
 
 /* si_buffer.c */
@@ -1370,7 +1389,7 @@ struct pipe_resource *si_buffer_from_winsys_buffer(struct pipe_screen *screen,
                                                    bool take_ownership);
 void si_replace_buffer_storage(struct pipe_context *ctx, struct pipe_resource *dst,
                                struct pipe_resource *src, unsigned num_rebinds,
-                               uint32_t rebind_mask, uint32_t delete_buffer_id);
+                               uint64_t rebind_mask, uint32_t delete_buffer_id);
 bool si_reallocate_buffer_change_flags(struct si_context *sctx, struct pipe_resource *buf,
                                        unsigned usage, unsigned bind);
 void si_init_screen_buffer_functions(struct si_screen *sscreen);
@@ -1500,7 +1519,8 @@ void si_auto_log_cs(void *data, struct u_log_context *log);
 void si_log_hw_flush(struct si_context *sctx);
 void si_init_debug_functions(struct si_context *sctx);
 void si_check_vm_faults(struct si_context *sctx, struct radeon_saved_cs *saved);
-void si_print_current_ib(struct si_context *sctx, FILE *f);
+void si_print_current_ib(struct si_context *sctx, struct radeon_cmdbuf *cs,
+                         enum amd_ip_type ip_type, FILE *f);
 
 /* si_debug_gfx_compute.c */
 MESAPROC bool si_replace_shader(unsigned num, struct si_shader_binary *binary) TAILB;
@@ -1561,13 +1581,10 @@ struct si_context *si_get_aux_context(struct si_screen *sscreen, struct si_aux_c
 void si_put_aux_context_flush(struct si_aux_context *ctx);
 
 /* si_perfcounters.c */
-void si_init_perfcounters(struct si_screen *screen);
 void si_destroy_perfcounters(struct si_screen *screen);
-void si_inhibit_clockgating(struct si_context *sctx, struct radeon_cmdbuf *cs, bool inhibit);
-void si_pc_emit_shaders(struct radeon_cmdbuf *cs, unsigned shaders);
-void si_emit_spm_setup(struct si_context *sctx, struct radeon_cmdbuf *cs);
-bool si_spm_init(struct si_context *sctx);
-void si_spm_finish(struct si_context *sctx);
+void si_emit_spm_setup(struct si_context *sctx, struct ac_spm *spm, struct radeon_cmdbuf *cs);
+bool si_spm_init(struct si_context *sctx, struct ac_spm *spm);
+void si_spm_finish(struct si_context *sctx, struct ac_spm *spm);
 
 /* si_query.c */
 void si_init_screen_query_functions(struct si_screen *sscreen);
@@ -1822,13 +1839,16 @@ static inline void si_make_CB_shader_coherent(struct si_context *sctx, unsigned 
 }
 
 static inline void si_make_DB_shader_coherent(struct si_context *sctx, unsigned num_samples,
-                                              bool include_stencil, bool shaders_read_metadata)
+                                              bool include_stencil, bool shaders_read_metadata,
+                                              bool meta_pipe_misaligned)
 {
    sctx->barrier_flags |= AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_VMEM;
    sctx->force_shader_coherency.with_db = false;
 
    if (sctx->gfx_level >= GFX10 && sctx->gfx_level < GFX12) {
-      if (sctx->screen->info.tcc_rb_non_coherent)
+      /* DB and TC access pipe-misaligned metadata through different L2 channels. */
+      if (sctx->screen->info.tcc_rb_non_coherent ||
+          (shaders_read_metadata && meta_pipe_misaligned))
          sctx->barrier_flags |= AC_BARRIER_INV_L2;
       else if (shaders_read_metadata)
          sctx->barrier_flags |= AC_BARRIER_INV_L2_METADATA;
@@ -1967,13 +1987,30 @@ static inline unsigned si_get_num_coverage_samples(struct si_context *sctx)
    return 1;
 }
 
+static inline unsigned
+si_buffer_desc_size_in_dw(enum amd_gfx_level gfx_level)
+{
+   /* On GFX13, vertex and texel buffer descriptors require a separate format dword
+    * used by formatted buffer loads and stores.
+    */
+   return 4 + (gfx_level >= GFX13);
+}
+
 static unsigned ALWAYS_INLINE
 si_num_vbos_in_user_sgprs_inline(enum amd_gfx_level gfx_level)
 {
    /* This decreases CPU overhead if all descriptors are in user SGPRs because we don't
     * have to allocate and count references for the upload buffer.
+    *
+    * Note that GFX13 supports up to 4 vbo descriptors with 4 format dwords and GFX9-12
+    * support up to 5 in user SGPRS.
     */
-   return gfx_level >= GFX9 ? 5 : 1;
+   if (gfx_level >= GFX13)
+      return ARRAY_SIZE(((union si_vbo_args *)0)->gfx13.descriptors);
+   else if (gfx_level >= GFX9)
+      return ARRAY_SIZE(((union si_vbo_args *)0)->gfx9.descriptors);
+   else
+      return ARRAY_SIZE(((union si_vbo_args *)0)->gfx6.descriptors);
 }
 
 static inline

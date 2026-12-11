@@ -756,3 +756,86 @@ TEST(PreambleModifiers, SinkPastLoopsUnreachablePreRegionRefused)
    nir_validate_shader(b.shader, "sink past loops unreachable pre-region post");
    ralloc_free(b.shader);
 }
+
+/* Even when register demand exceeds the whole-shader LICM budget, a pure
+ * loop-invariant chain with net_live_halves <= 0 (e.g. a 6-instr descriptor
+ * size chain whose sole non-uniform input component is dead outside the chain)
+ * must be hoisted out of the loop, while chains with net_live_halves > 0
+ * (input still live in loop, live after loop, or zero-half uniform) must be
+ * rejected. */
+TEST(PreambleModifiers, LicmPressureNeutralPerChain)
+{
+   /* mode 0: net_live_halves == 0 (desc.z dead outside chain; desc.x/y live) -> HOIST
+    * mode 1: net_live_halves > 0 (desc.z also used in loop outside chain)    -> REJECT
+    * mode 2: net_live_halves > 0 (desc.z also used after loop)               -> REJECT
+    * mode 3: net_live_halves > 0 (sole input is 0-half load_preamble)        -> REJECT */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "licm pressure neutral chain");
+
+      /* Exceed budget=64 with 40 live 32-bit values (80 halves) so whole-shader
+       * LICM (LICM_SPEC_ALL, LICM_SPEC_SFU_CHAIN, LICM_SPEC_NONE) skips it. */
+      nir_def *live[40];
+      for (unsigned i = 0; i < 40; ++i)
+         live[i] = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000 + i * 4));
+
+      nir_def *desc =
+         nir_load_global(&b, 4, 32, nir_imm_int64(&b, 0x2000), .align_mul = 16);
+      nir_def *desc_z = mode == 3 ? nir_load_preamble(&b, 1, 32, .base = 8)
+                                  : nir_channel(&b, desc, 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *eight = nir_imm_int(&b, 8);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_def *iv = &iv_phi->def;
+
+      nir_push_if(&b, nir_ieq(&b, iv, eight));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* 6-instruction descriptor-size chain:
+       *   ((desc.z >> 4) & ~3) + ((desc.z & 63) != 0 ? 4 : 0), clamped to 4096. */
+      nir_def *rem_nz = nir_ine_imm(&b, nir_iand_imm(&b, desc_z, 63), 0);
+      nir_def *extra = nir_bcsel(&b, rem_nz, nir_imm_int(&b, 4), nir_imm_int(&b, 0));
+      nir_def *base_sz = nir_iand_imm(&b, nir_ushr_imm(&b, desc_z, 4), ~3u);
+      nir_def *limit = nir_umin(&b, nir_iadd(&b, base_sz, extra),
+                                nir_imm_int(&b, 4096));
+
+      /* Combine with loop-varying iv so acc and live[i] additions stay inside. */
+      nir_def *acc = nir_iadd(&b, iv, limit);
+      acc = nir_iadd(&b, acc, nir_channel(&b, desc, 0));
+      acc = nir_iadd(&b, acc, nir_channel(&b, desc, 1));
+      if (mode == 1)
+         acc = nir_iadd(&b, acc, desc_z);
+      for (unsigned i = 0; i < 40; ++i)
+         acc = nir_iadd(&b, acc, live[i]);
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0x3000), .write_mask = 1,
+                       .align_mul = 4);
+      nir_def *next_iv = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(iv_phi, nir_loop_predecessor_block(loop), zero);
+      nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), next_iv);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &iv_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      if (mode == 2)
+         nir_store_global(&b, desc_z, nir_imm_int64(&b, 0x3004), .write_mask = 1,
+                          .align_mul = 4);
+
+      nir_validate_shader(b.shader, "licm pressure neutral setup");
+      bool progress = agx_nir_opt_licm(b.shader, 64, false);
+      nir_validate_shader(b.shader, "licm pressure neutral post");
+
+      if (mode == 0) {
+         EXPECT_TRUE(progress);
+         EXPECT_EQ(nir_def_block(limit), nir_loop_predecessor_block(loop));
+      } else {
+         EXPECT_FALSE(progress);
+         EXPECT_NE(nir_def_block(limit), nir_loop_predecessor_block(loop));
+      }
+      ralloc_free(b.shader);
+   }
+}

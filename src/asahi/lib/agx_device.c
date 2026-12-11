@@ -121,6 +121,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"verify",    AGX_DBG_VERIFY,   "Check cached launch programs against fresh ones"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    {"hktrace",   AGX_DBG_HKTRACE,  "Vulkan: log compute packing and memory-alias scope decisions"},
+   {"botrace",   AGX_DBG_BOTRACE,  "Log GPU VA binds and BO lifetimes"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -129,6 +130,10 @@ void
 agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 {
    const uint64_t handle = bo->handle;
+
+   agx_bo_trace(dev, "D handle=%u va=%#" PRIx64 " size=%#zx label=%s",
+                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size,
+                bo->label ? bo->label : "-");
 
    /* The application owns the mapping of a host-pointer BO. */
    if (bo->_map && !(bo->flags & AGX_BO_HOST_PTR))
@@ -243,8 +248,16 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    };
 
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
+   /* Before the trace, whose logging may change errno. */
+   const int saved_errno = errno;
+   for (uint32_t i = 0; i < count; ++i) {
+      agx_bo_trace(dev, "%c addr=%#" PRIx64 " range=%#" PRIx64 " handle=%u "
+                   "offset=%#" PRIx64 " flags=%#x ret=%d",
+                   (ops[i].flags & DRM_ASAHI_BIND_UNBIND) ? 'U' : 'B',
+                   (uint64_t)ops[i].addr, (uint64_t)ops[i].range, ops[i].handle,
+                   (uint64_t)ops[i].offset, ops[i].flags, ret);
+   }
    if (ret) {
-      const int saved_errno = errno;
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
               strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
       for (uint32_t i = 0; i < count; ++i) {
@@ -522,12 +535,18 @@ agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
  */
 struct agx_bo *
 agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
-                       enum agx_host_ptr_access access)
+                       unsigned align, enum agx_host_ptr_access access)
 {
    if (!agx_has_userptr(dev)) {
       errno = EOPNOTSUPP;
       return NULL;
    }
+
+   if (align && !util_is_power_of_two_nonzero(align)) {
+      errno = EINVAL;
+      return NULL;
+   }
+   align = MAX2(align, AIL_PAGESIZE);
 
    enum agx_bo_flags flags = AGX_BO_HOST_PTR | AGX_BO_NO_CACHE;
    uint32_t handle = 0;
@@ -556,7 +575,7 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = AIL_PAGESIZE;
+   bo->align = align;
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
@@ -1082,8 +1101,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
 {
    unsigned initialized = 0;
 
-   dev->debug =
-      debug_get_flags_option("ASAHI_MESA_DEBUG", agx_debug_options, 0);
+   /* Prefer AURORA_MESA_DEBUG; fall back to upstream ASAHI_MESA_DEBUG when unset. */
+   const char *debug_env =
+      os_get_option("AURORA_MESA_DEBUG") != NULL ? "AURORA_MESA_DEBUG" : "ASAHI_MESA_DEBUG";
+   dev->debug = debug_get_flags_option(debug_env, agx_debug_options, 0);
 
    ssize_t params_size = -1;
 
@@ -1544,18 +1565,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * capture and replay, on every chip that uses the common allocator: on
     * G13/G14 too, a captured address freed by the application is otherwise
     * handed to the next ordinary allocation, and replaying it fails.
-    * Reserve after all fixed firmware/alias holes; virtio owns its VA. */
-   if (!dev->is_virtio) {
+    * Reserve only when the caller enabled capture/replay (GL and ordinary
+    * Vulkan devices keep that VA in main_heap), after all fixed
+    * firmware/alias holes; virtio owns its VA. */
+   if (dev->reserve_capture_replay && !dev->is_virtio) {
       dev->replay_heap_initialized = agx_capture_replay_heap_init(
          &dev->main_heap, &dev->replay_heap, user_size);
       if (!dev->replay_heap_initialized) {
          fprintf(stderr, "Failed to reserve capture/replay GPU VA\n");
          goto fail;
       }
+   }
 
-      /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
-       * expose the remaining user VA outside [user_start, user_start + 2 *
-       * user_size) as an overflow heap once main_heap is exhausted. */
+   /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
+    * expose the remaining user VA outside [user_start, user_start + 2 *
+    * user_size) as an overflow heap once main_heap is exhausted. Every
+    * device has it, with or without capture/replay. */
+   if (!dev->is_virtio) {
       dev->extra_heap_initialized = agx_extra_user_heap_init(
          dev->chip, &dev->extra_heap, raw_user_start, user_limit, user_start,
          user_size);

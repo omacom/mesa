@@ -235,7 +235,7 @@ check_null_inputs(void)
    assert(!hk_rt_group_stages_valid(&active, 1, NULL));
    assert(hk_rt_group_stages_valid(&empty, 0, NULL));
    hk_rt_write_group_handle(NULL, (struct hk_ray_tracing_group_handle){7});
-   assert(hk_rt_pipeline_stack_size(NULL, 2) == 0);
+   assert(hk_rt_pipeline_stack_size(NULL, 2, true) == 0);
    assert(hk_rt_continuation_stack_size(NULL, 2, true, 16, &max_frame) == 0);
    assert(max_frame == 0);
    assert(hk_rt_group_stack_size(NULL, &active,
@@ -320,26 +320,55 @@ check_pipeline_stack_overflow(void)
       .intersection = 0xc0000000u,
       .any_hit = 0x80000000u,
    };
-   assert(hk_rt_pipeline_stack_size(&isec_ovf, 1) == UINT32_MAX);
+   assert(hk_rt_pipeline_stack_size(&isec_ovf, 1, false) == UINT32_MAX);
 
    /* (recursion_depth - 1) * deeper_level overflow */
    const struct hk_rt_stack_sizes depth_ovf = {
       .closest_hit = 0x40000000u,
    };
-   assert(hk_rt_pipeline_stack_size(&depth_ovf, 8) == UINT32_MAX);
+   assert(hk_rt_pipeline_stack_size(&depth_ovf, 8, false) == UINT32_MAX);
 
-   /* 31 * callable overflow */
+   /* 31 * callable overflow, only when a callable calls another */
    const struct hk_rt_stack_sizes call_ovf = {
       .callable = 0x10000000u,
    };
-   assert(hk_rt_pipeline_stack_size(&call_ovf, 0) == UINT32_MAX);
+   assert(hk_rt_pipeline_stack_size(&call_ovf, 0, true) == UINT32_MAX);
+   assert(hk_rt_pipeline_stack_size(&call_ovf, 0, false) == 0x10000000u);
 
    /* total sum overflow */
    const struct hk_rt_stack_sizes sum_ovf = {
       .raygen = 0xf0000000u,
       .miss = 0x20000000u,
    };
-   assert(hk_rt_pipeline_stack_size(&sum_ovf, 1) == UINT32_MAX);
+   assert(hk_rt_pipeline_stack_size(&sum_ovf, 1, false) == UINT32_MAX);
+}
+
+static void
+check_pipeline_stack_callables(void)
+{
+   /* dEQP-VK.subgroups.ballot_broadcast.ray_tracing.subgroupbroadcast_dvec4:
+    * every stage keeps a 4 KiB dvec4[128] array in its frame, and the
+    * callable calls no other callable. */
+   const struct hk_rt_stack_sizes sizes = {
+      .raygen = 4128,
+      .any_hit = 4128,
+      .closest_hit = 4128,
+      .miss = 4096,
+      .intersection = 4128,
+      .callable = 4096,
+   };
+
+   /* raygen + intersection + any-hit + one callable */
+   assert(hk_rt_pipeline_stack_size(&sizes, 1, false) == 16480);
+   /* 31 callables once a callable calls another */
+   assert(hk_rt_pipeline_stack_size(&sizes, 1, true) == 139360);
+   /* every further level adds a closest-hit frame */
+   assert(hk_rt_pipeline_stack_size(&sizes, 3, false) == 16480 + 2 * 4128);
+
+   /* no callable stage, no callable frame */
+   const struct hk_rt_stack_sizes no_callable = {.raygen = 64, .miss = 32};
+   assert(hk_rt_pipeline_stack_size(&no_callable, 1, false) == 96);
+   assert(hk_rt_pipeline_stack_size(&no_callable, 1, true) == 96);
 }
 
 static void
@@ -433,6 +462,8 @@ main(int argc, char **argv)
          check_rebase_overflow();
       else if (!strcmp(argv[1], "--check-pipeline-stack-overflow"))
          check_pipeline_stack_overflow();
+      else if (!strcmp(argv[1], "--check-pipeline-stack-callables"))
+         check_pipeline_stack_callables();
       else if (!strcmp(argv[1], "--check-cont-stack-overflow"))
          check_cont_stack_overflow();
       else if (!strcmp(argv[1], "--check-cont-null-max-frame"))
@@ -451,6 +482,7 @@ main(int argc, char **argv)
    check_stage_bitmask();
    check_rebase_overflow();
    check_pipeline_stack_overflow();
+   check_pipeline_stack_callables();
    check_cont_stack_overflow();
    check_cont_null_max_frame();
    check_total_scratch_overflow();

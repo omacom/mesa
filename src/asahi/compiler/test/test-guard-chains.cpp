@@ -317,7 +317,7 @@ TEST(GuardChains, FuseRejectsVectorInnerPhiReadByScalarSuffix)
 
 TEST(GuardChains, NegativeControlRejectsSideEffectsAndVolatile)
 {
-   for (unsigned mode = 0; mode < 2; ++mode) {
+   for (unsigned mode = 0; mode < 3; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "neg-fuse");
       nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -327,9 +327,10 @@ TEST(GuardChains, NegativeControlRejectsSideEffectsAndVolatile)
       nir_def *zero = nir_imm_float(&b, 0.0f);
 
       nir_push_if(&b, nir_ult(&b, tid, nir_imm_int(&b, 16)));
-      nir_def *val = make_load_global(
-         &b, 1, 32, addr, 4,
-         mode == 0 ? ACCESS_VOLATILE : (gl_access_qualifier)0);
+      const enum gl_access_qualifier acc =
+         mode == 0 ? ACCESS_VOLATILE
+                   : (mode == 2 ? ACCESS_COHERENT : (gl_access_qualifier)0);
+      nir_def *val = make_load_global(&b, 1, 32, addr, 4, acc);
       if (mode == 1)
          make_store_global(&b, val, addr, 4);
       nir_push_if(&b, nir_flt(&b, val, nir_imm_float(&b, 1.0f)));
@@ -340,7 +341,7 @@ TEST(GuardChains, NegativeControlRejectsSideEffectsAndVolatile)
 
       make_store_global(&b, nir_if_phi(&b, ir, zero), addr, 4);
 
-      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader)) << "mode=" << mode;
       nir_validate_shader(b.shader, "after neg-fuse");
       ralloc_free(b.shader);
    }

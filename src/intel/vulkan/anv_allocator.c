@@ -361,7 +361,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
    pool->device = device;
    pool->nbos = 0;
    pool->size = 0;
-   pool->start_address = intel_canonical_address(start_address);
+   pool->start_address = intel_canonical_address(device->info, start_address);
    pool->max_size = max_size;
 
    pool->bo = NULL;
@@ -436,7 +436,8 @@ anv_block_pool_expand_range(struct anv_block_pool *pool, uint32_t size)
                                          pool->name,
                                          new_bo_size,
                                          pool->bo_alloc_flags,
-                                         intel_48b_address(pool->start_address + pool->size),
+                                         intel_uncanonical_address(pool->device->info,
+                                                                   pool->start_address + pool->size),
                                          &new_bo);
    if (result != VK_SUCCESS)
       return result;
@@ -537,7 +538,7 @@ anv_block_pool_grow(struct anv_block_pool *pool, struct anv_block_state *state,
 {
    VkResult result = VK_SUCCESS;
 
-   pthread_mutex_lock(&pool->device->mutex);
+   simple_mtx_lock(&pool->device->mutex);
 
    assert(state == &pool->state);
 
@@ -585,7 +586,7 @@ anv_block_pool_grow(struct anv_block_pool *pool, struct anv_block_state *state,
       result = anv_block_pool_expand_range(pool, size);
    }
 
-   pthread_mutex_unlock(&pool->device->mutex);
+   simple_mtx_unlock(&pool->device->mutex);
 
    if (result != VK_SUCCESS)
       return 0;
@@ -1388,8 +1389,8 @@ anv_scratch_pool_alloc(struct anv_device *device, struct anv_scratch_pool *pool,
       return NULL;
 
    unsigned scratch_size_log2 =
-      per_thread_scratch < 2048 ? 11 : util_logbase2_ceil(per_thread_scratch);
-   unsigned bucket = scratch_size_log2 - 11;
+      per_thread_scratch < 1024 ? 10 : util_logbase2_ceil(per_thread_scratch);
+   unsigned bucket = scratch_size_log2 - 10;
    assert(bucket < 16);
 
    const struct intel_device_info *devinfo = device->info;
@@ -1456,8 +1457,8 @@ anv_scratch_pool_get_surf(struct anv_device *device,
       return 0;
 
    unsigned scratch_size_log2 =
-      per_thread_scratch < 2048 ? 11 : util_logbase2_ceil(per_thread_scratch);
-   unsigned bucket = scratch_size_log2 - 11;
+      per_thread_scratch < 1024 ? 10 : util_logbase2_ceil(per_thread_scratch);
+   unsigned bucket = scratch_size_log2 - 10;
    assert(bucket < 16);
 
    uint32_t surf = p_atomic_read(&pool->surfs[bucket]);
@@ -1478,7 +1479,7 @@ anv_scratch_pool_get_surf(struct anv_device *device,
       ISL_SURF_USAGE_PROTECTED_BIT : 0;
 
    isl_buffer_fill_state(&device->isl_dev, state.map,
-                         .address = anv_address_physical(addr),
+                         .address = anv_address_physical(device->info, addr),
                          .size_B = bo->size,
                          .mocs = anv_mocs(device, bo, usage),
                          .format = ISL_FORMAT_RAW,
@@ -1522,12 +1523,7 @@ VkResult
 anv_bo_cache_init(struct anv_bo_cache *cache, struct anv_device *device)
 {
    util_sparse_array_init(&cache->bo_map, sizeof(struct anv_bo), 1024);
-
-   if (pthread_mutex_init(&cache->mutex, NULL)) {
-      util_sparse_array_finish(&cache->bo_map);
-      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "pthread_mutex_init failed: %m");
-   }
+   simple_mtx_init(&cache->mutex, mtx_plain);
 
    return VK_SUCCESS;
 }
@@ -1536,7 +1532,7 @@ void
 anv_bo_cache_finish(struct anv_bo_cache *cache)
 {
    util_sparse_array_finish(&cache->bo_map);
-   pthread_mutex_destroy(&cache->mutex);
+   simple_mtx_destroy(&cache->mutex);
 }
 
 static void
@@ -1554,7 +1550,7 @@ anv_bo_vma_free(struct anv_device *device, struct anv_bo *bo)
 {
    if (bo->offset != 0 && !(bo->alloc_flags & ANV_BO_ALLOC_FIXED_ADDRESS)) {
       assert(bo->vma_heap != NULL);
-      anv_vma_free(device, bo->vma_heap, bo->offset, bo->size);
+      anv_vma_free(device, bo->vma_heap, bo->offset, bo->actual_size);
    }
    bo->vma_heap = NULL;
 }
@@ -1610,7 +1606,8 @@ anv_bo_vma_alloc_or_close(struct anv_device *device,
                           uint32_t align)
 {
    assert(bo->vma_heap == NULL);
-   assert(explicit_address == intel_48b_address(explicit_address));
+   assert(explicit_address == intel_uncanonical_address(device->info,
+                                                        explicit_address));
    const bool is_small_heap = anv_bo_is_small_heap(alloc_flags);
 
    /* KMD alignment requirement */
@@ -1624,13 +1621,13 @@ anv_bo_vma_alloc_or_close(struct anv_device *device,
     * Only available on ICL+.
     */
    if (anv_device_has_perf_improvement_with_2mb_pages(device) &&
-       (bo->size >= 1 * 1024 * 1024) && !is_small_heap)
+       (bo->actual_size >= 1 * 1024 * 1024) && !is_small_heap)
       align = MAX2(2 * 1024 * 1024, align);
 
    if (alloc_flags & ANV_BO_ALLOC_FIXED_ADDRESS) {
-      bo->offset = intel_canonical_address(explicit_address);
+      bo->offset = intel_canonical_address(device->info, explicit_address);
    } else {
-      bo->offset = anv_vma_alloc(device, bo->size, align, alloc_flags,
+      bo->offset = anv_vma_alloc(device, bo->actual_size, align, alloc_flags,
                                  explicit_address, &bo->vma_heap);
       if (bo->offset == 0) {
          anv_bo_unmap_close(device, bo);
@@ -1898,6 +1895,8 @@ anv_device_unmap_bo(struct anv_device *device,
       assert(((uintptr_t)map & (page_size - 1)) == 0);
    }
 
+   VG(VALGRIND_FREELIKE_BLOCK(map, 0));
+
    if (replace) {
       map = mmap(map, map_size, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -1906,7 +1905,6 @@ anv_device_unmap_bo(struct anv_device *device,
                           "Failed to map over original mapping");
       }
    } else {
-      VG(VALGRIND_FREELIKE_BLOCK(map, 0));
       munmap(map, map_size);
    }
    return VK_SUCCESS;
@@ -1914,7 +1912,7 @@ anv_device_unmap_bo(struct anv_device *device,
 
 VkResult
 anv_device_import_bo_from_host_ptr(struct anv_device *device,
-                                   void *host_ptr, uint32_t size,
+                                   void *host_ptr, uint64_t size,
                                    enum anv_bo_alloc_flags alloc_flags,
                                    uint64_t client_address,
                                    struct anv_bo **bo_out)
@@ -1936,14 +1934,14 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
    if (!gem_handle)
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-   pthread_mutex_lock(&cache->mutex);
+   simple_mtx_lock(&cache->mutex);
 
    struct anv_bo *bo = NULL;
    if (device->info->kmd_type == INTEL_KMD_TYPE_XE) {
       bo = vk_zalloc(&device->vk.alloc, sizeof(*bo), 8,
                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
       if (!bo) {
-         pthread_mutex_unlock(&cache->mutex);
+         simple_mtx_unlock(&cache->mutex);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
    } else {
@@ -1957,21 +1955,14 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
        */
       assert(bo->gem_handle == gem_handle);
       if (bo_flags != bo->flags) {
-         pthread_mutex_unlock(&cache->mutex);
+         simple_mtx_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "same host pointer imported two different ways");
       }
 
-      if ((bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) !=
-          (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)) {
-         pthread_mutex_unlock(&cache->mutex);
-         return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                          "The same BO was imported with and without buffer "
-                          "device address");
-      }
-
-      if (client_address && client_address != intel_48b_address(bo->offset)) {
-         pthread_mutex_unlock(&cache->mutex);
+      if (client_address &&
+          client_address != intel_uncanonical_address(device->info, bo->offset)) {
+         simple_mtx_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "The same BO was imported at two different "
                           "addresses");
@@ -1999,14 +1990,18 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
                                                   client_address,
                                                   alignment);
       if (result != VK_SUCCESS) {
-         pthread_mutex_unlock(&cache->mutex);
+         if (device->info->kmd_type == INTEL_KMD_TYPE_XE)
+            vk_free(&device->vk.alloc, bo);
+         simple_mtx_unlock(&cache->mutex);
          return result;
       }
 
       result = device->kmd_backend->vm_bind_bo(device, &new_bo);
       if (result != VK_SUCCESS) {
          anv_bo_vma_free(device, &new_bo);
-         pthread_mutex_unlock(&cache->mutex);
+         if (device->info->kmd_type == INTEL_KMD_TYPE_XE)
+            vk_free(&device->vk.alloc, bo);
+         simple_mtx_unlock(&cache->mutex);
          return result;
       }
 
@@ -2015,7 +2010,7 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
       ANV_RMV(bo_allocate, device, bo);
    }
 
-   pthread_mutex_unlock(&cache->mutex);
+   simple_mtx_unlock(&cache->mutex);
    *bo_out = bo;
 
    return VK_SUCCESS;
@@ -2036,11 +2031,11 @@ anv_device_import_bo(struct anv_device *device,
 
    struct anv_bo_cache *cache = &device->bo_cache;
 
-   pthread_mutex_lock(&cache->mutex);
+   simple_mtx_lock(&cache->mutex);
 
    uint32_t gem_handle = anv_gem_fd_to_handle(device, fd);
    if (!gem_handle) {
-      pthread_mutex_unlock(&cache->mutex);
+      simple_mtx_unlock(&cache->mutex);
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
 
@@ -2051,21 +2046,14 @@ anv_device_import_bo(struct anv_device *device,
                                                                alloc_flags,
                                                                &bo_flags);
    if (result != VK_SUCCESS) {
-      pthread_mutex_unlock(&cache->mutex);
+      simple_mtx_unlock(&cache->mutex);
       return result;
    }
 
    if (bo->refcount > 0) {
-      if ((bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) !=
-          (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)) {
-         pthread_mutex_unlock(&cache->mutex);
-         return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                          "The same BO was imported with and without buffer "
-                          "device address");
-      }
-
-      if (client_address && client_address != intel_48b_address(bo->offset)) {
-         pthread_mutex_unlock(&cache->mutex);
+      if (client_address &&
+          client_address != intel_uncanonical_address(device->info, bo->offset)) {
+         simple_mtx_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "The same BO was imported at two different "
                           "addresses");
@@ -2085,7 +2073,7 @@ anv_device_import_bo(struct anv_device *device,
       off_t size = lseek(fd, 0, SEEK_END);
       if (size == (off_t)-1) {
          device->kmd_backend->gem_close(device, &new_bo);
-         pthread_mutex_unlock(&cache->mutex);
+         simple_mtx_unlock(&cache->mutex);
          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
       }
       new_bo.size = size;
@@ -2097,14 +2085,14 @@ anv_device_import_bo(struct anv_device *device,
                                                   client_address,
                                                   alignment);
       if (result != VK_SUCCESS) {
-         pthread_mutex_unlock(&cache->mutex);
+         simple_mtx_unlock(&cache->mutex);
          return result;
       }
 
       result = device->kmd_backend->vm_bind_bo(device, &new_bo);
       if (result != VK_SUCCESS) {
          anv_bo_vma_free(device, &new_bo);
-         pthread_mutex_unlock(&cache->mutex);
+         simple_mtx_unlock(&cache->mutex);
          return result;
       }
 
@@ -2115,7 +2103,7 @@ anv_device_import_bo(struct anv_device *device,
 
    bo->flags = bo_flags;
 
-   pthread_mutex_unlock(&cache->mutex);
+   simple_mtx_unlock(&cache->mutex);
    *bo_out = bo;
 
    return VK_SUCCESS;
@@ -2175,24 +2163,6 @@ anv_device_set_bo_tiling(struct anv_device *device,
    return VK_SUCCESS;
 }
 
-static bool
-atomic_dec_not_one(uint32_t *counter)
-{
-   uint32_t old, val;
-
-   val = *counter;
-   while (1) {
-      if (val == 1)
-         return false;
-
-      old = __sync_val_compare_and_swap(counter, val, val - 1);
-      if (old == val)
-         return true;
-
-      val = old;
-   }
-}
-
 void
 anv_device_release_bo(struct anv_device *device,
                       struct anv_bo *bo)
@@ -2205,10 +2175,16 @@ anv_device_release_bo(struct anv_device *device,
     * then the refcount has been decremented and we are not the last
     * reference.
     */
-   if (atomic_dec_not_one(&bo->refcount))
+   if (p_atomic_dec_not_one(&bo->refcount))
       return;
 
-   pthread_mutex_lock(&cache->mutex);
+   if (bo->slab_parent) {
+      if (p_atomic_dec_zero(&bo->refcount))
+         anv_slab_bo_free(device, bo);
+      return;
+   }
+
+   simple_mtx_lock(&cache->mutex);
 
    /* We are probably the last reference since our attempt to decrement above
     * failed.  However, we can't actually know until we are inside the mutex.
@@ -2217,16 +2193,10 @@ anv_device_release_bo(struct anv_device *device,
     */
    if (unlikely(__sync_sub_and_fetch(&bo->refcount, 1) > 0)) {
       /* Turns out we're not the last reference.  Unlock and bail. */
-      pthread_mutex_unlock(&cache->mutex);
+      simple_mtx_unlock(&cache->mutex);
       return;
    }
    assert(bo->refcount == 0);
-
-   if (bo->slab_parent) {
-      pthread_mutex_unlock(&cache->mutex);
-      anv_slab_bo_free(device, bo);
-      return;
-   }
 
    assert(bo_is_xe_userptr ||
           anv_device_lookup_bo(device, bo->gem_handle) == bo);
@@ -2254,5 +2224,5 @@ anv_device_release_bo(struct anv_device *device,
     * and releasing GEM handles and we don't want to let someone import the BO
     * again between mutex unlock and closing the GEM handle.
     */
-   pthread_mutex_unlock(&cache->mutex);
+   simple_mtx_unlock(&cache->mutex);
 }

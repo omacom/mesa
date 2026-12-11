@@ -105,7 +105,6 @@ nv30_init_screen_caps(struct nv30_screen *screen)
    caps->device_type = dev->info.type == NV_DEVICE_TYPE_DIS
       ? PIPE_DEVICE_TYPE_DISCRETE_GPU
       : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
-   caps->endianness = PIPE_ENDIAN_LITTLE;
    caps->constant_buffer_offset_alignment = 16;
    caps->min_map_buffer_alignment = NOUVEAU_MIN_BUFFER_MAP_ALIGN;
    caps->max_viewports = 1;
@@ -208,7 +207,7 @@ nv30_init_screen_caps(struct nv30_screen *screen)
    caps->polygon_offset_clamp = false;
    caps->multisample_z_resolve = false;
    caps->resource_from_user_memory = false;
-   caps->device_reset_status_query = false;
+   caps->device_reset_status_query = true;
    caps->max_shader_patch_varyings = 0;
    caps->texture_float_linear = false;
    caps->texture_half_float_linear = false;

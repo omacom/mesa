@@ -56,7 +56,11 @@ extern "C" {
  * to). On CPUs of different capacity, keep the queue's threads on the big
  * ones.
  */
-#define UTIL_QUEUE_INIT_PREFER_BIG_CPUS           (1 << 3)
+#define UTIL_QUEUE_INIT_PREFER_BIG_CPUS           (1 << 4)
+/* Wake a thread which waits for a free slot in a full queue once the queue
+ * is half empty instead of after every job.
+ */
+#define UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY        (1 << 3)
 
 #if UTIL_FUTEX_SUPPORTED
 #define UTIL_QUEUE_FENCE_FUTEX
@@ -230,6 +234,7 @@ struct util_queue_job {
 struct util_queue {
    char name[14]; /* 13 characters = the thread name without the index */
    mtx_t lock;
+   simple_mtx_t finish_lock;
    bool create_threads_on_demand;
    cnd_t has_queued_cond;
    cnd_t has_space_cond;
@@ -273,8 +278,7 @@ void util_queue_finish(struct util_queue *queue);
  * and it can't be less than 1.
  */
 void
-util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads,
-                              bool locked);
+util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads);
 
 int64_t util_queue_get_thread_time_nano(struct util_queue *queue,
                                         unsigned thread_index);

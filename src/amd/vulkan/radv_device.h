@@ -35,6 +35,7 @@
 
 struct radv_image_view;
 struct radv_cmd_stream;
+struct ac_devdriver_server;
 
 enum radv_dispatch_table {
    RADV_DEVICE_DISPATCH_TABLE,
@@ -83,6 +84,9 @@ struct radv_meta_state {
     * only one thread tries to build a pipeline at the same time.
     */
    mtx_t mtx;
+
+   /* Memory of MSRTSS transient images shared by suspended render passes, protected by mtx. */
+   struct util_dynarray msrtss_transient_memory;
 
    struct {
       struct vk_acceleration_structure_build_ops build_ops;
@@ -176,6 +180,8 @@ struct radv_device {
    /* Whether to keep shader debug info, for debugging. */
    bool keep_shader_info;
 
+   bool debug_after_draw;
+
    /* Backup in-memory cache to be used if the app doesn't provide one */
    struct vk_pipeline_cache *mem_cache;
 
@@ -211,6 +217,9 @@ struct radv_device {
    struct ac_sqtt sqtt;
    bool sqtt_enabled;
    bool sqtt_triggered;
+
+   simple_mtx_t sqtt_correlations_mtx;
+   struct hash_table_u64 *sqtt_correlations; /* API PSO hash -> set of correlated code objects */
 
    VkCommandBuffer sqtt_start_cmdbuf[2];
    VkCommandBuffer sqtt_stop_cmdbuf[2];
@@ -334,6 +343,11 @@ struct radv_device {
       bool shader_abort_reported;
       bool device_lost_reported;
    } fault;
+
+   uint32_t memory_types_allowed;
+
+   /* DevDriver server for RDP/RGP integration */
+   struct ac_devdriver_server *devdriver;
 };
 
 VK_DEFINE_HANDLE_CASTS(radv_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -380,5 +394,9 @@ void radv_device_release_performance_counters(struct radv_device *device);
 VkResult radv_device_init_utrace(struct radv_device *device);
 
 void radv_device_finish_utrace(struct radv_device *device);
+
+VkResult radv_device_init_anti_lag(struct radv_device *device);
+
+void radv_device_finish_anti_lag(struct radv_device *device);
 
 #endif /* RADV_DEVICE_H */

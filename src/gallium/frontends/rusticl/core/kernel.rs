@@ -645,13 +645,12 @@ fn opt_nir(nir: &mut NirShader, dev: &Device, has_explicit_types: bool) {
         progress |= nir_pass!(nir, nir_opt_undef);
         progress |= nir_pass!(nir, nir_opt_constant_folding);
         progress |= nir_pass!(nir, nir_opt_cse);
-        nir_pass!(nir, nir_split_var_copies);
         progress |= nir_pass!(nir, nir_lower_var_copies);
         progress |= nir_pass!(nir, nir_lower_vars_to_ssa);
         nir_pass!(nir, nir_lower_alu);
         progress |= nir_pass!(nir, nir_opt_phi_precision);
         progress |= nir_pass!(nir, nir_opt_algebraic);
-        progress |= nir_pass!(nir, nir_opt_algebraic_integer_promotion);
+        progress |= nir_pass!(nir, nir_opt_algebraic_integer_promotion, 8);
         progress |= nir_pass!(
             nir,
             nir_opt_if,
@@ -712,7 +711,6 @@ fn compile_nir_to_args(
 
     while {
         let mut progress = false;
-        nir_pass!(nir, nir_split_var_copies);
         progress |= nir_pass!(nir, nir_opt_copy_prop);
         progress |= nir_pass!(nir, nir_opt_copy_prop_vars);
         progress |= nir_pass!(nir, nir_opt_dead_write_vars);
@@ -1246,11 +1244,10 @@ pub(super) fn convert_spirv_to_nir(
     build: &DeviceProgramBuild,
     name: &CStr,
     args: &[spirv::SPIRVKernelArg],
-    spec_constants: &mut HashMap<u32, Vec<u8>>,
     dev: &'static Device,
 ) -> Result<SPIRVToNirResult, &'static CStr> {
     let cache = dev.screen().shader_cache();
-    let key = build.hash_key(cache.as_ref(), name, spec_constants, &dev.lib_clc);
+    let key = build.hash_key(cache.as_ref(), name, &dev.lib_clc);
     let spirv_info = build.kernel_info(name).unwrap();
 
     match cache
@@ -1260,7 +1257,7 @@ pub(super) fn convert_spirv_to_nir(
     {
         Some(entry) => Ok(entry),
         None => {
-            let nir = build.to_nir(name, dev, spec_constants)?;
+            let nir = build.to_nir(name, dev)?;
 
             if Platform::dbg().nir {
                 eprintln!("=== Printing nir for {name:?} after spirv_to_nir");
@@ -1590,7 +1587,7 @@ impl Kernel {
         }
 
         for i in 0..work_dim {
-            let dim_log = grid[0].trailing_zeros().min(subgroup_log);
+            let dim_log = grid[i].trailing_zeros().min(subgroup_log);
             let dim_pot = 1 << dim_log;
 
             subgroup_log -= dim_log;

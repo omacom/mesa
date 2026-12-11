@@ -1794,10 +1794,13 @@ test_reg_shift_wrap(void)
    nir_def *lid = nir_load_local_invocation_id(&b);
    nir_def *wgid = nir_load_workgroup_id(&b);
    nir_def *x = nir_channel(&b, gid, 0);
-   /* Deliberately bogus shift-by-32 instead of * 1 (wg_size[1] == 1). */
+   /* Deliberately bogus row stride: wgid.y << 1 (* 2) where wg_size[1] == 1.
+    * (A shift by 32 used to be the bogus value here, but NIR masks shift
+    * counts, so ishl(x, 32) is x and the optimizer now folds it to the
+    * correct * 1.) */
    nir_def *y = nir_iadd(
       &b, nir_channel(&b, lid, 1),
-      nir_ishl(&b, nir_channel(&b, wgid, 1), nir_imm_int(&b, 32)));
+      nir_ishl(&b, nir_channel(&b, wgid, 1), nir_imm_int(&b, 1)));
    nir_def *w = make_pc_i32(&b, 0);
    nir_def *h = make_pc_i32(&b, 4);
    nir_def *ss = make_pc_i32(&b, 8);

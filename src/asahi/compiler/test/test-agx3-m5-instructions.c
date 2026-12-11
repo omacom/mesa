@@ -2017,6 +2017,69 @@ int main(void)
       printf("M5_BG_MSAA8_MRT_RELOAD_%s\n", msaa_ok ? "PASS" : "FAIL");
       ok &= msaa_ok;
    }
+   /* G18G packed single-RT/MRT background clears and raw32 R11G11B10_FLOAT
+    * background reloads must compile cleanly and emit strictly smaller
+    * programs than unpacked float-to-format clear/reload shaders. */
+   {
+      const enum pipe_format packed_fmts[] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_B8G8R8A8_UNORM,
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16_FLOAT,
+         PIPE_FORMAT_R16_FLOAT,
+         PIPE_FORMAT_R11G11B10_FLOAT,
+      };
+      struct agx_device dev = {.chip = AGX_CHIP_G18G};
+      bool g18_ok = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(packed_fmts); ++i) {
+         const enum pipe_format fmts[1] = {packed_fmts[i]};
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(fmts, 1, 1, false);
+         g18_ok &= agx_m5_packed_clear_rt_ok(&tib, 0);
+         struct agx_bg_eot_key bg_packed = {
+            .tib = tib,
+            .op = {AGX_BG_CLEAR},
+            .reserved_preamble = 12,
+            .packed_clear_mask = 1u,
+         };
+         struct agx_bg_eot_key bg_plain = bg_packed;
+         bg_plain.packed_clear_mask = 0;
+         struct agx_shader_part p_packed = {0}, p_plain = {0};
+         g18_ok &= agx_compile_background_shader(&dev, &bg_packed, &p_packed);
+         g18_ok &= agx_compile_background_shader(&dev, &bg_plain, &p_plain);
+         g18_ok &= p_packed.info.binary_size > 0 &&
+                   p_packed.info.binary_size < p_plain.info.binary_size &&
+                   p_packed.info.nr_gprs > 0 &&
+                   p_packed.info.agx3_staging_known &&
+                   !p_packed.info.scratch_size && !p_packed.info.uses_txf;
+         free(p_packed.binary);
+         free(p_plain.binary);
+      }
+      for (unsigned layered = 0; layered < 2; ++layered) {
+         const enum pipe_format fmts[1] = {PIPE_FORMAT_R11G11B10_FLOAT};
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(fmts, 1, 1, layered != 0);
+         struct agx_bg_eot_key bg_raw = {
+            .tib = tib,
+            .op = {AGX_BG_LOAD},
+            .raw32_load_mask = 1u,
+         };
+         struct agx_bg_eot_key bg_plain = bg_raw;
+         bg_plain.raw32_load_mask = 0;
+         struct agx_shader_part p_raw = {0}, p_plain = {0};
+         g18_ok &= agx_compile_background_shader(&dev, &bg_raw, &p_raw);
+         g18_ok &= agx_compile_background_shader(&dev, &bg_plain, &p_plain);
+         g18_ok &= p_raw.info.binary_size > 0 &&
+                   p_raw.info.binary_size < p_plain.info.binary_size &&
+                   p_raw.info.nr_gprs > 0 && p_raw.info.agx3_staging_known &&
+                   !p_raw.info.scratch_size && p_raw.info.uses_txf;
+         free(p_raw.binary);
+         free(p_plain.binary);
+      }
+      printf("G18G_BG_PACKED_CLEAR_AND_RAW32_LOAD_%s\n",
+             g18_ok ? "PASS" : "FAIL");
+      ok &= g18_ok;
+   }
    glsl_type_singleton_decref();
    return !ok;
 }

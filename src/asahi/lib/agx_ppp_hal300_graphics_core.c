@@ -79,11 +79,14 @@ agx_ppp_hal300_graphics_core_pack_g18g(
           fields->varying_table >= (UINT64_C(1) << 48))
          return false;
    } else {
+      const unsigned max_user_words = agx_chip_max_uvs_user_words(chip);
+      const unsigned max_uvs_words = agx_chip_max_uvs_words(chip);
       if (fields->vertex_varying_components >
              ((fields->rasterizer_discard ||
-               !fields->fragment_varying_components) ? 124 : 8) ||
+               !fields->fragment_varying_components) ? max_user_words : 8) ||
           4 + fields->point_size_output + fields->layer_output +
-             fields->clip_distance_words + fields->vertex_varying_components > 128 ||
+             fields->clip_distance_words + fields->vertex_varying_components >
+             max_uvs_words ||
           fields->fragment_varying_components >
              fields->vertex_varying_components ||
           fields->needs_primitive_id)

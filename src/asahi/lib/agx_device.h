@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 #ifdef HAVE_LIBDRM
@@ -13,6 +14,8 @@
 #include "drm-uapi/asahi_drm.h"
 #include "util/ralloc.h"
 #include "util/cnd_monotonic.h"
+#include "util/log.h"
+#include "util/os_time.h"
 #include "util/u_thread.h"
 #include "util/simple_mtx.h"
 #include "util/sparse_array.h"
@@ -23,6 +26,7 @@
 
 #include "agx_bo.h"
 #include "agx_chip.h"
+#include "agx_chip_caps.h"
 #include "agx_drm_names.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -71,6 +75,8 @@ enum agx_dbg {
    AGX_DBG_VERIFY = BITFIELD_BIT(25),
    /* Vulkan: log compute packing and memory-alias scope decisions. */
    AGX_DBG_HKTRACE = BITFIELD_BIT(26),
+   /* Log every GPU VA bind and unbind and every BO create and free. */
+   AGX_DBG_BOTRACE = BITFIELD_BIT(27),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen
@@ -156,6 +162,16 @@ int asahi_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req);
 void agx_drm_bo_munmap(struct agx_device *dev, struct agx_bo *bo);
 void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
 
+/* One AGX_DBG_BOTRACE line, prefixed with CLOCK_MONOTONIC nanoseconds so a
+ * GPU fault address in the kernel log can be tied to a buffer and its
+ * lifetime. */
+#define agx_bo_trace(dev, fmt, ...)                                            \
+   do {                                                                        \
+      if (unlikely((dev)->debug & AGX_DBG_BOTRACE))                            \
+         mesa_logi("botrace %" PRId64 " " fmt, os_time_get_nano(),             \
+                   ##__VA_ARGS__);                                             \
+   } while (0)
+
 struct agx_device {
    /* Optional allocator for linked executables: returns a referenced BO with
     * the allocation at *offset. Without it, each program gets its own BO. */
@@ -221,6 +237,10 @@ struct agx_device {
    struct util_vma_heap extra_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap replay_heap;
+   /* Caller opts in before agx_open_device() to reserve a capture/replay
+    * subheap out of main_heap so captured addresses stay isolated across
+    * replay. */
+   bool reserve_capture_replay;
    /* Heap selection must stay stable when replay_heap.free_size reaches 0. */
    bool replay_heap_initialized;
    bool extra_heap_initialized;
@@ -854,6 +874,24 @@ static inline bool
 agx_g18_compute_resources(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
+}
+
+/*
+ * Whether the kernel accepts the G18 render resource suffix
+ * (DRM_ASAHI_RENDER_G18_RESOURCES, struct drm_asahi_cmd_render_g18) for
+ * graphics shaders that use a thread-private scratch frame.
+ */
+static inline bool
+agx_g18_graphics_scratch(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+static inline bool
+agx_has_descriptor_buffer(const struct agx_device *dev)
+{
+   return agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER) &&
+          (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

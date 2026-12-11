@@ -10,26 +10,27 @@ bool
 hk_nir_lower_gs(nir_shader *gs, nir_shader **count, nir_shader **rast,
                 nir_shader **pre_gs, struct poly_gs_info *info,
                 const struct agx_gen1_ray_query_layout *rq_layout,
-                bool m5_ray_queries,
+                enum hk_gs_ray_query_mode sw_ray_queries,
                 enum poly_gs_side_effects side_effects,
                 poly_nir_remove_dead_fn remove_dead)
 {
    /* rq_layout is supplied only by the G17P native ray-query profile. */
-   assert(!(rq_layout && m5_ray_queries));
-   poly_nir_lower_gs_with_options(gs, count, rast, pre_gs, info,
-                                  rq_layout != NULL || m5_ray_queries,
-                                  side_effects, remove_dead);
+   assert(!(rq_layout && sw_ray_queries != HK_GS_RAY_QUERY_NONE));
+   poly_nir_lower_gs_with_options(
+      gs, count, rast, pre_gs, info,
+      rq_layout != NULL || sw_ray_queries != HK_GS_RAY_QUERY_NONE,
+      side_effects, remove_dead);
 
-   /* The M5 software traversal works in every stage, so each variant lowers
-    * its own queries. Poly has stripped the API stores and atomics a variant
-    * must not repeat, and with them every query only those fed, before the
-    * traversal loop exists. Lowered first, that loop is control flow Poly
-    * cannot delete: an atomic whose result only guards a query stays in the
-    * main kernel of a replayed GS, and a first-invocation compare-and-swap
-    * then runs twice (binding_model.mutable_descriptor.single.
+   /* Software traversals (AGX2/generic and M5) work in every stage, so each
+    * variant lowers its own queries. Poly has stripped the API stores and
+    * atomics a variant must not repeat, and with them every query only those
+    * fed, before the traversal loop exists. Lowered first, that loop is
+    * control flow Poly cannot delete: an atomic whose result only guards a
+    * query stays in the main kernel of a replayed GS, and a first-invocation
+    * compare-and-swap then runs twice (binding_model.mutable_descriptor.single.
     * acceleration_structure_khr.*.geom: 30 cases).
     */
-   if (m5_ray_queries) {
+   if (sw_ray_queries != HK_GS_RAY_QUERY_NONE) {
       nir_shader *variants[] = {gs, *count, *rast, *pre_gs};
       for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
          nir_shader *nir = variants[i];
@@ -43,8 +44,12 @@ hk_nir_lower_gs(nir_shader *gs, nir_shader **count, nir_shader **rast,
          if (!nir->info.ray_queries)
             continue;
 
-         nir_opt_ray_query_ranges(nir);
-         hk_nir_lower_m5_ray_queries(nir, NULL);
+         if (sw_ray_queries == HK_GS_RAY_QUERY_M5_SW) {
+            nir_opt_ray_query_ranges(nir);
+            hk_nir_lower_m5_ray_queries(nir, NULL);
+         } else {
+            hk_nir_lower_ray_queries(nir);
+         }
          nir->info.ray_queries = 0;
       }
 

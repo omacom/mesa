@@ -174,6 +174,73 @@ hk_drm_compute_command_g18_pack(
    return true;
 }
 
+static bool
+hk_drm_g18_render_stage_valid(uint32_t registers_16, uint32_t scratch_bytes,
+                              uint32_t staging_16)
+{
+   return registers_16 >= 1u && registers_16 <= 256u &&
+          (scratch_bytes & 15u) == 0u &&
+          scratch_bytes <= (uint32_t)UINT16_MAX * 4u &&
+          staging_16 <= UINT16_MAX;
+}
+
+bool
+hk_drm_render_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   const struct drm_asahi_g18_render_resources *resources,
+   struct drm_asahi_cmd_render_g18 *out, uint16_t *size_out)
+{
+   if (!(kernel_features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) || !base ||
+       !resources || !out || !size_out ||
+       hk_drm_ranges_overlap(out, sizeof(*out), size_out, sizeof(*size_out)))
+      return false;
+
+   if (base->samples != 1u || base->layers != 1u ||
+       base->utile_width_px != 32u || base->utile_height_px != 32u ||
+       (base->sample_size_B != 0u && base->sample_size_B != 8u))
+      return false;
+
+   struct drm_asahi_g18_render_resources res = *resources;
+   if (!res.version)
+      res.version = 1u;
+   if (res.version != 1u || res.flags != 3u)
+      return false;
+   if (!hk_drm_g18_render_stage_valid(res.vertex_registers_16,
+                                      res.vertex_scratch_bytes,
+                                      res.vertex_staging_16) ||
+       !hk_drm_g18_render_stage_valid(res.fragment_registers_16,
+                                      res.fragment_scratch_bytes,
+                                      res.fragment_staging_16) ||
+       (res.vertex_scratch_bytes == 0u && res.fragment_scratch_bytes == 0u))
+      return false;
+   for (unsigned i = 0; i < 4u; ++i) {
+      if (res.tile_registers_16[i] == 0u) {
+         if (res.tile_staging_16[i] != 0u)
+            return false;
+      } else if (!hk_drm_g18_render_stage_valid(res.tile_registers_16[i], 0u,
+                                                res.tile_staging_16[i])) {
+         return false;
+      }
+      if (res.reserved[i] != 0u)
+         return false;
+   }
+
+   struct drm_asahi_cmd_render_g18 staged;
+   memset(&staged, 0, sizeof(staged));
+   staged.legacy.legacy.legacy = *base;
+   /* Colour-free renders (attachmentless, transform-feedback, depth-only)
+    * publish Apple's 8-byte SPECLM spelling; promote sample_size_B to 8 so
+    * the kernel's one-page tile-storage plan matches. */
+   if (staged.legacy.legacy.legacy.sample_size_B == 0u)
+      staged.legacy.legacy.legacy.sample_size_B = 8u;
+   staged.legacy.legacy.legacy.flags |= DRM_ASAHI_RENDER_G18_RESOURCES;
+   staged.resources = res;
+
+   *out = staged;
+   *size_out = sizeof(*out);
+   return true;
+}
+
 void
 hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 {

@@ -431,7 +431,8 @@ match_simple_shared_fill_loop(nir_loop *loop, uint32_t wg_x,
    if (!store || nir_intrinsic_base(store) != 0 ||
        nir_src_bit_size(store->src[0]) != 32 ||
        nir_src_num_components(store->src[0]) != 1 ||
-       (nir_intrinsic_access(store) & ACCESS_VOLATILE))
+       (nir_intrinsic_access(store) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return false;
 
    nir_def *store_idx = NULL;
@@ -829,7 +830,8 @@ match_guarded_key_phi(nir_def *key_def, nir_def *idx, uint32_t sentinel,
            ld->intrinsic != nir_intrinsic_load_global_constant) ||
           ld->def.bit_size != 32 || ld->def.num_components != 1 ||
           ld->src[0].ssa->bit_size != 64 ||
-          (nir_intrinsic_access(ld) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+          (nir_intrinsic_access(ld) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
          return false;
       if (ld->intrinsic == nir_intrinsic_load_global &&
           !(nir_intrinsic_access(ld) & ACCESS_NON_WRITEABLE))

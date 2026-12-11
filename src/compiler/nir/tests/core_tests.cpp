@@ -31,6 +31,7 @@ extern "C" {
 #include <deque>
 #include <algorithm>
 #include <string>
+#include "nir_constant_expressions.h"
 
 namespace {
 
@@ -705,6 +706,41 @@ TEST_F(nir_core_test, cf_tree_next_matches_recursive_lists)
          nir_cf_reinsert(&extracted, gap);
          nir_validate_shader(current.shader, "after cf tree reinsertion");
          check(&current.impl->body);
+      }
+   }
+}
+
+TEST(nir_constant_expressions_test, float_to_int_range)
+{
+   static const struct {
+      nir_op op;
+      unsigned src_bit_size;
+      double value;
+      bool poison;
+      int64_t result;
+   } cases[] = {
+      {nir_op_f2i8, 32, -128.9, false, INT8_MIN},
+      {nir_op_f2i8, 32, -129.0, true},
+      {nir_op_f2i8, 32, 127.9, false, INT8_MAX},
+      {nir_op_f2i8, 32, 128.0, true},
+      {nir_op_f2i32, 64, -2147483648.9, false, INT32_MIN},
+      {nir_op_f2u8, 32, -0.9, false, 0},
+      {nir_op_f2u8, 32, -1.0, true},
+   };
+
+   for (const auto &c : cases) {
+      const unsigned dst_bit_size = nir_alu_type_get_type_size(nir_op_infos[c.op].output_type);
+      nir_const_value src = nir_const_value_for_float(c.value, c.src_bit_size);
+      nir_const_value *srcs[] = {&src};
+      nir_const_value dst = {};
+      uint16_t poison = 0;
+
+      nir_eval_const_opcode(c.op, &dst, &poison, 1, c.src_bit_size, srcs, 0);
+
+      SCOPED_TRACE(testing::Message() << nir_op_infos[c.op].name << "(" << c.value << ")");
+      EXPECT_EQ(poison != 0, c.poison);
+      if (!c.poison) {
+         EXPECT_EQ(nir_const_value_as_int(dst, dst_bit_size), c.result);
       }
    }
 }

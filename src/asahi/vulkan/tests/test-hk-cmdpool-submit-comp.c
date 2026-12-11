@@ -699,7 +699,8 @@ test_cmd_pending_pooling(void)
 }
 
 static bool
-image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+image_plane_compresses(enum agx_chip chip, const VkImageCreateInfo *info,
+                       unsigned plane)
 {
    struct hk_instance inst;
    struct hk_physical_device pdev;
@@ -710,10 +711,17 @@ image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
    VkResult res = hk_CreateImage(hk_device_to_handle(&dev), info, NULL, &handle);
    assert(res == VK_SUCCESS);
    VK_FROM_HANDLE(hk_image, img, handle);
-   const bool compressed = img->planes[0].layout.compressed;
+   assert(plane < img->plane_count);
+   const bool compressed = img->planes[plane].layout.compressed;
    hk_DestroyImage(hk_device_to_handle(&dev), handle, NULL);
    finish_mock_device(&dev);
    return compressed;
+}
+
+static bool
+image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+{
+   return image_plane_compresses(chip, info, 0);
 }
 
 static void
@@ -774,7 +782,38 @@ test_compression_admission(void)
       VkImageCreateInfo rgba8 = r8;
       rgba8.format = VK_FORMAT_R8G8B8A8_UNORM;
       assert(!image_compresses(all_gens[g], &rgba8));
+
+      /* Disjoint images (multi-plane YCbCr planes and single-plane images
+       * aliasing a plane via ALIAS_BIT | DISJOINT_BIT) stay plain across all
+       * generations so both images agree on an uncompressed layout. */
+      VkImageCreateInfo r8_disjoint = r8;
+      r8_disjoint.flags |=
+         VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT;
+      assert(!image_compresses(all_gens[g], &r8_disjoint));
    }
+
+   /* 3. Multi-plane 4:2:2 YCbCr chroma plane uses vertical denominator scale
+    * [1] (= 1), not horizontal [0] (= 2): a 64x16 4:2:2 image has a 32x16
+    * chroma plane (>= 16x16 minimum for compression), while 64x14 has a 32x14
+    * chroma plane and stays uncompressed. */
+   VkImageCreateInfo ycbcr422_16 = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_422_UNORM,
+      .extent = { 64, 16, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   assert(image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_16, 0));
+   assert(image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_16, 1));
+
+   VkImageCreateInfo ycbcr422_14 = ycbcr422_16;
+   ycbcr422_14.extent.height = 14;
+   assert(!image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_14, 0));
+   assert(!image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_14, 1));
 
    /* 3. M5 storage compression admits newly enabled 4-byte non-atomic formats,
     * TRANSIENT_ATTACHMENT_BIT, and mutable class-exhaustive formats without a

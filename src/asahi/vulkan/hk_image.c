@@ -402,7 +402,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (ycbcr_info) {
       format = ycbcr_info->planes[plane].format;
       width /= ycbcr_info->planes[plane].denominator_scales[0];
-      height /= ycbcr_info->planes[plane].denominator_scales[0];
+      height /= ycbcr_info->planes[plane].denominator_scales[1];
    } else if (hk_split_depth_stencil(format)) {
       format = hk_depth_stencil_plane_format(format, plane);
    }
@@ -449,6 +449,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
                 VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
       perf_debug_dev(dev, "No compression: sparse");
+      return false;
+   }
+
+   /* A single-plane image aliasing a plane of a multi-planar image uses
+    * VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT (and the
+    * multi-planar image uses DISJOINT_BIT as well). AGX3 policies already
+    * exclude DISJOINT_BIT; keep AGX2 consistent so aliased R8 planes agree
+    * on an uncompressed layout with the multi-planar YCbCr image. */
+   if (flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
+      perf_debug_dev(dev, "No compression: disjoint");
       return false;
    }
 
@@ -579,7 +589,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * holds. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
    /* The chain may hold a format list and a zero-handle external memory
     * structure (format queries build one); anything shared stays plain. */
@@ -617,8 +627,15 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
        (info->flags & ~allowed_flags) ||
        info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
        info->extent.width < 16 || info->extent.height < 16 ||
+       !info->mipLevels || !info->arrayLayers ||
        (info->mipLevels != 1 && !(HK_M5_STORAGE_COMPRESSION_DEFAULT & 4096)) ||
-       info->arrayLayers != 1 ||
+       ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+        (info->extent.width != info->extent.height ||
+         info->arrayLayers % 6)) ||
+       (info->arrayLayers > 1 &&
+        (!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED) ||
+         info->mipLevels != 1 ||
+         info->arrayLayers > HK_M5_STORE_MAX_SLICES)) ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
        !(info->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
@@ -630,6 +647,20 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                         VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return false;
+
+   /* Layered storage views on G17G/G17S pack as single-level compressed 3D
+    * PBE descriptors (agx_pbe_agx3_core.c). Keep layered compressed storage
+    * to 1-8 byte texels whose layer size is at least one GPU page so the 2D
+    * array and single-level 3D layouts agree (page_aligned_layers = true). */
+   if (info->arrayLayers > 1) {
+      const enum pipe_format p_format = hk_format_to_pipe_format(info->format);
+      const unsigned blocksize_B =
+         p_format != PIPE_FORMAT_NONE ? util_format_get_blocksize(p_format) : 0;
+      if (!blocksize_B || blocksize_B > 8 ||
+          (uint64_t)info->extent.width * info->extent.height * blocksize_B <
+             AIL_PAGESIZE)
+         return false;
+   }
 
    unsigned bit;
    switch (info->format) {
@@ -1000,16 +1031,21 @@ hk_GetPhysicalDeviceImageFormatProperties2(
         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* From the Vulkan 1.3.279 spec:
+   /* From the Vulkan 1.4 / VK_KHR_maintenance9 spec:
     *
     *    VUID-VkImageCreateInfo-flags-09403
     *
-    *    "If flags contains VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, flags
-    *    must not include VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
-    *    VK_IMAGE_CREATE_SPARSE_BINDING_BIT, or
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
+    *    "If the image2DViewOf3DSparse property is VK_FALSE, and flags contains
+    *    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT or
+    *    VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, flags must not include
+    *    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+    *    or VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
     */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
+   if ((!pdev->vk.properties.image2DViewOf3DSparse ||
+        pImageFormatInfo->type != VK_IMAGE_TYPE_3D) &&
+       (pImageFormatInfo->flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)) &&
        (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                    VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
@@ -1426,16 +1462,19 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             bool float_image_atomics, bool srgb_pair_views)
 {
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
-    * zero from its zeroed memory. */
-   if (info->initialLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
-       !hk_chip_zeroed_compression_reads_zero(dev->chip))
-      return false;
+    * zero from its zeroed memory. M5's zeroed compression metadata already
+    * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
+    * Gen9/HAL200 initialize compressed metadata to solid zero when the image
+    * transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+    * (brl_discard_init_record()). */
 
    /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and M5 (Gen10) compress
     * every image hk_g17p_compression.h admits. Other AGX3 chips stay plain
     * until their packets are recovered. */
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
+   const bool g17p_shared =
+      hk_g17p_shared_compression_eligible(dev->chip, plane, info);
    bool allow_agx3 =
       hk_m5_msaa_color_compression_eligible(dev->chip, plane, info) ||
       hk_m5_depth_msaa_compression_eligible(dev->chip, plane, info,
@@ -1445,7 +1484,7 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       m5_storage ||
       hk_hal200_compression_eligible(dev->chip, dev->params.chip_id, plane,
                                      info) ||
-      hk_g17p_shared_compression_eligible(dev->chip, plane, info) ||
+      g17p_shared ||
       hk_m5_color_compression_eligible(dev->chip, plane, info) ||
       hk_m5_depth_compression_eligible(dev->chip, plane, info);
 
@@ -1453,10 +1492,16 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
        !hk_g17p_store_class_matches(dev, info->format))
       allow_agx3 = false;
 
+   const bool allow_storage_compress =
+      m5_storage ||
+      (g17p_shared &&
+       hk_m5_shared_storage_compression_supported(dev->chip, info->format));
+
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,
-                          m5_storage ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
-                                     : info->usage,
+                          allow_storage_compress
+                             ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
+                             : info->usage,
                           info->pNext, allow_agx3, srgb_pair_views);
 }
 

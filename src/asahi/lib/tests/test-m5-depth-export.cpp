@@ -600,3 +600,45 @@ TEST_F(M5DepthExport, InlineBlendKeepsVaryingInterpBeforeTileLoad)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+TEST_F(M5DepthExport, G18GMultisampleStencilAndDepthStencilExport)
+{
+   struct {
+      unsigned samples;
+      bool z;
+      bool s;
+   } cases[] = {
+      {2, false, true},
+      {4, false, true},
+      {2, true, true},
+      {4, true, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(testing::Message()
+                   << "samples=" << c.samples << " z=" << c.z << " s=" << c.s);
+      epilog_shape shape = {AGX_CHIP_G18G, c.samples, c.z, c.s, false};
+      nir_shader *s = build_epilog(shape);
+      agx_preprocess_nir(s);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.secondary = true;
+      key.no_preamble = true;
+      key.fs.nr_samples = c.samples;
+      BITSET_SET(key.g17p_tile_partitions, 0);
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_TRUE(part.info.writes_sample_mask);
+      EXPECT_TRUE(part.info.agx3_staging_known);
+      EXPECT_GE(part.info.agx3_staging_halfs, c.samples * (c.z ? 4u : 2u));
+
+      free(part.binary);
+      ralloc_free(s);
+   }
+}

@@ -168,6 +168,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    abort();
 }
 
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -584,6 +600,61 @@ new_host_published_cmd(enum agx_chip chip, bool exact)
    hk_cmd_buffer_device(cmd)->dev.params.features |=
       DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    return cmd;
+}
+
+/* A timestamp-only carrier is the barrier-only compute command only on a chip
+ * with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G17P). Every other native AGX3
+ * chip keeps the carrier's launch: G15S never completes the barrier-only
+ * command (mesa#2233). The recording is the out-of-render-pass case of the
+ * pipeline timestamp tests: a render, then a top-of-pipe and a later stamp
+ * where the kernel publishes stamps on the host. The top-of-pipe stamp ends
+ * the render, so the later one gets a carrier of its own. */
+static void
+test_native_carriers_keep_launch_unless_barrier_only(void)
+{
+   static const enum agx_chip native[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(native); ++c) {
+      const enum agx_chip chip = native[c];
+      const bool barrier_only =
+         agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
+      T("only G17P takes the barrier-only command",
+        barrier_only == (chip == AGX_CHIP_G17P));
+
+      /* The strong barrier a barrier-only carrier holds. */
+      const struct agx3_cdm_barrier_info info = {.chip = chip, .flags = 0x5};
+      uint8_t barrier[AGX3_CDM_BARRIER_SIZE];
+      T("strong barrier packs", agx3_cdm_barrier_pack(&info, barrier));
+
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         struct hk_cmd_buffer *cmd = new_host_published_cmd(chip, exact);
+         struct hk_cs *r = render(cmd);
+         stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+         stamp(cmd, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 1);
+         struct hk_cs *k = last_cs(cmd);
+         T("native: the top-of-pipe stamp ends the render", is_end(r, 0));
+         T("native: the later stamp has a carrier after the render",
+           k != r && k->type == HK_CS_CDM && is_end(k, 1) &&
+           (k->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           k->sync.dep[HK_SYNC_VDM].cut == r && no_query_access(k));
+
+         const size_t bytes = (size_t)(k->current - k->start);
+         const bool starts_with_barrier =
+            bytes >= sizeof(barrier) &&
+            !memcmp(k->start, barrier, sizeof(barrier));
+         if (barrier_only) {
+            T("G17P: the carrier is the barrier alone",
+              !k->stats.cmds && bytes == sizeof(barrier) &&
+              starts_with_barrier);
+         } else {
+            T("G15/G16G: the carrier keeps its launch",
+              k->stats.cmds == 1 && !starts_with_barrier);
+         }
+         T("native: recording resolves", submit(new_queue(exact), &cmd, 1));
+      }
+   }
 }
 
 /* Where the kernel publishes stamps on the host, a later stamp is not a copy
@@ -2284,6 +2355,67 @@ test_leading_stamp_heavy_render_ta_split(void)
            same_req(rpre->timestamp.vtx_end, query(15)) &&
            submit(new_queue(exact), pair_pre, 2) &&
            vertex_barrier(rpre, HK_SYNC_VDM) == pr5->sync.resolved.index);
+
+         /* Packable LOAD render-pack head does not detach lead_ts to a
+          * preceding CDM carrier (either while head_ended is false or when
+          * head_stream == cs after ending without continuation). */
+         struct hk_image_view *dummy_iv = (struct hk_image_view *)(uintptr_t)0x1000;
+         struct hk_cmd_buffer *p6 = new_cmd(chips[c], exact);
+         struct hk_cs *pr6 = render(p6);
+         struct hk_cmd_buffer *pload = new_cmd(chips[c], exact);
+         stamp_all(pload, 16);
+         struct hk_cs *rload = begin_render_draws(pload, 64);
+         pload->render_pack.head = true;
+         pload->render_pack.head_ended = false;
+         pload->render_pack.head_stream = NULL;
+         pload->render_pack.head_pass.color_count = 1;
+         pload->render_pack.head_pass.att[0].iview = dummy_iv;
+         pload->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         end_render(pload);
+         struct hk_cmd_buffer *pair_load[] = {p6, pload};
+         T("packable LOAD render head keeps vtx_end and folds vertex wait",
+           list_is_singular(&pload->control_streams) &&
+           same_req(rload->timestamp.vtx_end, query(16)) &&
+           submit(new_queue(exact), pair_load, 2) &&
+           vertex_barrier(rload, HK_SYNC_VDM) == pr6->sync.resolved.index);
+
+         struct hk_cmd_buffer *p7 = new_cmd(chips[c], exact);
+         struct hk_cs *pr7 = render(p7);
+         struct hk_cmd_buffer *pload2 = new_cmd(chips[c], exact);
+         stamp_all(pload2, 17);
+         struct hk_cs *rload2 = begin_render_draws(pload2, 64);
+         pload2->render_pack.head = true;
+         pload2->render_pack.head_ended = true;
+         pload2->render_pack.head_stream = rload2;
+         pload2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].iview = dummy_iv;
+         pload2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+            VK_ATTACHMENT_LOAD_OP_LOAD;
+         end_render(pload2);
+         struct hk_cmd_buffer *pair_load2[] = {p7, pload2};
+         T("ended LOAD render head on head_stream keeps vtx_end",
+           list_is_singular(&pload2->control_streams) &&
+           same_req(rload2->timestamp.vtx_end, query(17)) &&
+           submit(new_queue(exact), pair_load2, 2) &&
+           vertex_barrier(rload2, HK_SYNC_VDM) == pr7->sync.resolved.index);
+
+         /* Packable CLEAR-only render head still detaches lead_ts to CDM. */
+         struct hk_cmd_buffer *pclear = new_cmd(chips[c], exact);
+         stamp_all(pclear, 18);
+         struct hk_cs *rclear = begin_render_draws(pclear, 64);
+         pclear->render_pack.head = true;
+         pclear->render_pack.head_ended = true;
+         pclear->render_pack.head_stream = rclear;
+         pclear->render_pack.head_pass.color_count = 1;
+         pclear->render_pack.head_pass.att[0].iview = dummy_iv;
+         pclear->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         end_render(pclear);
+         struct hk_cs *cclear =
+            list_first_entry(&pclear->control_streams, struct hk_cs, node);
+         T("CLEAR-only render head still detaches lead_ts to CDM carrier",
+           list_length(&pclear->control_streams) == 2 &&
+           cclear->type == HK_CS_CDM &&
+           same_req(cclear->timestamp.end, query(18)) &&
+           !rclear->timestamp.vtx_end.handle);
       }
    }
 }
@@ -2299,6 +2431,7 @@ main(void)
    test_query_commands_follow_carriers();
    test_consecutive_stamps_coalesce();
    test_host_published_stamps_get_carriers();
+   test_native_carriers_keep_launch_unless_barrier_only();
    test_host_published_stamps_keep_pass_merge();
    test_host_published_copies_get_carriers();
    test_host_published_zone_placement();

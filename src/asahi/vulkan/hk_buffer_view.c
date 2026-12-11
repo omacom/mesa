@@ -83,7 +83,8 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return features;
 
-   if (agx_vbo_supports_format(p_format))
+   if (agx_vbo_supports_format(p_format) ||
+       agx_vbo_format_is_raw_64bit(p_format))
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    if (hk_texel_buffer_format_supported(p_format)) {

@@ -637,23 +637,22 @@ agx3_rgb10a2_unpack_encode_g18g(
    *length = 0;
    if (!d || !agx_encoding_is_g17_class(enc) || d->dest > 248 ||
        d->source > 254 || ((d->dest | d->source) & 1) ||
-       (d->wait_mask & ~0xff) || d->layout != AGX3_PACKED_RGB10A2)
+       (d->wait_mask & ~0xff) || d->layout > AGX3_PACKED_RG11B10)
       return false;
 
-   /* Native G17G/G18G RGB10A2 framebuffer reads and
-    * unpack_unorm10a2_to_float use a ten-byte instruction, with f30/f31
-    * selecting the unpack sub-opcode. A retained raw source uses f27;
-    * a discarded one uses f29. Both forms are witnessed with compute
-    * consumers, and framebuffer reads also establish the destination hint.
-    * Packed-float layouts remain outside this G17/G18 contract. */
+   /* Native G17G/G18G packed-format unpack uses a ten-byte instruction, with
+    * f30/f31 selecting the unpack sub-opcode and f40 selecting the layout
+    * (RGB10A2 = 0, RGB9E5 = 1, RG11B10 = 2). A retained raw source uses f27;
+    * a discarded one uses f29. */
    const struct agx3_field_kv base[] = {
       KV(9, 2), KV(10, 2), KV(25, 2), KV(26, 2), KV(30, 3), KV(31, 191),
    };
-   struct agx3_field_kv fields[13] = {
+   struct agx3_field_kv fields[17] = {
       KV(2, d->dest), KV(11, d->dest_hint), KV(18, d->source),
       KV(27, !d->discard), KV(29, d->discard),
+      KV(40, d->layout), KV(41, 0), KV(42, 0), KV(43, 0),
    };
-   unsigned n = 5;
+   unsigned n = 9;
    for (unsigned i = 0; i < 8; ++i)
       if (d->wait_mask & (1u << i))
          fields[n++] = (struct agx3_field_kv)KV(32 + i, 1);

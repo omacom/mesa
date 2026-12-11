@@ -389,7 +389,8 @@ loop_is_readonly_with_loads(nir_function_impl *impl, nir_loop *loop)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (nir_intrinsic_has_access(intr) &&
-             (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
             return false;
       }
    }

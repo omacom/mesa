@@ -17,7 +17,7 @@ fn clone_branch(op: &Op) -> Op {
     }
 }
 
-fn jump_thread(func: &mut Function) -> bool {
+fn jump_thread(func: &mut Function) {
     // Let's call a basic block "trivial" if its only instruction is an
     // unconditional branch. If a block is trivial, we can update all of its
     // predecessors to jump to its sucessor.
@@ -73,7 +73,12 @@ fn jump_thread(func: &mut Function) -> bool {
         let block_label = func.blocks[i].label;
         match &func.blocks[i].instrs[..] {
             [instr] => {
-                if instr.is_branch_always_taken() {
+                // Only plain branches and exits can be cloned into the
+                // predecessors.  CRS jumps (SM20-SM6x SYNC, BRK, CONT) depend
+                // on the reconvergence stack and stay where they are.
+                if instr.is_branch_always_taken()
+                    && matches!(instr.op, Op::Bra(_) | Op::Exit(_))
+                {
                     // Upholds invariant 2 because we updated the branch above
                     replacements.insert(block_label, clone_branch(&instr.op));
                 }
@@ -105,8 +110,6 @@ fn jump_thread(func: &mut Function) -> bool {
         // We don't update the CFG above, so rewrite it if we made progress
         rewrite_cfg(func);
     }
-
-    progress
 }
 
 fn rewrite_cfg(func: &mut Function) {
@@ -125,6 +128,11 @@ fn rewrite_cfg(func: &mut Function) {
             match &control_flow.op {
                 Op::Bra(bra) => {
                     builder.add_edge(block.label, bra.target);
+                }
+                Op::Sync(OpSync { target })
+                | Op::Brk(OpBrk { target })
+                | Op::Cont(OpCont { target }) => {
+                    builder.add_edge(block.label, *target);
                 }
                 Op::Exit(_) => (),
                 _ => unreachable!(),
@@ -157,9 +165,8 @@ fn opt_fall_through(func: &mut Function) {
 
 impl Function {
     pub fn opt_jump_thread(&mut self) {
-        if jump_thread(self) {
-            opt_fall_through(self);
-        }
+        jump_thread(self);
+        opt_fall_through(self);
     }
 }
 

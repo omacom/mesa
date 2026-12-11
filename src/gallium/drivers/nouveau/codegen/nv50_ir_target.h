@@ -181,6 +181,8 @@ public:
             info->prop.cp.numThreads[1] *
             info->prop.cp.numThreads[2];
          if (threads == 0)
+            threads = info->prop.cp.regAllocThreads;
+         if (threads == 0)
             threads = info->target >= NVISA_GK104_CHIPSET ? 1024 : 512;
       } else {
          threads = 32; // doesn't matter, just not too big.

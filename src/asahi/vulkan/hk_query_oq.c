@@ -373,6 +373,15 @@ hk_oq_dep_covers(const struct hk_sync_dep *have, const struct hk_sync_dep *need)
 static bool
 hk_fold_oq_into_compute(struct hk_cmd_buffer *cmd, struct hk_cs *post)
 {
+   /* On G18G, precompiled helper dispatches (libagx_write_u32s()) rotate off
+    * any occupied compute stream (stats.cmds > 0) into a new sealed stream at
+    * the tail of cmd->control_streams. Folding deferred availability writes
+    * into an occupied stream would therefore drop post at its original
+    * position and emit the stores after later consumers such as
+    * vkCmdCopyQueryPoolResults(). */
+   if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G18G)
+      return false;
+
    if (post->timestamp.start.handle || post->timestamp.end.handle ||
        post->stats.cmds || post->stats.flushes)
       return false;

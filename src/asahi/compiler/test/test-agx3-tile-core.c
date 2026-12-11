@@ -74,6 +74,33 @@ test_positive_controls(void)
       assert(len == 14);
       checks++;
 
+      /* 1-, 2- and 4-channel framebuffer-fetch masks at every width. */
+      const uint8_t narrow_masks[3] = {1, 3, 15};
+      const enum agx3_tile_width widths[3] = {
+         AGX3_TILE_W8, AGX3_TILE_W16, AGX3_TILE_W32,
+      };
+      for (unsigned wi = 0; wi < 3; ++wi) {
+         for (unsigned mi = 0; mi < 3; ++mi) {
+            assert(agx3_tile_load_g18_mixed(AGX_ISA_ENCODING_AGX3C, 0,
+                                            widths[wi], 1, narrow_masks[mi], 0,
+                                            AGX3_TILE_SAMPLE_1X, true, true,
+                                            out, &len));
+            assert(len == 14);
+            checks++;
+         }
+      }
+      /* Non-contiguous or unsupported 3-channel W8/W32 masks stay refused. */
+      assert(!agx3_tile_load_g18_mixed(AGX_ISA_ENCODING_AGX3C, 0, AGX3_TILE_W8,
+                                       1, 7, 0, AGX3_TILE_SAMPLE_1X, true, true,
+                                       out, &len));
+      assert(!agx3_tile_load_g18_mixed(AGX_ISA_ENCODING_AGX3C, 0, AGX3_TILE_W32,
+                                       1, 7, 0, AGX3_TILE_SAMPLE_1X, true, true,
+                                       out, &len));
+      assert(!agx3_tile_load_g18_mixed(AGX_ISA_ENCODING_AGX3C, 0, AGX3_TILE_W16,
+                                       1, 5, 0, AGX3_TILE_SAMPLE_1X, true, true,
+                                       out, &len));
+      checks += 3;
+
       assert(agx3_pixinfo(AGX_ISA_ENCODING_AGX3B, 2, 1, 6, 0, out, &len));
       assert(len == 14);
       checks++;

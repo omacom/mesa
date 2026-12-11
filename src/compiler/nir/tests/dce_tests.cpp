@@ -136,7 +136,7 @@ TEST_F(nir_opt_dce_test, typed_sources_match_generic_reachability)
    call->params[0] = nir_src_for_ssa(nir_iadd(b, index, nir_imm_int(b, 5)));
    nir_builder_instr_insert(b, &call->instr);
    nir_cmat_call_instr *cmat = nir_cmat_call_instr_create(
-      b->shader, nir_cmat_call_op_per_element_op, callee);
+      b->shader, nir_cmat_call_op_per_element_op, callee, NULL);
    cmat->params[0] = nir_src_for_ssa(nir_iadd(b, nir_undef(b, 1, 32), nir_imm_int(b, 7)));
    nir_builder_instr_insert(b, &cmat->instr);
    nir_undef(b, 4, 32);

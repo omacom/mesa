@@ -54,6 +54,11 @@ struct match_state {
    bool cond_called;
    unsigned variables_seen;
 
+   /* Index in table->transform_cond[] of the transform being matched, or
+    * UINT16_MAX if it has no transform condition.
+    */
+   uint16_t transform_cond_index;
+
    /* Used for running the automaton on newly-constructed instructions. */
    struct util_dynarray *states;
    const struct per_op_table *pass_op_table;
@@ -71,21 +76,27 @@ static inline uint16_t
 nir_algebraic_automaton_alu_state(nir_alu_instr *alu, const uint16_t *states_data,
                                   const struct per_op_table *tbl)
 {
+   /* Calculate a mixed-radix index using each source's filtered dimension.
+    * The index must match the iteration order of Python's
+    * itertools.product(), which was used to emit the transition table.
+    */
+   const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+   const struct per_src_filter *srcs = tbl->srcs;
    unsigned index = 0;
-   if (tbl->filter) {
-      const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
-      const unsigned num_filtered = tbl->num_filtered_states;
-      const uint16_t *filter = tbl->filter;
-      if (num_inputs == 1) {
-         index = filter[states_data[alu->src[0].src.ssa->index]];
-      } else if (num_inputs == 2) {
-         index = filter[states_data[alu->src[0].src.ssa->index]] * num_filtered +
-                 filter[states_data[alu->src[1].src.ssa->index]];
-      } else {
-         for (unsigned i = 0; i < num_inputs; i++) {
-            index = index * num_filtered +
-                    filter[states_data[alu->src[i].src.ssa->index]];
-         }
+   if (num_inputs == 1) {
+      if (srcs[0].filter)
+         index = srcs[0].filter[states_data[alu->src[0].src.ssa->index]];
+   } else if (num_inputs == 2) {
+      if (srcs[0].filter)
+         index = srcs[0].filter[states_data[alu->src[0].src.ssa->index]];
+      index *= srcs[1].num_filtered_states;
+      if (srcs[1].filter)
+         index += srcs[1].filter[states_data[alu->src[1].src.ssa->index]];
+   } else {
+      for (unsigned i = 0; i < num_inputs; i++) {
+         index *= srcs[i].num_filtered_states;
+         if (srcs[i].filter)
+            index += srcs[i].filter[states_data[alu->src[i].src.ssa->index]];
       }
    }
    return tbl->table[index];
@@ -95,14 +106,9 @@ static bool
 nir_algebraic_automaton_alu(nir_alu_instr *alu, struct util_dynarray *states,
                            const struct per_op_table *tbl)
 {
-   if (tbl->num_filtered_states == 0)
+   if (tbl->table == NULL)
       return false;
 
-   /* Calculate the index into the transition table. Note the index
-    * calculated must match the iteration order of Python's
-    * itertools.product(), which was used to emit the transition
-    * table.
-    */
    uint16_t *states_data = states->data;
    const uint16_t next = nir_algebraic_automaton_alu_state(alu, states_data, tbl);
    uint16_t *state = &states_data[alu->def.index];
@@ -311,18 +317,14 @@ match_variable_cond(const nir_algebraic_table *table,
    const unsigned var_bit = 1u << var->variable;
    if (state->variables_seen & var_bit) {
       const struct match_variable *existing = &state->variables[var->variable];
-      if (existing->def != instr->src[src].src.ssa)
+      if (existing->def != instr->src[src].src.ssa ||
+          existing->num_components != num_components)
          return false;
 
       if (num_components == 1)
          return existing->swizzle[0] == new_swizzle[0];
 
-      for (unsigned i = 0; i < num_components; ++i) {
-         uint8_t es = i < existing->num_components ? existing->swizzle[i] : 0;
-         if (es != new_swizzle[i])
-            return false;
-      }
-      return true;
+      return !memcmp(existing->swizzle, new_swizzle, num_components);
    } else {
       state->variables_seen |= var_bit;
       struct match_variable *dst = &state->variables[var->variable];
@@ -385,15 +387,15 @@ match_value(const nir_algebraic_table *table,
       const unsigned var_bit = 1u << var->variable;
       if (state->variables_seen & var_bit) {
          const struct match_variable *existing = &state->variables[var->variable];
-         if (existing->def != instr->src[src].src.ssa)
+         if (existing->def != instr->src[src].src.ssa ||
+             existing->num_components != num_components)
             return false;
 
          if (likely(num_components == 1))
             return existing->swizzle[0] == instr->src[src].swizzle[swizzle[0]];
 
          for (unsigned i = 0; i < num_components; ++i) {
-            uint8_t es = i < existing->num_components ? existing->swizzle[i] : 0;
-            if (es != instr->src[src].swizzle[swizzle[i]])
+            if (existing->swizzle[i] != instr->src[src].swizzle[swizzle[i]])
                return false;
          }
          return true;
@@ -616,7 +618,9 @@ construct_value(nir_builder *build,
       unsigned dst_bit_size = replace_bitsize(value, search_bitsize, state);
       nir_op op = nir_op_for_search_op(expr->opcode, dst_bit_size);
 
-      if (nir_op_infos[op].output_size != 0)
+      if (expr->replace_num_components)
+         num_components = expr->replace_num_components;
+      else if (nir_op_infos[op].output_size != 0)
          num_components = nir_op_infos[op].output_size;
 
       nir_alu_instr *alu = nir_alu_instr_create(build->shader, op);
@@ -827,8 +831,8 @@ add_uses_to_worklist(nir_instr *instr,
 static inline bool
 state_has_transforms(const nir_algebraic_table *table, uint16_t xform_idx)
 {
-   return table->transforms[table->transform_offsets[xform_idx]].condition_offset !=
-          ~0u;
+   return table->transforms[table->transform_offsets[xform_idx]].condition_flag_offset !=
+          UINT16_MAX;
 }
 
 static void
@@ -859,6 +863,38 @@ nir_algebraic_update_automaton(nir_instr *new_instr,
    }
 
    nir_instr_worklist_fini(&automaton_worklist);
+}
+
+/* Match the search expression at the root, then run the transform's
+ * condition on the matched variables. A transform condition counts as a
+ * condition call, so the commutative retries are never pruned after it fails.
+ */
+static inline bool
+match_root(const nir_algebraic_table *table,
+           const nir_search_expression *search,
+           nir_alu_instr *instr, const nir_op_info *info, bool direct_root,
+           unsigned num_components, struct match_state *state)
+{
+   const bool matched = direct_root
+      ? match_expression_sources(table, search, instr, info, num_components,
+                                 identity_swizzle, state)
+      : match_expression(table, search, instr, num_components,
+                         identity_swizzle, state);
+   if (!matched || likely(state->transform_cond_index == UINT16_MAX))
+      return matched;
+
+   state->cond_called = true;
+
+   nir_match_variable vars[NIR_SEARCH_MAX_VARIABLES];
+   u_foreach_bit(i, state->variables_seen) {
+      const struct match_variable *mvar = &state->variables[i];
+      vars[i].num_components = mvar->num_components;
+      vars[i].src.src = nir_src_for_ssa(mvar->def);
+      for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++)
+         vars[i].src.swizzle[c] = c < mvar->num_components ? mvar->swizzle[c] : 0;
+   }
+
+   return table->transform_cond[state->transform_cond_index](state->state, vars);
 }
 
 static inline uint64_t
@@ -901,13 +937,8 @@ match_comm_multi(const nir_algebraic_table *table,
          state->fp_math_ctrl = root_fp_math_ctrl;
          state->variables_seen = 0;
 
-         const bool matched = direct_root
-            ? match_expression_sources(table, search, instr, info,
-                                       instr->def.num_components,
-                                       identity_swizzle, state)
-            : match_expression(table, search, instr,
-                               instr->def.num_components,
-                               identity_swizzle, state);
+         const bool matched = match_root(table, search, instr, info, direct_root,
+                       instr->def.num_components, state);
          if (matched)
             return true;
 
@@ -940,13 +971,8 @@ match_comm_multi(const nir_algebraic_table *table,
          state->fp_math_ctrl = root_fp_math_ctrl;
          state->variables_seen = 0;
 
-         const bool matched = direct_root
-            ? match_expression_sources(table, search, instr, info,
-                                       instr->def.num_components,
-                                       identity_swizzle, state)
-            : match_expression(table, search, instr,
-                               instr->def.num_components,
-                               identity_swizzle, state);
+         const bool matched = match_root(table, search, instr, info, direct_root,
+                       instr->def.num_components, state);
          if (matched)
             return true;
 
@@ -1045,8 +1071,7 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
    exec_list_push_tail(dead_instrs, &instr->instr.node);
 
    nir_invalidate_fp_analysis_state(state->state->range_ht);
-   if (state->state->numlsb_ht->entries)
-      _mesa_hash_table_clear(state->state->numlsb_ht, NULL);
+   nir_num_lsb_cache_clear(state->state->numlsb);
 }
 
 static bool
@@ -1095,7 +1120,7 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
                                           alu->def.index);
    const struct transform *xform =
       &table->transforms[table->transform_offsets[xform_idx]];
-   if (xform->condition_offset == ~0u)
+   if (xform->condition_flag_offset == UINT16_MAX)
       return false;
 
    STATIC_ASSERT(sizeof(((struct match_state *)0)->comm_op_direction) * 8 >=
@@ -1116,9 +1141,11 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
    mstate.pass_op_table = table->pass_op_table;
    mstate.table = table;
 
-   for (; xform->condition_offset != ~0u; xform++) {
-      if (!condition_flags[xform->condition_offset])
+   for (; xform->condition_flag_offset != UINT16_MAX; xform++) {
+      if (!condition_flags[xform->condition_flag_offset])
          continue;
+
+      mstate.transform_cond_index = xform->cond_index;
 
       const nir_search_expression *search = &values[xform->search].expression;
       const bool direct_root = search->cond_index == -1;
@@ -1139,31 +1166,22 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
          mstate.comm_op_direction = 0;
          mstate.fp_math_ctrl = root_fp_math_ctrl;
          mstate.variables_seen = 0;
-         found = direct_root
-            ? match_expression_sources(table, search, alu, info,
-                                       alu_comps, identity_swizzle, &mstate)
-            : match_expression(table, search, alu,
-                               alu_comps, identity_swizzle, &mstate);
+         found = match_root(table, search, alu, info, direct_root,
+                       alu_comps, &mstate);
       } else if (comm_bits == 1) {
          mstate.comm_op_direction = 0;
          mstate.comm_mask_used = 0;
          mstate.cond_called = false;
          mstate.fp_math_ctrl = root_fp_math_ctrl;
          mstate.variables_seen = 0;
-         found = direct_root
-            ? match_expression_sources(table, search, alu, info,
-                                       alu_comps, identity_swizzle, &mstate)
-            : match_expression(table, search, alu,
-                               alu_comps, identity_swizzle, &mstate);
+         found = match_root(table, search, alu, info, direct_root,
+                       alu_comps, &mstate);
          if (!found && ((mstate.comm_mask_used & 1u) || mstate.cond_called)) {
             mstate.comm_op_direction = 1;
             mstate.fp_math_ctrl = root_fp_math_ctrl;
             mstate.variables_seen = 0;
-            found = direct_root
-               ? match_expression_sources(table, search, alu, info,
-                                          alu_comps, identity_swizzle, &mstate)
-               : match_expression(table, search, alu,
-                                  alu_comps, identity_swizzle, &mstate);
+            found = match_root(table, search, alu, info, direct_root,
+                       alu_comps, &mstate);
          }
       } else {
          found = match_comm_multi(table, search, alu, info, direct_root,
@@ -1218,7 +1236,7 @@ nir_algebraic_impl(nir_function_impl *impl,
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             const uint16_t op = nir_op_to_search_op[alu->op];
             const struct per_op_table *tbl = &table->pass_op_table[op];
-            if (tbl->num_filtered_states == 0) {
+            if (tbl->table == NULL) {
                if (state0_has_transforms)
                   nir_instr_worklist_push_tail(&worklist, instr);
                continue;
@@ -1244,11 +1262,14 @@ nir_algebraic_impl(nir_function_impl *impl,
 
    nir_fp_analysis_state range_ht = nir_create_fp_analysis_state(impl);
 
-   struct hash_table numlsb_ht = { 0 };
+   nir_num_lsb_cache numlsb = { 0 };
 
    nir_search_state state;
+   state.shader = impl->function->shader;
+   state.options = state.shader->options;
+   state.info = &state.shader->info;
    state.range_ht = &range_ht;
-   state.numlsb_ht = &numlsb_ht;
+   state.numlsb = &numlsb;
 
    /* Put our instrs in the worklist such that we're popping the last instr
     * first.  This will encourage us to match the biggest source patterns when
@@ -1283,8 +1304,7 @@ nir_algebraic_impl(nir_function_impl *impl,
    nir_instr_free_list(&dead_instrs);
 
    nir_instr_worklist_fini(&worklist);
-   if (numlsb_ht.table)
-      _mesa_hash_table_fini(&numlsb_ht, NULL);
+   nir_num_lsb_cache_fini(&numlsb);
    nir_free_fp_analysis_state(&range_ht);
    util_dynarray_fini(&states);
 

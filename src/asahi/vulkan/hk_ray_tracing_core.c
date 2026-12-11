@@ -178,7 +178,7 @@ clamp_u32(uint64_t x)
 
 uint32_t
 hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
-                          uint32_t recursion_depth)
+                          uint32_t recursion_depth, bool callables_nest)
 {
    if (!sizes)
       return 0;
@@ -195,10 +195,13 @@ hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
       total = add_sat_u64(total, mul_sat_u64(recursion_depth - 1u, deeper_level));
    }
 
-   /* A callable may be invoked from any stage and may itself call another; the
-    * specification bounds the chain only through maxRayRecursionDepth's
-    * required minimum of 31, so reserve that many frames. */
-   total = add_sat_u64(total, mul_sat_u64(31u, sizes->callable));
+   /* A callable that calls no other callable occupies one frame above the
+    * stage that called it, and the deepest such stage is already counted
+    * above. A chain of callables is bounded only through
+    * maxRayRecursionDepth's required minimum of 31, so reserve that many
+    * frames when one can form. */
+   total = add_sat_u64(total, mul_sat_u64(callables_nest ? 31u : 1u,
+                                          sizes->callable));
 
    return clamp_u32(total);
 }

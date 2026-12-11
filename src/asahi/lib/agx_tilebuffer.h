@@ -198,6 +198,9 @@ bool agx_tilebuffer_pack_first_if_fits(struct agx_tilebuffer_layout *tib,
 void agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
                                 unsigned nr_samples);
 
+void agx_tilebuffer_reset_samples(struct agx_tilebuffer_layout *tib,
+                                  unsigned nr_samples);
+
 bool agx_nir_lower_tilebuffer(struct nir_shader *shader,
                               struct agx_tilebuffer_layout *tib,
                               uint8_t *colormasks, unsigned *bindless_base,
@@ -422,17 +425,32 @@ unsigned
 agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
                                  unsigned nr_cbufs, unsigned nr_samples,
                                  bool layered, bool kernel_native_samples);
+unsigned
+agx_g18g_native_mixed_layered_tile_bytes(const enum pipe_format *formats,
+                                         unsigned nr_cbufs,
+                                         unsigned nr_samples, bool layered,
+                                         bool kernel_native_samples);
 struct agx_tilebuffer_layout
 agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
                                       uint8_t nr_cbufs);
+struct agx_tilebuffer_layout
+agx_build_tilebuffer_layout_g18_mixed_layered(const enum pipe_format *formats,
+                                              uint8_t nr_cbufs, bool layered);
 /* The attachment mask of a layout built that way (zero otherwise). */
 unsigned
 agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib);
+/* Borealis mixed-MRT variant that also admits layered 1x layouts up to 32
+ * bytes/sample (32 KiB at 32x32). */
+unsigned
+agx_g18g_native_mixed_layered_mask(const struct agx_tilebuffer_layout *tib);
 /* The attachment mask of any G18 single-sample layout whose offsets, sample
  * size and formats match the native-1130 layout, including uniform layouts
  * owned by the word/raw32 paths. */
 unsigned
 agx_g18g_native_mixed_epilog_mask(const struct agx_tilebuffer_layout *tib);
+unsigned
+agx_g18g_native_mixed_layered_epilog_mask(
+   const struct agx_tilebuffer_layout *tib);
 
 /* The IMGWBLK f29 tile class Apple's end of tile uses for a witnessed format:
  * 0 8-bit integer lanes, 1 16-bit lanes, 2 32-bit lanes, 3 tile bytes in the

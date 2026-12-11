@@ -104,7 +104,8 @@ is_redirectable_load(nir_intrinsic_instr *intr)
          return false;
       FALLTHROUGH;
    case nir_intrinsic_load_shared:
-      return !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC));
+      return !(nir_intrinsic_access(intr) &
+               (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
    default:
       return false;
    }
@@ -372,7 +373,8 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
       case nir_instr_type_intrinsic: {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (nir_intrinsic_has_access(intr) &&
-             (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
             return false;
 
          if (is_redirectable_load(intr) &&
@@ -622,7 +624,7 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
 
    const enum gl_access_qualifier access = nir_intrinsic_access(ts);
    if (access != nir_intrinsic_access(es) ||
-       (access & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+       (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return false;
 
    if (nir_intrinsic_base(ts) != nir_intrinsic_base(es) ||
@@ -719,7 +721,8 @@ block_breaks_burst_run(nir_block *block)
       case nir_instr_type_intrinsic: {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_store_shared) {
-            if (nir_intrinsic_access(intr) & ACCESS_VOLATILE)
+            if (nir_intrinsic_access(intr) &
+                (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
                return true;
             break;
          }

@@ -656,6 +656,22 @@ nvc0_program_translate(struct nvc0_program *prog, uint16_t chipset,
    if (!shader_loaded) {
       cache_size = 0;
       ret = nv50_ir_generate_code(info, &info_out);
+
+      /* OpenCL kernels have a variable block size, so the register file is
+       * sized for the largest block: 64 GPRs for 1024 threads on Kepler+.
+       * When a kernel can't be allocated in that, retry with the whole
+       * register file.  nvc0_get_compute_state_info() then reports the
+       * smaller block size that fits, which OpenCL frontends honour.
+       */
+      if (ret && prog->nir->info.stage == MESA_SHADER_KERNEL &&
+          prog->nir->info.workgroup_size_variable &&
+          info->target >= NVISA_GK104_CHIPSET) {
+         ralloc_free((void *)info->bin.nir);
+         info->bin.nir = nir_shader_clone(NULL, prog->nir);
+         info->prop.cp.regAllocThreads = 256;
+         info_out = (struct nv50_ir_prog_info_out){};
+         ret = nv50_ir_generate_code(info, &info_out);
+      }
       if (ret) {
          NOUVEAU_ERR("shader translation failed: %i\n", ret);
          goto out;

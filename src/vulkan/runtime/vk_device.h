@@ -45,6 +45,7 @@ struct vk_acceleration_structure_build_ops;
 struct vk_command_buffer_ops;
 struct vk_device_shader_ops;
 struct vk_queue;
+struct vk_frame_pacer;
 struct vk_sync_signal;
 struct vk_sync_wait;
 
@@ -148,6 +149,9 @@ struct vk_device {
     */
    const struct vk_device_dispatch_table *command_dispatch_table;
 
+   /** App workarounds dispatch table */
+   struct vk_device_dispatch_table *app_workarounds_dispatch_table;
+
    /** Command buffer vtable when using the common command pool */
    const struct vk_command_buffer_ops *command_buffer_ops;
 
@@ -182,15 +186,46 @@ struct vk_device {
    uint64_t sync_poll_misses;
    uint64_t sync_poll_miss_expire_ns;
 
+   /** Host-visible submit sequences (optional)
+    *
+    * A driver that makes the GPU write a per-queue sequence number to
+    * CPU-visible memory at the end of a submit can record that sequence on
+    * the timeline syncobjs the submit signals (vk_drm_syncobj_set_host_seq())
+    * and implement this callback, which returns true once the GPU has
+    * written sequence \p seq (or a later one) for \p src.
+    *
+    * Plain host waits and value queries on DRM syncobjs then check the
+    * sequence first, which avoids waiting for the kernel to signal the
+    * syncobj (an interrupt round trip) when the work is already done.
+    */
+   bool (*host_seq_passed)(struct vk_device *device, const void *src,
+                           uint32_t seq);
+
+   /** How long, in microseconds, a host wait may spin on host_seq_passed
+    * before falling back to the kernel wait.  Zero only checks once.
+    */
+   uint32_t host_seq_spin_us;
+
+   /** Miss back-off for host_seq_spin_us: consecutive spins that ran out
+    * of budget, and the number of upcoming waits that skip the spin.
+    * Accessed with p_atomic helpers.
+    */
+   uint32_t host_seq_spin_misses;
+   uint32_t host_seq_spin_skip;
+
+   /** Protects the host sequence records in struct vk_drm_syncobj */
+   simple_mtx_t host_seq_mtx;
+
    /** Acceleration structure build vtable for common BVH building. */
    const struct vk_acceleration_structure_build_ops *as_build_ops;
 
-   /**
-    * Write data to a buffer from the command processor. This is simpler than
-    * setting up a staging buffer and faster for small writes, but is not
-    * meant for larger amounts of data. \p data is owned by the caller and the
-    * driver is expected to write it out directly to the command stream as
-    * part of an immediate write packet.
+   /* Write data to a buffer from the command processor (only used by the
+    * acceleration structure framework for drivers that implement
+    * vk_acceleration_structure_build_ops::init_update_scratch instead of
+    * init_scratch). This is simpler than setting up a staging buffer and
+    * faster for small writes, but is not meant for larger amounts of data.
+    * The driver is expected to write it out directly to the command stream
+    * as part of an immediate write packet.
     */
    void (*write_buffer_cp)(VkCommandBuffer cmdbuf, VkDeviceAddress addr,
                            void *data, uint32_t size);
@@ -360,6 +395,8 @@ struct vk_device {
    struct hash_table *swapchain_private;
    mtx_t swapchain_name_mtx;
    struct hash_table *swapchain_name;
+
+   struct vk_frame_pacer *frame_pacer;
 
    /* For VK_KHR_pipeline_binary */
    bool disable_internal_cache;

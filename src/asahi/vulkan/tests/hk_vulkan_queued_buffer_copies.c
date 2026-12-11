@@ -6,7 +6,11 @@
  * transfer-to-transfer barrier every few copies, overlapping pairs ordered by
  * a barrier (write after write, read after write, write after read), copies
  * inside one buffer with disjoint ranges, odd sizes and offsets, fills and
- * updates between copies, and a call with several regions between copies.
+ * updates between copies, a call with several regions between copies,
+ * 1200 copies of mixed sizes (1 byte to 8 KiB) and alignments (1 to 16
+ * bytes) with and without a barrier, interleaved disjoint ranges of one
+ * buffer, and copies reading or overwriting what 200 or 600 queued copies
+ * wrote, across a barrier, and regions of several MiB.
  *
  * --record-only records the commands without submitting them (for drm-shim;
  * no results are checked). With ASAHI_MESA_DEBUG=perf, each queued batch
@@ -14,7 +18,9 @@
  * batching without a GPU.
  * --bench times, with GPU timestamps, 115 one-region 416-byte copies as
  * separate calls, as separate calls with 25 transfer barriers, and as one
- * call of 115 regions.
+ * call of 115 regions, and 2500 copies of 64 bytes to 64 KiB with mixed
+ * alignments as separate calls and as one call, and the bandwidth of a few
+ * regions of 1 to 16 MiB, aligned and not, as one call or separate calls.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,7 +33,7 @@
    fprintf(stderr, "%s: %d\n", #call, r); exit(2); } } while (0)
 
 #define NBUF 3
-#define BUF_SIZE (256u << 10)
+#define BUF_SIZE (32u << 20)
 
 static VkDevice dev;
 static VkPhysicalDevice physical;
@@ -212,6 +218,104 @@ case_scattered(unsigned barrier_every, const char *name)
    return finish(cb, name);
 }
 
+/* A size from [lo, hi], log-uniform. */
+static uint64_t
+rnd_size(uint64_t lo, uint64_t hi)
+{
+   const unsigned bits = 64 - __builtin_clzll(hi / lo);
+   for (;;) {
+      const uint64_t size = lo << (rnd() % bits);
+      const uint64_t v = size + rnd() % size;
+      if (v <= hi)
+         return v;
+   }
+}
+
+/* An offset in [base, base + 16) aligned to a random power of two from 1 to
+ * 16 bytes; base is 16-byte aligned. */
+static uint64_t
+rnd_offset(uint64_t base)
+{
+   const unsigned align = 1u << (rnd() % 5);
+   return base + align * (rnd() % (16 / align));
+}
+
+/* n copies of mixed sizes and alignments from buffer 0 into disjoint ranges
+ * of buffers 1 and 2: none conflicts with another. */
+static void
+mixed_copies(VkCommandBuffer cb, unsigned n, uint64_t lo, uint64_t hi,
+             unsigned barrier_every, bool record)
+{
+   uint64_t next[2] = {0, 0};
+   for (unsigned i = 0; i < n; ++i) {
+      if (barrier_every && i && (i % barrier_every) == 0)
+         xfer_barrier(cb);
+      const uint64_t size = rnd_size(lo, hi);
+      const unsigned db = 1 + (i & 1);
+      const uint64_t dof = rnd_offset(next[db - 1]);
+      next[db - 1] = (dof + size + 16 + 15) & ~15ull;
+      const uint64_t so = rnd_offset((rnd() % ((BUF_SIZE - hi - 16) / 16)) * 16);
+      if (next[db - 1] > BUF_SIZE)
+         exit(4);
+      if (record) {
+         copy(cb, 0, so, db, dof, size);
+      } else {
+         VkBufferCopy2 region = { .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+            .srcOffset = so, .dstOffset = dof, .size = size };
+         VkCopyBufferInfo2 info = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = bufs[0], .dstBuffer = bufs[db], .regionCount = 1,
+            .pRegions = &region };
+         vkCmdCopyBuffer2(cb, &info);
+      }
+   }
+}
+
+static unsigned
+case_mixed(unsigned barrier_every, const char *name)
+{
+   fill_random();
+   VkCommandBuffer cb = begin();
+   mixed_copies(cb, 1200, 1, 8192, barrier_every, true);
+   return finish(cb, name);
+}
+
+/* Disjoint source and destination ranges interleaved in one buffer, in
+ * shuffled order: their bounds overlap, so each copy is checked against the
+ * queued ones. */
+static unsigned
+case_interleaved(void)
+{
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned n = 0; n < 700; ++n) {
+      const unsigned i = (n * 337) % 700; /* a permutation of 0..699 */
+      copy(cb, 1, 8192 * (2 * i + 1) + (i % 13), 1, 8192 * 2 * i + (i % 16),
+           1 + rnd() % 8000);
+   }
+   return finish(cb, "700 copies between interleaved ranges of one buffer");
+}
+
+/* n copies into disjoint ranges, a barrier, then n copies that each read
+ * (or overwrite) one range the first ones wrote: every second-round copy
+ * conflicts with a queued one. */
+static unsigned
+case_conflict_after(unsigned n, bool waw, const char *name)
+{
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned i = 0; i < n; ++i)
+      copy(cb, 0, 4096 * i + (i & 7), 1, 4096 * i + (i & 15), 1000 + i);
+   xfer_barrier(cb);
+   for (unsigned i = 0; i < n; ++i) {
+      const unsigned j = (i * 7) % n;
+      if (waw)
+         copy(cb, 0, BUF_SIZE / 2 + 1024 * i, 1, 4096 * j + 500, 777);
+      else
+         copy(cb, 1, 4096 * j + 100, 2, 2048 * i, 900);
+   }
+   return finish(cb, name);
+}
+
 static unsigned
 case_overlap(void)
 {
@@ -347,6 +451,117 @@ case_multi_region(void)
    return finish(cb, "a call with several regions between copies");
 }
 
+/* Bandwidth of few large regions: count regions of size bytes, buffer 0 to
+ * buffer 1 at src_off/dst_off past a BUF_SIZE / count stride, recorded as
+ * one call or as separate calls. */
+struct large_bench {
+   const char *name;
+   unsigned count;
+   uint64_t size, src_off, dst_off;
+   bool separate;
+};
+
+static const struct large_bench large[] = {
+   {"16 calls x 1 MiB",              16, 1u << 20, 0, 0, true},
+   {"16 calls x 1 MiB-7, unaligned", 16, (1u << 20) - 7, 1, 3, true},
+   {"1 call, 2 x 16 MiB",             2, 16u << 20, 0, 0, false},
+   {"1 call, 2 x 15 MiB+5, unal.",    2, (15u << 20) + 5, 1, 3, false},
+   {"1 call, 8 x 4 MiB",              8, 4u << 20, 0, 0, false},
+   {"1 call, 8 x 3 MiB+9, 4B-al.",    8, (3u << 20) + 9, 4, 8, false},
+   {"1 call, 8 x 3 MiB+9, unal.",     8, (3u << 20) + 9, 1, 3, false},
+   {"1 call, 4 x 1-8 MiB mixed",      4, 0, 0, 0, false},
+};
+
+static double
+submit_timed(VkCommandBuffer cb, VkQueryPool qp)
+{
+   vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 1);
+   CHECK(vkEndCommandBuffer(cb));
+   VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1, .pCommandBuffers = &cb };
+   CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   uint64_t ts[2];
+   CHECK(vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, 8,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   return (double)(ts[1] - ts[0]) * timestamp_period / 1000.0;
+}
+
+static void
+bench_large(VkQueryPool qp, const struct large_bench *lb)
+{
+   /* The mixed row: 1, 2, 3 and 8 MiB with offsets of every alignment. */
+   static const uint64_t mixed_size[4] = {(1u << 20) + 3, (2u << 20) + 16,
+                                          (3u << 20) + 1, (8u << 20) - 21};
+   static const uint64_t mixed_off[4] = {0, 4, 1, 16};
+   VkBufferCopy2 regions[16];
+   uint64_t bytes = 0;
+   for (unsigned i = 0; i < lb->count; ++i) {
+      const uint64_t base = (uint64_t)i * (BUF_SIZE / lb->count);
+      const bool mix = !lb->size;
+      regions[i] = (VkBufferCopy2){ .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+         .srcOffset = base + (mix ? mixed_off[i] : lb->src_off),
+         .dstOffset = base + (mix ? mixed_off[3 - i] : lb->dst_off),
+         .size = mix ? mixed_size[i] : lb->size };
+      if (regions[i].srcOffset + regions[i].size > BUF_SIZE ||
+          regions[i].dstOffset + regions[i].size > BUF_SIZE)
+         exit(4);
+      bytes += regions[i].size;
+   }
+
+   double best = 1e30;
+   for (unsigned rep = 0; rep < 20; ++rep) {
+      VkCommandBuffer cb = begin();
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0);
+      for (unsigned i = 0; i < (lb->separate ? lb->count : 1); ++i) {
+         VkCopyBufferInfo2 info = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = bufs[0], .dstBuffer = bufs[1],
+            .regionCount = lb->separate ? 1 : lb->count,
+            .pRegions = &regions[lb->separate ? i : 0] };
+         vkCmdCopyBuffer2(cb, &info);
+      }
+      const double us = submit_timed(cb, qp);
+      if (us < best)
+         best = us;
+   }
+   printf("BENCH %-30s best of 20: %8.1f us %6.1f GB/s\n", lb->name, best,
+          bytes / best / 1000.0);
+}
+
+/* Regions of several MiB, where a batch's workgroup and byte offsets get
+ * large: one call of three regions of mixed alignment, then queued 1 MiB
+ * copies at odd offsets that read what it wrote. */
+static unsigned
+case_large(void)
+{
+   fill_random();
+   VkCommandBuffer cb = begin();
+   VkBufferCopy2 regions[3] = {
+      { .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+        .srcOffset = 1, .dstOffset = 3, .size = (9u << 20) + 5 },
+      { .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+        .srcOffset = 10u << 20, .dstOffset = 12u << 20, .size = (7u << 20) + 13 },
+      { .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+        .srcOffset = (20u << 20) + 4, .dstOffset = (22u << 20) + 8,
+        .size = (5u << 20) + 2 },
+   };
+   VkCopyBufferInfo2 info = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+      .srcBuffer = bufs[0], .dstBuffer = bufs[2], .regionCount = 3,
+      .pRegions = regions };
+   vkCmdCopyBuffer2(cb, &info);
+   for (unsigned r = 0; r < 3; ++r)
+      memcpy(ref[2] + regions[r].dstOffset, ref[0] + regions[r].srcOffset,
+             regions[r].size);
+   /* The copies below read what the call wrote. */
+   xfer_barrier(cb);
+   for (unsigned i = 0; i < 8; ++i)
+      copy(cb, 2, (uint64_t)i * (2u << 20) + 7, 1, (uint64_t)i * (3u << 20) + 1,
+           (1u << 20) - 7);
+   return finish(cb, "large regions of mixed alignment, then 1 MiB copies of them");
+}
+
 static void
 bench(void)
 {
@@ -359,14 +574,43 @@ bench(void)
    for (unsigned i = 0; i < 115; ++i)
       srcs[i] = (uint64_t)i * 416;
 
-   static const char *names[] = {"115 calls", "115 calls, 25 barriers", "1 call, 115 regions"};
-   for (unsigned mode = 0; mode < 3; ++mode) {
+   static const char *names[] = {"115 calls", "115 calls, 25 barriers",
+                                 "1 call, 115 regions", "2500 mixed calls",
+                                 "1 call, 2500 mixed regions"};
+   static VkBufferCopy2 mixed[2500];
+   const unsigned nmodes = 5 + sizeof(large) / sizeof(large[0]);
+   for (unsigned mode = 0; mode < nmodes; ++mode) {
+      if (mode >= 5) {
+         bench_large(qp, &large[mode - 5]);
+         continue;
+      }
       double best = 1e30;
       for (unsigned rep = 0; rep < 20; ++rep) {
          VkCommandBuffer cb = begin();
          vkCmdResetQueryPool(cb, qp, 0, 2);
          vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0);
-         if (mode == 2) {
+         if (mode >= 3) {
+            rng = 0x9e3779b9;
+            if (mode == 3) {
+               mixed_copies(cb, 2500, 64, 65536, 0, false);
+            } else {
+               uint64_t next = 0;
+               for (unsigned i = 0; i < 2500; ++i) {
+                  const uint64_t size = rnd_size(64, 65536);
+                  const uint64_t dof = rnd_offset(next);
+                  next = (dof + size + 16 + 15) & ~15ull;
+                  if (next > BUF_SIZE)
+                     exit(4);
+                  mixed[i] = (VkBufferCopy2){ .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+                     .srcOffset = rnd_offset(i * 4096ull), .dstOffset = dof,
+                     .size = size };
+               }
+               VkCopyBufferInfo2 info = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+                  .srcBuffer = bufs[0], .dstBuffer = bufs[1], .regionCount = 2500,
+                  .pRegions = mixed };
+               vkCmdCopyBuffer2(cb, &info);
+            }
+         } else if (mode == 2) {
             VkBufferCopy2 regions[115];
             for (unsigned i = 0; i < 115; ++i)
                regions[i] = (VkBufferCopy2){ .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
@@ -382,19 +626,9 @@ bench(void)
                copy(cb, 0, srcs[i], 1, slots[i], 416);
             }
          }
-         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 1);
-         CHECK(vkEndCommandBuffer(cb));
-         VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1, .pCommandBuffers = &cb };
-         CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-         CHECK(vkQueueWaitIdle(queue));
-         uint64_t ts[2];
-         CHECK(vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, 8,
-                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-         const double us = (double)(ts[1] - ts[0]) * timestamp_period / 1000.0;
+         const double us = submit_timed(cb, qp);
          if (us < best)
             best = us;
-         vkFreeCommandBuffers(dev, pool, 1, &cb);
       }
       printf("BENCH %-24s best of 20: %8.1f us\n", names[mode], best);
    }
@@ -450,6 +684,13 @@ main(int argc, char **argv)
    failures += case_odd_sizes();
    failures += case_mixed_commands();
    failures += case_multi_region();
+   failures += case_mixed(0, "1200 mixed sizes and alignments, no barrier");
+   failures += case_mixed(7, "1200 mixed sizes and alignments, barrier every 7");
+   failures += case_interleaved();
+   failures += case_conflict_after(200, false, "200 copies, then reads of them");
+   failures += case_conflict_after(600, false, "600 copies, then reads of them");
+   failures += case_conflict_after(600, true, "600 copies, then overwrites of them");
+   failures += case_large();
    if (do_bench)
       bench();
 

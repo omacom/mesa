@@ -7,7 +7,7 @@ if with_platform_wayland
   wp_protos = {
     'fifo-v1': mod_wl.find_protocol('fifo', state : 'staging', version : 1),
     'commit-timing-v1': mod_wl.find_protocol('commit-timing', state : 'staging', version : 1),
-    'linux-dmabuf-unstable-v1': mod_wl.find_protocol('linux-dmabuf', state : 'unstable', version : 1),
+    'linux-dmabuf-v1': mod_wl.find_protocol('linux-dmabuf', state : 'stable', version : 1),
     'presentation-time': mod_wl.find_protocol('presentation-time'),
     'tearing-control-v1': mod_wl.find_protocol('tearing-control', state : 'staging', version : 1),
     'linux-drm-syncobj-v1': mod_wl.find_protocol('linux-drm-syncobj', state : 'staging', version : 1),
@@ -37,6 +37,12 @@ endif
 loader_c_args = [
   '-DUSE_DRICONF',
 ]
+if with_gallium_zink and with_nouveau_vk
+  # Where NVK's ICD manifest points; may be absent if packaged separately.
+  loader_c_args += '-DNVK_LIBRARY_PATH="@0@"'.format(
+    get_option('prefix') / get_option('libdir') /
+    (libname_prefix + 'vulkan_nouveau.' + libname_suffix))
+endif
 libloader = static_library(
   'loader',
   ['loader_dri_helper.c', 'loader.c', sha1_h],

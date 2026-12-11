@@ -68,7 +68,7 @@ static int
 vpipe_write(struct vpipe_device *vtdev, const void *buf, int size)
 {
    simple_mtx_assert_locked(&vtdev->lock);
-   const void *ptr = buf;
+   const char *ptr = buf;
    int left;
    int ret;
    left = size;
@@ -85,7 +85,7 @@ vpipe_write(struct vpipe_device *vtdev, const void *buf, int size)
 static int
 vpipe_read_fd(int fd, void *buf, int size)
 {
-   void *ptr = buf;
+   char *ptr = buf;
    int left;
    int ret;
    left = size;
@@ -469,7 +469,7 @@ vpipe_bo_map(struct vdrm_device *vdev, uint32_t handle, size_t size, void *place
    void *ret = mmap(placed_addr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    close(fd);
 
-   return ret;
+   return ret == MAP_FAILED ? NULL : ret;
 }
 
 static int
@@ -709,7 +709,7 @@ get_capset(struct vpipe_device *vtdev)
    void *capset = &vtdev->base.caps;
    if (capset_size >= read_size) {
       vpipe_read(vtdev, capset, read_size);
-      memset(capset + read_size, 0, capset_size - read_size);
+      memset((char *)capset + read_size, 0, capset_size - read_size);
    } else {
       vpipe_read(vtdev, capset, capset_size);
 

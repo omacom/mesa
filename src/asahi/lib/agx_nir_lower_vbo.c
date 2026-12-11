@@ -107,6 +107,12 @@ agx_vbo_internal_format(enum pipe_format format)
 
    /* Otherwise map to the corresponding integer format */
    switch (chan.size) {
+   case 64:
+      /* Single-slot 64-bit formats (R64*, R64G64*) are fetched as pairs of
+       * 32-bit words; dual-slot formats (R64G64B64*, R64G64B64A64*) consume
+       * two vertex input locations and are not supported here.
+       */
+      return desc->nr_channels <= 2 ? PIPE_FORMAT_R32_UINT : PIPE_FORMAT_NONE;
    case 32:
       return PIPE_FORMAT_R32_UINT;
    case 16:
@@ -119,9 +125,26 @@ agx_vbo_internal_format(enum pipe_format format)
 }
 
 bool
+agx_vbo_format_is_raw_64bit(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (!desc || !desc->is_array ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       desc->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return false;
+
+   int idx = util_format_get_first_non_void_channel(format);
+   return idx >= 0 && desc->channel[idx].size == 64 && desc->nr_channels <= 2;
+}
+
+bool
 agx_vbo_supports_format(enum pipe_format format)
 {
-   return agx_vbo_internal_format(format) != PIPE_FORMAT_NONE;
+   /* Gallium/GL may feed a 32-bit float input from a 64-bit format, which
+    * needs u_vbuf conversion rather than raw 64-bit word loads.
+    */
+   return agx_vbo_internal_format(format) != PIPE_FORMAT_NONE &&
+          !agx_vbo_format_is_raw_64bit(format);
 }
 
 /*
@@ -223,6 +246,48 @@ apply_swizzle_channel(nir_builder *b, nir_def *vec, unsigned swizzle,
 }
 
 /*
+ * Finalize a single-slot 64-bit vertex attribute load (R64*, R64G64*).
+ * `raw` holds 2 or 4 little-endian 32-bit words already zeroed when OOB.
+ * After nir_lower_io_lower_64bit_to_32 (and in the dynamic VS prolog),
+ * load_input requests raw 32-bit halves; otherwise, pack 64-bit lanes.
+ */
+static nir_def *
+finish_64bit_vbo_load(nir_builder *b, nir_intrinsic_instr *intr,
+                      const struct util_format_description *desc, bool is_int,
+                      nir_def *raw)
+{
+   assert(raw->bit_size == 32);
+   assert(raw->num_components == desc->nr_channels * 2);
+   assert(desc->nr_channels >= 1 && desc->nr_channels <= 2);
+
+   nir_def *channels[4] = {NULL};
+
+   if (intr->def.bit_size == 32) {
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         unsigned c = nir_intrinsic_component(intr) + i;
+         channels[i] =
+            c < raw->num_components ? nir_channel(b, raw, c) : nir_imm_int(b, 0);
+      }
+   } else {
+      assert(intr->def.bit_size == 64);
+      nir_def *lanes[2];
+      for (unsigned j = 0; j < desc->nr_channels; ++j) {
+         lanes[j] = nir_pack_64_2x32_split(b, nir_channel(b, raw, 2 * j),
+                                           nir_channel(b, raw, 2 * j + 1));
+      }
+      nir_def *vec64 = nir_vec(b, lanes, desc->nr_channels);
+
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         unsigned c = nir_intrinsic_component(intr) + i;
+         channels[i] =
+            apply_swizzle_channel(b, vec64, desc->swizzle[c], is_int);
+      }
+   }
+
+   return nir_vec(b, channels, intr->def.num_components);
+}
+
+/*
  * Fetch an attribute whose address or stride is not a multiple of the element
  * its format is loaded with (agx_velem_key::unaligned). The format's bytes are
  * loaded into words with byte loads, which have no alignment, and unpacked
@@ -271,6 +336,11 @@ fetch_unaligned(nir_builder *b, const struct ctx *ctx,
       raw = nir_bcsel(b, oob, nir_imm_zero(b, raw->num_components, 32), raw);
 
    const bool is_int = util_format_is_pure_integer(format);
+   const struct util_format_description *desc = util_format_description(format);
+   int chan = util_format_get_first_non_void_channel(format);
+   if (chan >= 0 && desc->channel[chan].size == 64)
+      return finish_64bit_vbo_load(b, intr, desc, is_int, raw);
+
    const bool is_signed = util_format_is_pure_sint(format);
    nir_def *rgba = nir_format_unpack_rgba(b, raw, format);
    rgba = is_int ? (is_signed ? nir_i2iN(b, rgba, intr->def.bit_size)
@@ -325,16 +395,19 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    enum pipe_format interchange_format = agx_vbo_internal_format(attrib.format);
    assert(interchange_format != PIPE_FORMAT_NONE);
 
+   const bool is_64 = desc->channel[chan].size == 64;
    unsigned interchange_align = util_format_get_blocksize(interchange_format);
    unsigned interchange_comps = util_format_get_nr_components(attrib.format);
+   if (is_64)
+      interchange_comps *= 2;
 
    /* In the hardware, uint formats zero-extend and float formats convert.
     * However, non-uint formats using a uint interchange format shouldn't be
     * zero extended.
     */
    unsigned interchange_register_size =
-      util_format_is_pure_uint(interchange_format) &&
-            !util_format_is_pure_uint(attrib.format)
+      is_64 || (util_format_is_pure_uint(interchange_format) &&
+                !util_format_is_pure_uint(attrib.format))
          ? (interchange_align * 8)
          : intr->def.bit_size;
 
@@ -377,18 +450,22 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *oob = nir_ult(b, bounds, el);
 
    /* Native vec3/vec4 fetches use the explicit zero-result path already used
-    * for scalar and vec2 fetches. Clamp their index too, so zeroing an invalid
-    * attribute does not depend on a load from the low soft-fault address range.
+    * for scalar and vec2 fetches rather than redirecting base to 0x0, so
+    * zeroing an invalid attribute never depends on soft-fault zero fill.
+    * When soft faults are enabled, the OOB load itself is still fault-safe,
+    * so the element index need not be clamped before stride multiplication;
+    * leaving it unclamped also lets same-binding attributes share el * stride.
     */
-   const bool soft_fault = ctx->rs.soft_fault &&
-                           !(ctx->native_raw && interchange_comps > 2);
+   const bool can_soft_fault = ctx->rs.soft_fault;
+   const bool rs_address_fixup =
+      interchange_comps > 2 && can_soft_fault && !ctx->native_raw;
 
    /* We clamp to handle GL robustness. This should be optimized further.
     * However, with the fix up after the load for D3D robustness, we don't need
     * this clamp if we can ignore the fault.
     */
    if (ctx->rs.level >= AGX_ROBUSTNESS_GL &&
-       !(ctx->rs.level >= AGX_ROBUSTNESS_D3D && soft_fault)) {
+       !(ctx->rs.level >= AGX_ROBUSTNESS_D3D && can_soft_fault)) {
 
       el = nir_bcsel(b, oob, nir_imm_int(b, 0), el);
    }
@@ -420,7 +497,23 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *stride_el_def = nir_imm_int(b, stride_el);
    if (ctx->dynamic_strides) {
       assert(stride_el == 0);
-      stride_el_def = nir_load_vbo_stride_agx(b, buf_handle);
+      unsigned stride_slot = index;
+      if (attrib.has_binding) {
+         for (unsigned prev = 0; prev < index; ++prev) {
+            const struct agx_velem_key *p = &attribs[prev];
+            if (!p->has_binding || p->binding != attrib.binding ||
+                p->unaligned || !p->format)
+               continue;
+            enum pipe_format p_ifmt = agx_vbo_internal_format(p->format);
+            if (p_ifmt != PIPE_FORMAT_NONE &&
+                util_format_get_blocksize(p_ifmt) == interchange_align) {
+               stride_slot = prev;
+               break;
+            }
+         }
+      }
+      stride_el_def =
+         nir_load_vbo_stride_agx(b, nir_imm_int(b, stride_slot));
    }
 
    nir_def *stride_offset_el = nir_imul(b, el, stride_el_def);
@@ -429,8 +522,6 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * it requires 2 instructions. It is implemented with a 64GiB carveout at the
     * bottom of memory, using soft fault to return zeroes.
     */
-   bool rs_address_fixup = interchange_comps > 2 && soft_fault;
-
    if (ctx->rs.level >= AGX_ROBUSTNESS_D3D && rs_address_fixup) {
       base = nir_bcsel(b, oob, nir_imm_int64(b, 0), base);
    }
@@ -539,6 +630,12 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (ctx->rs.level >= AGX_ROBUSTNESS_D3D && !rs_address_fixup) {
       nir_def *zero = nir_imm_zero(b, memory->num_components, memory->bit_size);
       memory = nir_bcsel(b, oob, zero, memory);
+   }
+
+   if (is_64) {
+      nir_def_rewrite_uses(
+         &intr->def, finish_64bit_vbo_load(b, intr, desc, is_int, memory));
+      return true;
    }
 
    unsigned dest_size = intr->def.bit_size;

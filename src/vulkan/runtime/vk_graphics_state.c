@@ -310,11 +310,16 @@ vk_get_dynamic_graphics_states(BITSET_WORD *dynamic,
       }
    }
 
-   /* Per spec, COLOR_BLEND_ADVANCED only needs to be dynamic if
-    * advancedBlendCoherentOperations is enabled. Mark it as dynamic when
-    * the feature is not enabled to simplify downstream checks.
+   /* Per spec, COLOR_BLEND_ADVANCED only needs to be dynamic to make
+    * color-blend attachment state fully dynamic when
+    * advancedBlendCoherentOperations is enabled. Only force it dynamic when
+    * COLOR_BLEND_EQUATION is already dynamic, so static-equation pipelines on
+    * devices without advancedBlendCoherentOperations still record static
+    * CB_BLEND_ADVANCED (preserving pipeline prelinking and static blend_op
+    * restoration across pipeline binds).
     */
-   if (!device->enabled_features.advancedBlendCoherentOperations)
+   if (!device->enabled_features.advancedBlendCoherentOperations &&
+       BITSET_TEST(dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS))
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
 
    /* Per spec, attachmentCount is ignored if COLOR_BLEND_ENABLE,
@@ -1026,16 +1031,20 @@ vk_color_blend_state_init(struct vk_color_blend_state *cb,
    cb->logic_op_enable = cb_info->logicOpEnable;
    cb->logic_op = cb_info->logicOp;
 
-   assert(cb_info->attachmentCount <= MESA_VK_MAX_COLOR_ATTACHMENTS);
-   cb->attachment_count = cb_info->attachmentCount;
-
-   /* Per spec, pAttachments is ignored if BLEND_ENABLES, BLEND_EQUATIONS,
-    * WRITE_MASKS, and BLEND_ADVANCED are all dynamic.
+   /* Per spec, attachmentCount and pAttachments are ignored if
+    * BLEND_ENABLES, BLEND_EQUATIONS, WRITE_MASKS, and BLEND_ADVANCED are all
+    * dynamic. BLEND_ADVANCED is implicitly dynamic when
+    * advancedBlendCoherentOperations is not enabled.
     */
    bool full_dynamic = IS_DYNAMIC(CB_BLEND_ENABLES) &&
                        IS_DYNAMIC(CB_BLEND_EQUATIONS) &&
                        IS_DYNAMIC(CB_WRITE_MASKS) &&
                        IS_DYNAMIC(CB_BLEND_ADVANCED);
+
+   if (!full_dynamic) {
+      assert(cb_info->attachmentCount <= MESA_VK_MAX_COLOR_ATTACHMENTS);
+      cb->attachment_count = cb_info->attachmentCount;
+   }
 
    /* Advanced blend state is ignored if CB_BLEND_ADVANCED is dynamic */
    const VkPipelineColorBlendAdvancedStateCreateInfoEXT *advanced = NULL;
@@ -1044,9 +1053,8 @@ vk_color_blend_state_init(struct vk_color_blend_state *cb,
          PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT);
    }
 
-   for (uint32_t a = 0; a < cb_info->attachmentCount; a++) {
-      const VkPipelineColorBlendAttachmentState *att =
-         full_dynamic ? NULL : &cb_info->pAttachments[a];
+   for (uint32_t a = 0; a < cb->attachment_count; a++) {
+      const VkPipelineColorBlendAttachmentState *att = &cb_info->pAttachments[a];
 
       cb->attachments[a] = (struct vk_color_blend_attachment_state) {
          .blend_enable = IS_DYNAMIC(CB_BLEND_ENABLES) || att->blendEnable,
@@ -1071,7 +1079,8 @@ vk_color_blend_state_init(struct vk_color_blend_state *cb,
       vk_find_struct_const(cb_info->pNext, PIPELINE_COLOR_WRITE_CREATE_INFO_EXT);
    if (!IS_DYNAMIC(CB_COLOR_WRITE_ENABLES) && cw_info != NULL) {
       uint8_t color_write_enables = 0;
-      assert(cb_info->attachmentCount == cw_info->attachmentCount);
+      assert(full_dynamic ||
+             cb_info->attachmentCount == cw_info->attachmentCount);
       for (uint32_t a = 0; a < cw_info->attachmentCount; a++) {
          if (cw_info->pColorWriteEnables[a])
             color_write_enables |= BITFIELD_BIT(a);
@@ -1309,14 +1318,6 @@ vk_render_pass_state_init(struct vk_render_pass_state *rp,
    if (r_info == NULL)
       return;
 
-   VkPipelineRenderingCreateInfo local_rendering_info;
-   VkFormat local_color_format;
-   if (vk_android_is_efr_pipeline_rendering_info(info, r_info)) {
-      r_info = vk_android_get_efr_pipeline_rendering_info(
-         info, r_info, &local_rendering_info,
-         &local_color_format);
-   }
-
    const VkCustomResolveCreateInfoEXT *crc_info =
       vk_find_struct_const(info->pNext, CUSTOM_RESOLVE_CREATE_INFO_EXT);
    rp->custom_resolve = crc_info != NULL && crc_info->customResolve;
@@ -1340,6 +1341,19 @@ vk_render_pass_state_init(struct vk_render_pass_state *rp,
    if (info->renderPass == VK_NULL_HANDLE &&
        !(lib & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) {
       return;
+   }
+
+   /* Perform the EFR check after verifying the fragment output interface
+    * is present, since it reads pColorAttachmentFormats which is ignored
+    * (and may be NULL or invalid) when fragment output interface state is
+    * absent.
+    */
+   VkPipelineRenderingCreateInfo local_rendering_info;
+   VkFormat local_color_format;
+   if (vk_android_is_efr_pipeline_rendering_info(info, r_info)) {
+      r_info = vk_android_get_efr_pipeline_rendering_info(
+         info, r_info, &local_rendering_info,
+         &local_color_format);
    }
 
    assert(r_info->colorAttachmentCount <= MESA_VK_MAX_COLOR_ATTACHMENTS);
@@ -1633,7 +1647,7 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
        */
       if (state->rp != NULL &&
           !vk_render_pass_state_has_attachment_info(state->rp) &&
-          !vk_render_pass_state_has_attachment_info(&rp))
+          vk_render_pass_state_has_attachment_info(&rp))
          state->rp = NULL;
    }
 
@@ -1828,10 +1842,12 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
    const VkPipelineFragmentShadingRateStateCreateInfoKHR *fsr_info =
       vk_find_struct_const(info->pNext, PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR);
 
-   const VkRenderingInputAttachmentIndexInfoKHR *ial_info =
-      !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
-                 : vk_find_struct_const(
-                      info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+   const VkRenderingInputAttachmentIndexInfoKHR *ial_info = NULL;
+   if (needs & MESA_VK_GRAPHICS_STATE_INPUT_ATTACHMENT_MAP_BIT) {
+      ial_info = !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
+                            : vk_find_struct_const(
+                                info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+   }
 
    const VkRenderingAttachmentLocationInfoKHR *cal_info =
       vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO_KHR);
@@ -2415,13 +2431,19 @@ vk_dynamic_graphics_state_copy_disjoint(
          COPY_MEMBER(cb.attachments[a].blend_enable);
    }
    if (IS_SET_IN_SRC(CB_BLEND_EQUATIONS)) {
+      const bool preserve_adv_op = !IS_SET_IN_SRC(CB_BLEND_ADVANCED) &&
+                                   BITSET_TEST(dst->set,
+                                               MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
       for (uint32_t a = 0; a < src->cb.attachment_count; a++) {
          COPY_MEMBER(cb.attachments[a].src_color_blend_factor);
          COPY_MEMBER(cb.attachments[a].dst_color_blend_factor);
          COPY_MEMBER(cb.attachments[a].src_alpha_blend_factor);
          COPY_MEMBER(cb.attachments[a].dst_alpha_blend_factor);
-         COPY_MEMBER(cb.attachments[a].color_blend_op);
-         COPY_MEMBER(cb.attachments[a].alpha_blend_op);
+         if (!preserve_adv_op ||
+             dst->cb.attachments[a].color_blend_op < VK_BLEND_OP_ZERO_EXT) {
+            COPY_MEMBER(cb.attachments[a].color_blend_op);
+            COPY_MEMBER(cb.attachments[a].alpha_blend_op);
+         }
       }
    }
    if (IS_SET_IN_SRC(CB_WRITE_MASKS)) {
@@ -2436,6 +2458,7 @@ vk_dynamic_graphics_state_copy_disjoint(
          COPY_MEMBER(cb.attachments[a].dst_premultiplied);
          COPY_MEMBER(cb.attachments[a].src_premultiplied);
          COPY_MEMBER(cb.attachments[a].blend_overlap);
+         COPY_MEMBER(cb.attachments[a].clamp_results);
       }
    }
 
@@ -2676,6 +2699,9 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
          COPY_MEMBER(CB_BLEND_ENABLES, cb.attachments[a].blend_enable);
    }
    if (IS_SET_IN_SRC(CB_BLEND_EQUATIONS)) {
+      const bool preserve_adv_op = !IS_SET_IN_SRC(CB_BLEND_ADVANCED) &&
+                                   BITSET_TEST(dst->set,
+                                               MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
       for (uint32_t a = 0; a < src->cb.attachment_count; a++) {
          COPY_MEMBER(CB_BLEND_EQUATIONS,
                      cb.attachments[a].src_color_blend_factor);
@@ -2685,8 +2711,11 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
                      cb.attachments[a].src_alpha_blend_factor);
          COPY_MEMBER(CB_BLEND_EQUATIONS,
                      cb.attachments[a].dst_alpha_blend_factor);
-         COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].color_blend_op);
-         COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].alpha_blend_op);
+         if (!preserve_adv_op ||
+             dst->cb.attachments[a].color_blend_op < VK_BLEND_OP_ZERO_EXT) {
+            COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].color_blend_op);
+            COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].alpha_blend_op);
+         }
       }
    }
    if (IS_SET_IN_SRC(CB_WRITE_MASKS)) {
@@ -2704,6 +2733,8 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
                      cb.attachments[a].src_premultiplied);
          COPY_MEMBER(CB_BLEND_ADVANCED,
                      cb.attachments[a].blend_overlap);
+         COPY_MEMBER(CB_BLEND_ADVANCED,
+                     cb.attachments[a].clamp_results);
       }
    }
 

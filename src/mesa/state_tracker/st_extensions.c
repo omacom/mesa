@@ -1188,6 +1188,7 @@ void st_init_extensions(struct pipe_screen *screen,
    EXT_CAP(OES_texture_view,                 sampler_view_target);
    EXT_CAP(INTEL_blackhole_render,           frontend_noop);
    EXT_CAP(ARM_shader_framebuffer_fetch_depth_stencil, fbfetch_zs);
+   EXT_CAP(MESA_map_buffer_client_pointer,   map_client_pointer);
    EXT_CAP(MESA_texture_const_bandwidth,     has_const_bw);
 
 #undef EXT_CAP
@@ -1409,11 +1410,18 @@ void st_init_extensions(struct pipe_screen *screen,
       extensions->ARB_draw_indirect = GL_TRUE;
    }
 
-   /* Needs pipe_caps.sample_shading + all the sample-related bits of
-    * ARB_gpu_shader5. This enables all the per-sample shading ES extensions.
+   /* Every driver exposing ARB_gpu_shader5 must also report the sample
+    * variables that it includes.
+    */
+   assert(!extensions->ARB_gpu_shader5 || screen->caps.fs_sample_variables);
+
+   /* OES_sample_shading, OES_sample_variables and
+    * OES_shader_multisample_interpolation all share this flag in
+    * extensions_table.h. Needs sample shading plus fragment shader
+    * sample variables, which every driver exposing ARB_gpu_shader5 reports.
     */
    extensions->OES_sample_variables = extensions->ARB_sample_shading &&
-      extensions->ARB_gpu_shader5;
+      screen->caps.fs_sample_variables;
 
    /* Maximum sample count. */
    {
@@ -1653,7 +1661,10 @@ void st_init_extensions(struct pipe_screen *screen,
    unsigned max_fb_fetch_rts = screen->caps.fbfetch;
    bool coherent_fb_fetch = screen->caps.fbfetch_coherent;
 
-   if (screen->caps.blend_equation_advanced)
+   consts->NativeAdvancedBlendModes = screen->caps.blend_equation_advanced;
+
+   if ((screen->caps.blend_equation_advanced &
+        PIPE_ADVANCED_BLEND_KHR_MODES_MASK) == PIPE_ADVANCED_BLEND_KHR_MODES_MASK)
       extensions->KHR_blend_equation_advanced = true;
 
    if (max_fb_fetch_rts > 0) {
@@ -1819,8 +1830,6 @@ void st_init_extensions(struct pipe_screen *screen,
    extensions->OES_primitive_bounding_box =
       extensions->ARB_ES3_1_compatibility || ESSLVersion >= 310;
 
-   consts->NoPrimitiveBoundingBoxOutput = true;
-
    extensions->ANDROID_extension_pack_es31a =
       consts->Program[MESA_SHADER_FRAGMENT].MaxImageUniforms &&
       extensions->KHR_texture_compression_astc_ldr &&
@@ -1917,6 +1926,9 @@ void st_init_extensions(struct pipe_screen *screen,
    if (extensions->OES_EGL_image_external &&
        (GLSLVersion >= 330 || ESSLVersion >= 300) &&
        (screen->is_format_supported(screen, PIPE_FORMAT_NV12, PIPE_TEXTURE_2D,
+                                    0, 0,
+                                    PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) ||
+        screen->is_format_supported(screen, PIPE_FORMAT_R8_G8B8_420_UNORM, PIPE_TEXTURE_2D,
                                     0, 0,
                                     PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) ||
         screen->is_format_supported(screen, PIPE_FORMAT_YUYV, PIPE_TEXTURE_2D,

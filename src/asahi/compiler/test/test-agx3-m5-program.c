@@ -272,6 +272,25 @@ test_g17g_programs(enum agx_chip chip)
          static const uint8_t end[] = {14, 0, 0, 0};
          CHECK(!memcmp(output.bytes + 80, end, sizeof(end)));
 
+         /* GPR counts and private frames from Rusticl compute shaders. The
+          * two SPECTPR frame fields carry the size in 32-bit words. */
+         const struct {
+            unsigned gprs, scratch_B;
+         } kernels[] = {{80, 32}, {96, 16}, {104, 64}, {144, 32}};
+         struct agx3_g17p_graphics_program_desc kernel = desc;
+         for (unsigned i = 0; i < ARRAY_SIZE(kernels); ++i) {
+            kernel.nr_gprs = kernels[i].gprs;
+            kernel.scratch_size = kernels[i].scratch_B;
+            CHECK(agx3_g17g_compute_program_generate(chip, &kernel, &output));
+            const uint32_t words = kernel.scratch_size / 4;
+            CHECK(agx_load_le32(output.bytes + 24) == (words | (words << 16)));
+         }
+         kernel.compiler_d_valid = false;
+         CHECK(!agx3_g17g_compute_program_generate(chip, &kernel, &output));
+         kernel.compiler_d_valid = true;
+         kernel.nr_gprs = 257;
+         CHECK(!agx3_g17g_compute_program_generate(chip, &kernel, &output));
+
          const struct {
             unsigned bytes;
             uint8_t spectpr[10];

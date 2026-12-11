@@ -144,8 +144,8 @@ anv_device_utrace_emit_cs_copy_buffer(struct u_trace_context *utctx,
 
    *params = (struct anv_memcpy_params) {
       .num_dwords = size_B / 4,
-      .src_addr   = anv_address_physical(from_addr),
-      .dst_addr   = anv_address_physical(to_addr),
+      .src_addr   = anv_address_physical(device->info, from_addr),
+      .dst_addr   = anv_address_physical(device->info, to_addr),
    };
 
    anv_genX(device->info, emit_simple_shader_dispatch)(
@@ -667,8 +667,10 @@ anv_QueueBeginDebugUtilsLabelEXT(
 
    vk_queue_begin_debug_utils_label(&queue->vk, pLabelInfo);
 
-   anv_queue_trace(queue, pLabelInfo->pLabelName,
-                   false /* frame */, true /* begin */);
+   if (u_trace_should_process(&queue->device->ds.trace_context)) {
+      anv_queue_trace(queue, pLabelInfo->pLabelName,
+                      false /* frame */, true /* begin */);
+   }
 
    vk_queue_unlock(&queue->vk);
 }
@@ -680,7 +682,8 @@ anv_QueueEndDebugUtilsLabelEXT(VkQueue _queue)
 
    vk_queue_lock(&queue->vk);
 
-   if (queue->vk.labels.size > 0) {
+   if (queue->vk.labels.size > 0 &&
+       u_trace_should_process(&queue->device->ds.trace_context)) {
       const VkDebugUtilsLabelEXT *label =
          util_dynarray_top_ptr(&queue->vk.labels, VkDebugUtilsLabelEXT);
       anv_queue_trace(queue, label->pLabelName,

@@ -118,8 +118,6 @@ struct ac_compiler_info {
    uint32_t wave64_vgpr_alloc_granularity;
    uint32_t wave64_vgpr_encode_granularity;
 
-   uint32_t lds_size_per_workgroup;
-
    uint32_t hs_offchip_workgroup_dw_size;
 
    /* Flags */
@@ -136,6 +134,8 @@ struct ac_compiler_info {
    uint32_t has_mad32 : 1;
    /* Whether chips support double rate packed math instructions. */
    uint32_t has_packed_math_16bit : 1;
+   /* Whether D16 instructions return/read one 16bit value per VGPR instead of two. */
+   uint32_t has_unpacked_d16 : 1;
    /* Whether chips support dot product instructions. A subset of these support a smaller
     * instruction encoding which accumulates with the destination.
     */
@@ -229,8 +229,7 @@ struct ac_compiler_info {
    /* GFX6-GFX12, except GFX9: SMEM loads on NULL PRT page don't work. */
    uint32_t has_smem_with_null_prt_bug : 1;
    uint32_t has_desc_resource_level : 1;
-
-   uint32_t reserved : 2;
+   uint32_t has_vrs_ds_export_bug : 1;
 };
 
 struct radeon_info {
@@ -325,7 +324,10 @@ struct radeon_info {
                              * the LLVM version doesn't work with multiparts shaders.
                              */
    bool has_smem_partial_oob_access_bug;
+   bool has_streamout_vgt_hang_bug;
+   bool has_draw_opaque_ge_bug;
    bool has_out_of_order_uncached_l2;
+   bool has_cp_dma_unaligned_copy_perf_issue;
 
    /* Display features. */
    /* There are 2 display DCC codepaths, because display expects unaligned DCC. */
@@ -350,11 +352,13 @@ struct radeon_info {
    uint64_t high_va_offset;
    uint64_t high_va_max;
    uint64_t virtual_address_max;
+   uint64_t sparse_va_size;
    uint64_t virtual_address_alignment;
    bool has_l2_uncached;
    bool r600_has_virtual_memory;
    uint32_t max_tcc_blocks;
    uint32_t tcc_cache_line_size;
+   uint32_t smem_cache_line_size;
    bool tcc_rb_non_coherent; /* whether L2 inv is needed for render->texture transitions */
    bool cp_sdma_ge_use_system_memory_scope;
    bool cp_dma_use_L2;
@@ -380,6 +384,10 @@ struct radeon_info {
    uint32_t vcn_enc_minor_version;
    uint32_t vcn_fw_revision;
    struct ac_video_caps video_caps;
+
+   /* SDMA info. */
+   uint32_t sdma_fw_version;
+   uint32_t sdma_fw_feature;
 
    enum vcn_version vcn_ip_version;
    enum sdma_version sdma_ip_version;
@@ -413,13 +421,14 @@ struct radeon_info {
    bool has_trap_handler_support;
    bool kernel_has_modifiers;
    uint32_t userq_ip_mask; /* AMD_IP_* bits */
-   uint8_t address_prt_wa_control_bit;
+   uint32_t address_prt_wa_control_bit;
 
    struct ac_compiler_info compiler_info;
 
    /* Shader cores. */
    uint16_t cu_mask[AMD_MAX_SE][AMD_MAX_SA_PER_SE];
    uint32_t r600_max_quad_pipes; /* wave size / 16 */
+   uint32_t max_good_cu_per_se;
    uint32_t max_good_cu_per_sa;
    uint32_t min_good_cu_per_sa; /* min != max if SAs have different # of CUs */
    uint32_t max_se;             /* number of shader engines incl. disabled ones */
@@ -435,6 +444,7 @@ struct radeon_info {
    uint32_t attribute_ring_size_per_se;   /* GFX11+ */
    uint32_t pos_ring_size_per_se;         /* GFX12+ */
    uint32_t prim_ring_size_per_se;        /* GFX12+ */
+   uint32_t pos_prim_ring_unit_size;      /* GFX12+ */
    uint32_t pos_ring_offset;              /* GFX12+ */
    uint32_t prim_ring_offset;             /* GFX12+ */
    uint32_t total_attribute_pos_prim_ring_size; /* GFX11+ */
@@ -487,11 +497,6 @@ struct radeon_info {
    } fw_based_mcbp;
 };
 
-enum ac_query_gpu_info_result {
-   AC_QUERY_GPU_INFO_SUCCESS,
-   AC_QUERY_GPU_INFO_FAIL,
-   AC_QUERY_GPU_INFO_UNIMPLEMENTED_HW,
-};
 
 /* If compiler_compat_mode is true, then ac_compiler_info must be identical between:
  * - CHIP_VANGOGH and CHIP_REMBRANDT
@@ -500,9 +505,9 @@ enum ac_query_gpu_info_result {
  *
  * conformant_trunc_coord is an exception, and might differ.
  */
-enum ac_query_gpu_info_result ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
-                                                bool require_pci_bus_info,
-                                                bool compiler_compat_mode);
+bool ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+                       bool require_pci_bus_info,
+                       bool compiler_compat_mode);
 void ac_fill_compiler_info(struct radeon_info *info,
                            const struct drm_amdgpu_info_device *device_info, bool compat_mode);
 void ac_fill_tiling_info(struct radeon_info *info, const struct amdgpu_gpu_info *amdinfo);
@@ -528,8 +533,7 @@ void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_confi
 void ac_get_harvested_configs(const struct radeon_info *info, unsigned raster_config,
                               unsigned *cik_raster_config_1_p, unsigned *raster_config_se);
 unsigned ac_get_compute_resource_limits(const struct radeon_info *info,
-                                        unsigned waves_per_threadgroup, unsigned max_waves_per_sh,
-                                        unsigned threadgroups_per_cu);
+                                        unsigned waves_per_workgroup, unsigned max_waves_per_sh);
 
 /* Task rings BO layout information.
  * This BO is shared between GFX and ACE queues so that the ACE and GFX

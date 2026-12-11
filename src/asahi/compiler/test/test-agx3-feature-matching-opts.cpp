@@ -1514,6 +1514,31 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsRespectsAtomicAndVolatileAccess)
    }
 }
 
+/* An intervening coherent load_agx acts as an observable synchronization read
+ * and must block store-to-load forwarding across it. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotCrossCoherentLoad)
+{
+   nir_builder b = make_compute("forward-merge-coherent-load");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *flag_base = load_preamble_base(&b, 1, 64, 4);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+
+   nir_store_agx(&b, nir_imm_int(&b, 42), base, idx,
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_def *flag = nir_load_agx(&b, 1, 32, flag_base, idx,
+                                .access = ACCESS_COHERENT,
+                                .format = PIPE_FORMAT_R32_UINT);
+   nir_def *reloaded = nir_load_agx(&b, 1, 32, base, idx,
+                                    .format = PIPE_FORMAT_R32_UINT);
+   nir_store_agx(&b, nir_iadd(&b, flag, reloaded), base,
+                 nir_iadd_imm(&b, idx, 1), .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before forward_merge_loads coherent");
+   EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader));
+   nir_validate_shader(b.shader, "after forward_merge_loads coherent");
+   ralloc_free(b.shader);
+}
+
 /* Pure-integer formats whose per-channel widths do not match the SSA component
  * width (such as R10G10B10A2_UINT or R8G8B8X8_UINT with 4x8-bit values, or
  * R16G16_UINT with 1x32-bit values) are not lossless raw bit copies and must
@@ -1572,7 +1597,7 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotForwardAcrossCmatCall)
       if (mode == 0) {
          nir_store_agx(&b, val, base, idx, .format = PIPE_FORMAT_R32_UINT);
          nir_cmat_call_instr *call = nir_cmat_call_instr_create(
-            b.shader, nir_cmat_call_op_per_element_op, callee);
+            b.shader, nir_cmat_call_op_per_element_op, callee, NULL);
          nir_builder_instr_insert(&b, &call->instr);
       } else {
          nir_push_if(&b, nir_ieq_imm(&b, idx, 0));
@@ -1580,7 +1605,7 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotForwardAcrossCmatCall)
             nir_store_agx(&b, nir_imm_int(&b, 10), base, idx,
                           .format = PIPE_FORMAT_R32_UINT);
             nir_cmat_call_instr *call = nir_cmat_call_instr_create(
-               b.shader, nir_cmat_call_op_per_element_op, callee);
+               b.shader, nir_cmat_call_op_per_element_op, callee, NULL);
             nir_builder_instr_insert(&b, &call->instr);
          }
          nir_push_else(&b, NULL);
