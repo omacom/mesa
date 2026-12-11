@@ -5,31 +5,25 @@ series = "7.3"
 [upstream]
 repo = "https://github.com/aurora-silicon/mesa.git"
 ref = "aurora-wip"
-intake = "6f5f151223b0eff3944c76236d8b05403dac4775"
+intake = "701e42f73ba9c9e60097855c7075756aeebe71c5"
 
 [inputs]
 repo = "https://github.com/omacom/mesa.git"
 
 [[carry]]
 pr = "aurora-silicon/mesa#415"
-commit = "7bcef61a9f4dde71b061b74caf20bf5632c1fb93"
+commit = "26cff5397406cf0683dda7fc7084aa46bf4e4e78"
 why = "admit the measured 30-core T6034 G15C contract (M3 Max GPU)"
-note = "its branch merges aurora-wip a15657a362b0, so one commit of its net diff; not the bot's later c14283bf516d, which deletes AGENTS.md, CLAUDE.md and GEMINI.md"
+note = "clean rebase onto aurora-wip 701e42f73ba9 of reviewed net diff 7bcef61a9f4d (tag carry-input/415-26cff5397406; excludes later automated gfya bot commits that delete assistant instruction files)"
 
 [[carry]]
 pr = "aurora-silicon/mesa#1631"
-commit = "ea47e1a49cef617a2dc78c488f366b8d1b340630"
-why = "advertise a pure DEVICE_LOCAL cached memory type via DRM_ASAHI_BIND_CACHED for GPU-populated weights (+4.6% llama.cpp tg128 on M4 Pro with aurora-silicon/linux#4972; falls back cleanly to uncached on older kernels)"
-note = "reviewed upstream head ea47e1a49cef (tag carry-input/1631-ea47e1a49cef); verified on J614s (T6040/G17P) with 200/200 teardown cycles and uncached fallback"
-
-[[carry]]
-pr = "aurora-silicon/mesa#1581"
-commit = "66d5881d74832049705974b1046d6e70fd970870"
-why = "order same-queue timeline semaphore waits on the GPU and rebase in-slice CDM dependencies (upstream APPROVED, eliminates CPU sync stalls across timeline-ordered Vulkan submissions)"
-note = "clean rebase of approved upstream head 910ed2fcbb94 onto aurora-wip 6f5f151223b0 (tag carry-input/1581-66d5881d7483, adapting to gpu_waits_token / HK_GPU_WAIT_RESERVATIONS); 10/10 Asahi Vulkan unit tests pass"
+commit = "161c69e69aeea8e6cc1e5325315cedd026cbd98a"
+why = "advertise a pure DEVICE_LOCAL cached memory type via DRM_ASAHI_BIND_CACHED for GPU-populated buffers (paired with aurora-silicon/linux#4972; falls back cleanly to uncached on older kernels)"
+note = "clean rebase onto aurora-wip 701e42f73ba9 of CI-green upstream head 56d67af077cc (ea47e1a49cef + 9db74c250025 quiet probe and skip virtio; tag carry-input/1631-161c69e69aee)"
 
 [[carry]]
 pr = "aurora-silicon/mesa#2126"
-commit = "478956262d23919e3ed4d83e364a851cc21c63cb"
+commit = "35d87e5f1fb74f4912cb0a263f85516cd5c97c66"
 why = "gate legacy G15 ZLS compression to 1x single-layer depth so M3/M3 Pro/M3 Max on legacy pre-27.2 kernels (aurora-7.3) stop hitting VK_ERROR_DEVICE_LOST / EOPNOTSUPP on compressed stencil, MSAA depth, and layered depth in Borealis Vulkan (omacom/omarchy#22108) and Gallium OpenGL"
-note = "clean rebase of upstream 4b8eed2ec380 onto aurora-wip 6f5f151223b0 / carry/aurora-7.3 3f330c97708 (tag carry-input/2126-478956262d23, adapting hk_image.c and two Vulkan unit test files to pre-g17p_shared/pre-ZERO_INITIALIZED_EXT context); 474/474 asahi+poly tests pass with clang+drm-shim; verified on T6030 G15S (aurora-7.3.0-11, j1208-223407-6f3b): Borealis Vulkan 15/15 PASS (vs 10/15 FAIL baseline) and Gallium 11/11 PASS with 0 EOPNOTSUPP"
+note = "clean rebase onto aurora-wip 701e42f73ba9 of approved upstream head 3f3871f0b97e (4b8eed2ec380 + 3f3871f0b97e admit 1x single-layer depth-only dma-buf imports; tag carry-input/2126-35d87e5f1fb7)"
