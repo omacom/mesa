@@ -33,3 +33,15 @@ pr = "aurora-silicon/mesa#2126"
 commit = "478956262d23919e3ed4d83e364a851cc21c63cb"
 why = "gate legacy G15 ZLS compression to 1x single-layer depth so M3/M3 Pro/M3 Max on legacy pre-27.2 kernels (aurora-7.3) stop hitting VK_ERROR_DEVICE_LOST / EOPNOTSUPP on compressed stencil, MSAA depth, and layered depth in Borealis Vulkan (omacom/omarchy#22108) and Gallium OpenGL"
 note = "clean rebase of upstream 4b8eed2ec380 onto aurora-wip 6f5f151223b0 / carry/aurora-7.3 3f330c97708 (tag carry-input/2126-478956262d23, adapting hk_image.c and two Vulkan unit test files to pre-g17p_shared/pre-ZERO_INITIALIZED_EXT context); 474/474 asahi+poly tests pass with clang+drm-shim; verified on T6030 G15S (aurora-7.3.0-11, j1208-223407-6f3b): Borealis Vulkan 15/15 PASS (vs 10/15 FAIL baseline) and Gallium 11/11 PASS with 0 EOPNOTSUPP"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2421"
+commit = "ba09e93d611a63b4bb5d9b3612574dd725e9d4af"
+why = "coalesce contiguous non-wrapping bounded SSBO vector stores under robustBufferAccess2 into one fast-path check + shared partial-tail ladder and broaden scalar bounded store merging across readonly loads/in-branch ALU to cut bounds-check branches and scalar fallback code size in compute/graphics shaders on edge"
+note = "clean backport of upstream ef7e82bab123 onto aurora-wip 6f5f151223b0 / carry/aurora-7.3 78d870ebcc3 (tag carry-input/2421-ba09e93d611a, adapting to single-term m5_bounded_offset); 341/341 Asahi assert tests PASS on carry/aurora-7.3 (and 349/349 PASS on aurora-wip 83742aa825b)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2422"
+commit = "4587143d6ea953401136281de17368db97c2b823"
+why = "allow agx_optimizer_fmov() to fold plain f16 GPR widenings into modified (.abs/.neg) AGX3B FADD via native agx3_falu_add_mod_runtime(), eliminating redundant f16->f32 widening moves symmetrically regardless of operand order on M4/AGX3B"
+note = "exact upstream commit 4587143d6ea9 (tag carry-input/2422-4587143d6ea9); cherry-picks cleanly onto carry/aurora-7.3 (78d870ebcc3) with zero conflicts; 341/341 Asahi assert tests PASS on carry/aurora-7.3 (and 349/349 PASS on aurora-wip 83742aa825b)"
