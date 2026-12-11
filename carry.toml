@@ -33,3 +33,9 @@ pr = "aurora-silicon/mesa#2126"
 commit = "478956262d23919e3ed4d83e364a851cc21c63cb"
 why = "gate legacy G15 ZLS compression to 1x single-layer depth so M3/M3 Pro/M3 Max on legacy pre-27.2 kernels (aurora-7.3) stop hitting VK_ERROR_DEVICE_LOST / EOPNOTSUPP on compressed stencil, MSAA depth, and layered depth in Borealis Vulkan (omacom/omarchy#22108) and Gallium OpenGL"
 note = "clean rebase of upstream 4b8eed2ec380 onto aurora-wip 6f5f151223b0 / carry/aurora-7.3 3f330c97708 (tag carry-input/2126-478956262d23, adapting hk_image.c and two Vulkan unit test files to pre-g17p_shared/pre-ZERO_INITIALIZED_EXT context); 474/474 asahi+poly tests pass with clang+drm-shim; verified on T6030 G15S (aurora-7.3.0-11, j1208-223407-6f3b): Borealis Vulkan 15/15 PASS (vs 10/15 FAIL baseline) and Gallium 11/11 PASS with 0 EOPNOTSUPP"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2332"
+commit = "41a6f9283395fd5a0ecbfec369bbecc74564cbb9"
+why = "track exact per-page bindings on single-VA binding-only sparse buffers on G17P/M5 soft-fault chips and elide unused RO-shadow VM_BIND ops so canonical 1:1 sparse buffers keep alias_live == 0 (-15.5% p50 chained SSBO compute-barrier latency on M4 Pro G17P) while escalating live on dual-VA or sparse+direct aliasing"
+note = "verified cherry-pick cleanly onto carry/aurora-7.3 (78d870ebcc3) with zero conflicts; tag carry-input/2332-41a6f9283395; 10/10 sparse/alias Asahi unit tests + live G17P brl-vulkan-event-alias 4/4 PASS + live dual-VA coherence PASS with 0 dmesg faults"
