@@ -245,25 +245,39 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
    if (ret) {
       const int saved_errno = errno;
-      fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
-              strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
-      for (uint32_t i = 0; i < count; ++i) {
-         fprintf(stderr,
-                 "%s{addr=%#llx range=%#llx offset=%#llx handle=%u "
-                 "flags=%#x}",
-                 i ? ", " : ": ", (unsigned long long)ops[i].addr,
-                 (unsigned long long)ops[i].range,
-                 (unsigned long long)ops[i].offset, ops[i].handle,
-                 ops[i].flags);
+      /* A lone CACHED bind refused with EINVAL or EOPNOTSUPP is the flag's
+       * designed capability answer, not a fault: kernels predating the flag
+       * answer EINVAL on the unknown bit, kernels with it answer EOPNOTSUPP
+       * when the firmware has no qualified cached-mapping teardown
+       * (asahi_drm.h @DRM_ASAHI_BIND_CACHED). The init-time probe
+       * (hk_cached_binds_supported) solicits exactly that refusal, and real
+       * cached-type allocations surface one as a VkResult -- printing it as
+       * an ioctl failure reads as a crash cause on every startup. Keep the
+       * diagnostic for everything else. */
+      if (!(count == 1 && (ops[0].flags & DRM_ASAHI_BIND_CACHED) != 0 &&
+            (saved_errno == EINVAL || saved_errno == EOPNOTSUPP))) {
+         fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
+                 strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
+         for (uint32_t i = 0; i < count; ++i) {
+            fprintf(stderr,
+                    "%s{addr=%#llx range=%#llx offset=%#llx handle=%u "
+                    "flags=%#x}",
+                    i ? ", " : ": ", (unsigned long long)ops[i].addr,
+                    (unsigned long long)ops[i].range,
+                    (unsigned long long)ops[i].offset, ops[i].handle,
+                    ops[i].flags);
+         }
+         int32_t vm_error = 0;
+         if (agx_drm_vm_status(dev, &vm_error) && vm_error != 0) {
+            fprintf(stderr,
+                    "; VM %u carries sticky error %d (%s) -- every "
+                    "later map is refused, so this bind is a "
+                    "consequence of an earlier submission failure, "
+                    "not of this address",
+                    vm_bind.vm_id, vm_error, strerror(-vm_error));
+         }
+         fputc('\n', stderr);
       }
-      int32_t vm_error = 0;
-      if (agx_drm_vm_status(dev, &vm_error) && vm_error != 0) {
-         fprintf(stderr, "; VM %u carries sticky error %d (%s) -- every later "
-                         "map is refused, so this bind is a consequence of an "
-                         "earlier submission failure, not of this address",
-                 vm_bind.vm_id, vm_error, strerror(-vm_error));
-      }
-      fputc('\n', stderr);
       errno = saved_errno;
    }
 
