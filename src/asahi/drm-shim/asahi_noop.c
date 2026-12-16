@@ -1329,6 +1329,9 @@ asahi_ioctl_get_param(int fd, unsigned long request, void *arg)
          if (limit > 0 && limit <= params.max_commands_per_submission)
             params.max_commands_per_submission = limit;
       }
+      const char *client_limit = getenv("ASAHI_SHIM_CLIENT_MEMORY_LIMIT");
+      if (client_limit)
+         params.client_memory_limit = strtoull(client_limit, NULL, 0);
       memcpy((void *)gp->pointer, &params, size);
       gp->size = size;
       return 0;

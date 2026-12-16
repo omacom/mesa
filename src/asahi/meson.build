@@ -103,4 +103,30 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       suite : ['asahi'],
     )
   endforeach
+
+  # The sysmem heap follows the shim's per-client memory cap through real
+  # physical-device creation: a reported limit wins, zero or impossible
+  # limits fall back to the heuristic, and HK_SYSMEM beats the kernel value.
+  foreach case : [
+      ['cap', ['expect', '1073741825'], ['ASAHI_SHIM_CLIENT_MEMORY_LIMIT=1073741825']],
+      ['cap-zero', ['expect-heuristic'], ['ASAHI_SHIM_CLIENT_MEMORY_LIMIT=0']],
+      ['cap-over-ram', ['expect-heuristic'], ['ASAHI_SHIM_CLIENT_MEMORY_LIMIT=18446744073709551615']],
+      ['cap-vs-sysmem', ['expect', '222222222'], ['ASAHI_SHIM_CLIENT_MEMORY_LIMIT=1073741825', 'HK_SYSMEM=222222222']],
+    ]
+    test(
+      'hk-g17p-sysmem-heap-' + case[0],
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_sysmem_heap,
+      ] + case[1],
+      env : [
+        'ASAHI_SHIM_CHIP=g17p',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ] + case[2],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
 endif
