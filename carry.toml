@@ -15,3 +15,10 @@ pr = "aurora-silicon/mesa#1631"
 commit = "993881fc722d07ced2ebcf595b5c4b19b1627a48"
 why = "advertise a pure DEVICE_LOCAL cached memory type via DRM_ASAHI_BIND_CACHED for GPU-populated buffers on drm/asahi kernels (coexists cleanly with mesa#2821 aurora_v2; falls back to uncached on older kernels)"
 note = "clean pick onto rtb-1 64e8a270a705 from 993881fc722d (tag carry-input/1631-993881fc722d); #2865 retired (merged in 4c7c84be4e05, ancestor of 64e8a270a705)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#2905"
+commit = "eaef81dea526ad69cfb2c2fdb9e1b9c0cfa6634c"
+commits = ["9577b82882887eca05be380e5a3af9327ff67ed3", "10046735eba1eb6af3d3d0ba007b01944ce24ac2", "f46ab9c0fd320f0ce08de3c12a019654429b67e0", "eaef81dea526ad69cfb2c2fdb9e1b9c0cfa6634c"]
+why = "defer strong CDM flushes across coherent global-store transfers (excluding generic non-transfer MEMORY_READ consumers) and batch consecutive same-block-size AGX3/M5 native tiled uploads (including small mip tiles < 64 elements) into one compute dispatch; supersedes parts 2-3 of aurora-silicon/mesa#2638"
+note = "clean 4-commit rebase of upstream aurora-silicon/mesa#2905 (f29fa37019c..0251f213196) onto intake 64e8a270a705 (tag carry-input/2905-eaef81dea526; drops hk_g17p_block_upload_supported drain hunk absent in 64e8a270a705); cherry-picks cleanly onto carry/aurora-7.3 (3373905f2dc) with zero conflicts"
