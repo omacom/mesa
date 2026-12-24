@@ -72,19 +72,19 @@ mock_device_init(struct mock_device *m, enum agx_chip chip)
    m->dev->sampled_images.max_alloc = heap_entries;
    m->dev->sampled_images.next_desc = 1;
    m->dev->sampled_images.map = m->sampled_heap;
-   m->dev->sampled_images.free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   m->dev->sampled_images.replay_free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   assert(m->dev->sampled_images.free_table &&
-          m->dev->sampled_images.replay_free_table);
+   m->dev->sampled_images.available.word_count =
+      DIV_ROUND_UP(heap_entries, 64u);
+   m->dev->sampled_images.available.words =
+      calloc(m->dev->sampled_images.available.word_count,
+             sizeof(*m->dev->sampled_images.available.words));
+   assert(m->dev->sampled_images.available.words);
 }
 
 static void
 mock_device_finish(struct mock_device *m)
 {
-   free(m->dev->sampled_images.free_table);
-   free(m->dev->sampled_images.replay_free_table);
+   free(m->dev->sampled_images.available.words);
+   free(m->dev->sampled_images.replay.words);
    simple_mtx_destroy(&m->dev->sampled_images.mutex);
 
    hk_g17p_storage_decomp_device_finish(m->dev);
@@ -111,30 +111,6 @@ base_storage_rt_info(VkFormat format)
                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
    };
-}
-
-static void
-test_parse_opt(void)
-{
-   assert(hk_g17p_storage_rt_compress_parse_opt(NULL));
-   assert(hk_g17p_storage_rt_compress_parse_opt(""));
-   assert(hk_g17p_storage_rt_compress_parse_opt("1"));
-   assert(hk_g17p_storage_rt_compress_parse_opt("true"));
-   assert(hk_g17p_storage_rt_compress_parse_opt("yes"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("0"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("false"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("FALSE"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("no"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("off"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("OFF"));
-
-   assert(hk_g17p_storage_demote_threshold_parse(NULL) == 2);
-   assert(hk_g17p_storage_demote_threshold_parse("") == 2);
-   assert(hk_g17p_storage_demote_threshold_parse("0") == 0);
-   assert(hk_g17p_storage_demote_threshold_parse("1") == 1);
-   assert(hk_g17p_storage_demote_threshold_parse("2") == 2);
-   assert(hk_g17p_storage_demote_threshold_parse("8") == 8);
-   assert(hk_g17p_storage_demote_threshold_parse("invalid") == 2);
 }
 
 static void
@@ -305,32 +281,6 @@ test_admission_rules(void)
    m.dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
 
    mock_device_finish(&m);
-}
-
-static void
-test_env_disable_in_child(void)
-{
-   /* Run before any hk_CreateImage in the parent initializes the once_flag so
-    * the child genuinely exercises getenv("HK_G17P_STORAGE_RT_COMPRESS")=0. */
-   pid_t pid = fork();
-   assert(pid >= 0);
-   if (pid == 0) {
-      setenv("HK_G17P_STORAGE_RT_COMPRESS", "0", 1);
-      struct mock_device child;
-      mock_device_init(&child, AGX_CHIP_G17P);
-      VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
-      VkImage img_h = VK_NULL_HANDLE;
-      assert(hk_CreateImage(hk_device_to_handle(child.dev), &ci, NULL, &img_h) ==
-             VK_SUCCESS);
-      assert(!hk_image_from_handle(img_h)->g17p_storage_decomp);
-      assert(!hk_image_from_handle(img_h)->planes[0].layout.compressed);
-      hk_DestroyImage(hk_device_to_handle(child.dev), img_h, NULL);
-      mock_device_finish(&child);
-      _exit(0);
-   }
-   int status = 0;
-   assert(waitpid(pid, &status, 0) == pid);
-   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void
@@ -1038,6 +988,16 @@ test_pass_merge_and_render_pack_refusal(void)
    cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
    img->g17p_storage_decomp = false;
    assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
+
+   /* Leading TOP_OF_PIPE start timestamp on the first pass stays eligible for
+    * intra-CB pass merging while still refused for cross-CB render packing. */
+   cs.timestamp.start.handle = 1;
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
+   const char *why_ts_rpack =
+      hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
+   assert(why_ts_rpack && strcmp(why_ts_rpack, "start timestamp") == 0);
+   cs.timestamp.start.handle = 0;
+
    img->g17p_storage_decomp = true;
 
    hk_DestroyImage(device, img_h, NULL);
@@ -4236,11 +4196,141 @@ test_failed_submit_drain_uncomp_mips_and_cb_intra_cleanup(void)
    mock_device_finish(&m);
 }
 
+static void
+test_multipass_hdr_retention_and_non_storage_general_barriers(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G15S);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage hdr_h = VK_NULL_HANDLE, uav_h = VK_NULL_HANDLE, dormant_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &hdr_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &uav_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &dormant_h) == VK_SUCCESS);
+   struct hk_image *hdr = hk_image_from_handle(hdr_h);
+   struct hk_image *uav = hk_image_from_handle(uav_h);
+   struct hk_image *dormant = hk_image_from_handle(dormant_h);
+   hdr->planes[0].addr = UINT64_C(0x9500000000);
+   uav->planes[0].addr = UINT64_C(0x9510000000);
+   dormant->planes[0].addr = UINT64_C(0x9520000000);
+   assert(hdr->g17p_storage_decomp && uav->g17p_storage_decomp &&
+          dormant->g17p_storage_decomp);
+
+   hk_g17p_storage_note_storage_view(m.dev, hdr);
+   hk_g17p_storage_note_storage_view(m.dev, uav);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   struct hk_image_view hdr_view = {0};
+   hdr_view.vk.image = &hdr->vk;
+   hdr_view.vk.base_mip_level = 0;
+   hdr_view.vk.level_count = 1;
+   hdr_view.vk.base_array_layer = 0;
+   hdr_view.vk.layer_count = 1;
+
+   struct hk_rendering_state render = {0};
+   render.layer_count = 1;
+   render.color_att_count = 1;
+   render.color_att[0].iview = &hdr_view;
+   render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+   /* 1. Multi-pass HDR scene color target (5 LS:LS passes + 1 decompress per
+    *    frame across 5 frames -> 50 sweeps vs 5 decompresses = 10 sweeps/decomp):
+    *    must NOT demote to uncompressed EOT! */
+   for (unsigned frame = 0; frame < 5; ++frame) {
+      for (unsigned pass = 0; pass < 5; ++pass)
+         hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+      hk_g17p_storage_note_decompress(m.dev, hdr, 0, 1, 0, 1);
+      assert(p_atomic_read(&hdr->g17p_storage_demoted) == 0);
+      assert(!hk_g17p_storage_should_write_uncompressed(&cmd, hdr, 0, 1, 0, 1));
+   }
+   assert(__atomic_load_n(&hdr->g17p_storage_render_sweeps, __ATOMIC_RELAXED) == 50);
+   assert(p_atomic_read(&hdr->g17p_storage_decompress_count) == 5);
+
+   /* 2. Single-pass UAV-hot ping-pong target (1 CLEAR->STORE pass + 1 decompress
+    *    per frame -> 1 sweep/decomp < 4): still demotes at threshold=2. */
+   struct hk_image_view uav_view = hdr_view;
+   uav_view.vk.image = &uav->vk;
+   render.color_att[0].iview = &uav_view;
+   render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+   hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+   hk_g17p_storage_note_decompress(m.dev, uav, 0, 1, 0, 1);
+   assert(p_atomic_read(&uav->g17p_storage_demoted) == 0);
+   hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+   hk_g17p_storage_note_decompress(m.dev, uav, 0, 1, 0, 1);
+   assert(p_atomic_read(&uav->g17p_storage_demoted) == 1);
+
+   /* 3. Pre-storage-view dormant renders must not inflate render_sweeps so a
+    *    later UAV-hot image still demotes cleanly on its 2nd decompress. */
+   struct hk_image_view dorm_view = hdr_view;
+   dorm_view.vk.image = &dormant->vk;
+   render.color_att[0].iview = &dorm_view;
+   render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   for (unsigned k = 0; k < 10; ++k)
+      hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+   assert(__atomic_load_n(&dormant->g17p_storage_render_sweeps, __ATOMIC_RELAXED) == 0);
+   hk_g17p_storage_note_storage_view(m.dev, dormant);
+   hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+   hk_g17p_storage_note_decompress(m.dev, dormant, 0, 1, 0, 1);
+   hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+   hk_g17p_storage_note_decompress(m.dev, dormant, 0, 1, 0, 1);
+   assert(p_atomic_read(&dormant->g17p_storage_demoted) == 1);
+
+   /* 4. Explicit COLOR_ATTACHMENT_OPTIMAL -> GENERAL barriers with pure
+    *    non-storage access masks stay compressed (BAR_NONE), while empty mask,
+    *    legacy SHADER_READ_BIT, HOST_READ_BIT, and STORAGE_WRITE_BIT still
+    *    decompress (BAR_DECOMPRESS). */
+   bool acq = false;
+   const VkAccessFlags2 stay_comp_masks[] = {
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      VK_ACCESS_2_TRANSFER_READ_BIT,
+      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stay_comp_masks); ++i) {
+      VkImageMemoryBarrier2 bar = make_img_barrier(
+         hdr_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_GENERAL, stay_comp_masks[i]);
+      assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, hdr, &bar, 0,
+                                              &acq) ==
+             HK_G17P_STORAGE_BAR_NONE);
+   }
+
+   const VkAccessFlags2 must_decomp_masks[] = {
+      0,
+      VK_ACCESS_2_SHADER_READ_BIT,
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      VK_ACCESS_2_HOST_READ_BIT,
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(must_decomp_masks); ++i) {
+      VkImageMemoryBarrier2 bar = make_img_barrier(
+         hdr_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_GENERAL, must_decomp_masks[i]);
+      assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, hdr, &bar, 0,
+                                              &acq) ==
+             HK_G17P_STORAGE_BAR_DECOMPRESS);
+   }
+
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   hk_DestroyImage(device, hdr_h, NULL);
+   hk_DestroyImage(device, uav_h, NULL);
+   hk_DestroyImage(device, dormant_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
-   test_parse_opt();
-   test_env_disable_in_child();
    test_admission_rules();
    test_descriptor_packing();
    test_barriers_dirty_alias_and_cross_cb();
@@ -4271,5 +4361,6 @@ main(void)
    test_reusable_cb_demoted_late_buffer_bind_meta_uncomp_safe();
    test_dormant_undef_barrier_records_open_cs();
    test_failed_submit_drain_uncomp_mips_and_cb_intra_cleanup();
+   test_multipass_hdr_retention_and_non_storage_general_barriers();
    return 0;
 }

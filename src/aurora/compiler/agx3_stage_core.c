@@ -630,6 +630,25 @@ clr_common(enum agx_isa_encoding enc, const struct agx3_field_kv *ov,
 }
 
 bool
+agx3_stage_clr_m5(uint16_t dest, uint8_t slot,
+                   uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len)
+      return false;
+   memset(out, 0, AGX3_STAGE_MAX_LENGTH);
+   *len = 0;
+   if ((dest & 1) || dest >= 256 || !slot || slot > 8)
+      return false;
+
+   /* The AGX3C CLR staging destination (f9=5) selects f14=1 and signals
+    * f12. The compact form takes slot 1 and a seven-bit destination. */
+   const struct agx3_field_kv ov[] = {
+      KV(9, 5), KV(5, dest), KV(12, slot), KV(14, 1),
+   };
+   return clr_common(AGX_ISA_ENCODING_AGX3C, ov, 4, out, len);
+}
+
+bool
 agx3_clr(enum agx_isa_encoding enc, uint16_t dest, bool half, bool hint,
          uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len)
 {

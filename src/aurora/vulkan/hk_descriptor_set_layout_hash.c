@@ -54,6 +54,7 @@ hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout)
              * adjustment at explicit level 0 (hk_lower_g17p_sampler_bias()). */
             if (sampler != NULL) {
                BLAKE3_UPDATE_VALUE(sampler->has_border);
+               BLAKE3_UPDATE_VALUE(sampler->minmax_flags);
                BLAKE3_UPDATE_VALUE(sampler->mip_lod_bias);
                BLAKE3_UPDATE_VALUE(sampler->d3d_nearest_mip_noop_at_zero);
                BLAKE3_UPDATE_VALUE(sampler->min_filter);

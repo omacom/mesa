@@ -630,6 +630,25 @@ struct hk_encode_args {
    /* What get_as_size() reserved, recorded into the header so a compacting
     * copy can find it without recomputing. */
    uint32_t as_size;
+   /* Byte offset of the parent table for ALLOW_UPDATE_BIT_KHR builds, or 0. */
+   uint32_t parent_table_offset;
+};
+
+struct hk_soft_refit_tri_args {
+   VOID_REF output_bvh;
+   REF(uint32_t) counters;
+   vk_bvh_geometry_data geometry;
+   uint32_t primitive_count;
+   uint32_t pad;
+};
+
+struct hk_soft_refit_ir_args {
+   VOID_REF intermediate_bvh;
+   VOID_REF output_bvh;
+   REF(uint32_t) counters;
+   REF(vk_ir_header) header;
+   uint32_t geometry_type;
+   uint32_t leaf_node_bound;
 };
 
 /* Native Gen3 node encoder. Jobs refer to Mesa's common triangle/box IR,
@@ -750,6 +769,15 @@ struct hk_agx3_envelope_batch_args {
    REF(hk_agx3_envelope_args) tasks;
    uint32_t task_count;
    uint32_t pad;
+};
+
+/* Static builds have no retained span. A lane needs just the addresses of
+ * its planner output and its own status word. Keep the list in push constants.
+ */
+#define HK_M5_STATIC_ENVELOPES 16u
+struct hk_m5_static_envelope_task {
+   REF(hk_agx3_envelope_job) job;
+   REF(uint32_t) status;
 };
 
 struct hk_m5_envelope_args {

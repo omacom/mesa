@@ -165,6 +165,13 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* The depth value tracking counts here; nothing reads the counters. */
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
 bool hk_zclear_stats_enabled;
@@ -778,22 +785,30 @@ test_host_published_stamps_get_carriers(void)
             T("long run resolves", submit(new_queue(exact), &lcmd, 1));
          }
 
-         /* Past a full copy batch too, the run stays a few commands. */
-         record_count = 0;
-         struct hk_cmd_buffer *vcmd = new_host_published_cmd(chips[c], exact);
-         dispatch(vcmd);
-         const unsigned vrun = 2 * HK_SYNC_STAMP_COPIES + 3;
-         for (unsigned i = 0; i < vrun; ++i)
-            stamp_all(vcmd, i);
-         hk_sync_flush_stamp_copies(vcmd);
-         unsigned launched = 0;
-         for (unsigned i = 0; i < record_count; ++i)
-            launched += records[i].count;
-         T("very long run: every stamp is carried or copied once",
-           stamped_streams(vcmd) + launched == vrun &&
-           list_length(&vcmd->control_streams) <=
-              2 + HK_SYNC_STAMP_CARRIER_RUN + vrun / HK_SYNC_STAMP_COPIES);
-         T("very long run resolves", submit(new_queue(exact), &vcmd, 1));
+         /* Past a full copy batch too, the run stays a few commands. Also
+          * for top-of-pipe stamps (vkd3d-proton initializes a timestamp
+          * query heap so): their commands wait for the query resets alone,
+          * never for what a full batch reads, so the batch must launch
+          * before the next stamp rather than pend to the end. */
+         static const VkPipelineStageFlags2 vstages[] = {
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_NONE};
+         for (unsigned st = 0; st < ARRAY_SIZE(vstages); ++st) {
+            record_count = 0;
+            struct hk_cmd_buffer *vcmd = new_host_published_cmd(chips[c], exact);
+            dispatch(vcmd);
+            const unsigned vrun = 2 * HK_SYNC_STAMP_COPIES + 3;
+            for (unsigned i = 0; i < vrun; ++i)
+               stamp(vcmd, vstages[st], i);
+            hk_sync_flush_stamp_copies(vcmd);
+            unsigned launched = 0;
+            for (unsigned i = 0; i < record_count; ++i)
+               launched += records[i].count;
+            T("very long run: every stamp is carried or copied once",
+              stamped_streams(vcmd) + launched == vrun &&
+              list_length(&vcmd->control_streams) <=
+                 2 + HK_SYNC_STAMP_CARRIER_RUN + vrun / HK_SYNC_STAMP_COPIES);
+            T("very long run resolves", submit(new_queue(exact), &vcmd, 1));
+         }
       }
    }
 }
@@ -3891,6 +3906,244 @@ test_empty_cdm_ts_coalesce(void)
         !absorbed_mask[2] && absorbed_ts[0].count == 1 &&
         same_slot(absorbed_ts[0].ts[0], query(83)) && sq_cdm2 == 1 &&
         q2->sync.submitted[HK_SYNC_CDM] == 1);
+   }
+
+   {
+      /* COMPUTE_MULTI_CHANNEL:
+       * 1. Rule B (CDM -> VDM): 7 chained bare carriers after a render all
+       *    absorb into the render's ts_frag_end_copies[8]. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = new_cmd(AGX_CHIP_G17S, true);
+      (void)render(cb0);
+      struct hk_cmd_buffer *cmds[8];
+      cmds[0] = cb0;
+      for (unsigned k = 0; k < 7; ++k) {
+         cmds[k + 1] = new_cmd(AGX_CHIP_G17S, true);
+         stamp_all(cmds[k + 1], 90 + k);
+         hk_sync_flush_lead_timestamp(cmds[k + 1]);
+      }
+
+      struct hk_sync_cdm_pre_state pre_cdm;
+      hk_sync_capture_cdm_pre_state(&q->sync, &pre_cdm);
+      struct hk_sync_resolved resolved[8] = {0};
+      uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 7;
+      bool absorbed_mask[8] = {0};
+      struct hk_sync_absorbed_ts absorbed_ts[8] = {0};
+      T("multi_channel VDM absorb: resolve render + 7 carriers",
+        hk_sync_resolve_submit_ex(q, cmds, 8, false, false, 0, resolved, NULL));
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .multi_channel_cdm = true,
+         .pre_cdm = &pre_cdm,
+      };
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 8, false, NULL, false, prior_base, &sq_cdm, resolved,
+         8, absorbed_mask, absorbed_ts, &opts);
+      bool all_matched = absorbed == 7 && !absorbed_mask[0] && sq_cdm == 0 &&
+                         absorbed_ts[0].count == 7 &&
+                         q->sync.submitted[HK_SYNC_CDM] == 0;
+      for (unsigned k = 0; k < 7 && all_matched; ++k) {
+         all_matched &= absorbed_mask[k + 1] &&
+                        same_slot(absorbed_ts[0].ts[k], query(90 + k));
+      }
+      T("multi_channel VDM absorb: all 7 carriers absorb onto render",
+        all_matched);
+   }
+
+   {
+      /* COMPUTE_MULTI_CHANNEL Rule A (CDM -> CDM):
+       * - Parallel C1, C2 (C2 does NOT wait on C1) + bare carrier C3 waiting
+       *   on prefix 1..2: C3 MUST NOT absorb onto C2 (C1 can outlive C2).
+       * - Chained C1 -> C2 (C2 waits on C1) + bare carrier C3 waiting on
+       *   prefix 1..2: C3 DOES absorb onto C2. */
+      struct hk_queue *q_par = new_queue(true);
+      struct hk_cmd_buffer *cb_c1 = new_cmd(AGX_CHIP_G17S, true);
+      (void)dispatch(cb_c1);
+      struct hk_cmd_buffer *cb_c2 = new_cmd(AGX_CHIP_G17S, true);
+      (void)dispatch(cb_c2);
+      struct hk_cmd_buffer *cb_c3 = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb_c3, 98);
+      hk_sync_flush_lead_timestamp(cb_c3);
+
+      struct hk_cmd_buffer *cmds_par[3] = {cb_c1, cb_c2, cb_c3};
+      struct hk_sync_resolved resolved_par[3] = {0};
+      uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm_par = 3;
+      bool absorbed_mask[3] = {0};
+      struct hk_sync_absorbed_ts absorbed_ts[3] = {0};
+      T("multi_channel parallel CDM: resolve C1, C2, C3",
+        hk_sync_resolve_submit_ex(q_par, cmds_par, 3, false, false, 0,
+                                  resolved_par, NULL));
+      const struct hk_sync_absorb_opts mc_opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .multi_channel_cdm = true,
+      };
+      unsigned abs_par = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q_par->sync, cmds_par, 3, false, NULL, false, prior_base, &sq_cdm_par,
+         resolved_par, 3, absorbed_mask, absorbed_ts, &mc_opts);
+      T("multi_channel parallel CDM: C3 refuses absorb onto unchained C2",
+        abs_par == 0 && !absorbed_mask[2] && sq_cdm_par == 3);
+
+      struct hk_queue *q_seq = new_queue(true);
+      struct hk_cmd_buffer *cb_seq1 = new_cmd(AGX_CHIP_G17S, true);
+      (void)dispatch(cb_seq1);
+      struct hk_cmd_buffer *cb_seq2 = new_cmd(AGX_CHIP_G17S, true);
+      hk_sync_barrier(cb_seq2, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      (void)dispatch(cb_seq2);
+      struct hk_cmd_buffer *cb_seq_st = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb_seq_st, 99);
+      hk_sync_flush_lead_timestamp(cb_seq_st);
+
+      struct hk_cmd_buffer *cmds_seq[3] = {cb_seq1, cb_seq2, cb_seq_st};
+      struct hk_sync_resolved resolved_seq[3] = {0};
+      uint32_t sq_cdm_seq = 3;
+      memset(absorbed_mask, 0, sizeof(absorbed_mask));
+      memset(absorbed_ts, 0, sizeof(absorbed_ts));
+      T("multi_channel chained CDM: resolve C1 -> C2 -> C3",
+        hk_sync_resolve_submit_ex(q_seq, cmds_seq, 3, false, false, 0,
+                                  resolved_seq, NULL));
+      unsigned abs_seq = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q_seq->sync, cmds_seq, 3, false, NULL, false, prior_base, &sq_cdm_seq,
+         resolved_seq, 3, absorbed_mask, absorbed_ts, &mc_opts);
+      T("multi_channel chained CDM: C3 absorbs onto chained C2",
+        abs_seq == 1 && absorbed_mask[2] && !absorbed_mask[1] &&
+        absorbed_ts[1].count == 1 && same_slot(absorbed_ts[1].ts[0], query(99)) &&
+        sq_cdm_seq == 2);
+   }
+
+   {
+      /* Tail-deferred ring-heap-slot resets sit at indices
+       * regular_cdm + 1 .. old_cdm_total and must NOT block bare-stamp
+       * absorption on earlier renders/dispatches in the same submission. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = new_cmd(AGX_CHIP_G17S, true);
+      struct hk_cs *r1 = render(cb0);
+      r1->timestamp.end = query(100);
+
+      struct hk_cmd_buffer *cb1 = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb1, 101);
+      hk_sync_flush_lead_timestamp(cb1);
+
+      struct hk_cmd_buffer *cb2 = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb2, 102);
+      hk_sync_flush_lead_timestamp(cb2);
+
+      /* Render 2 using ring heap slot 1 with a deferrable post-gfx heap reset,
+       * followed by a trailing compute dispatch so hr_tail defers to tail. */
+      struct hk_cmd_buffer *cb3 = new_cmd(AGX_CHIP_G17S, true);
+      struct hk_cs *r2 = begin_render(cb3);
+      (void)r2;
+      hk_sync_heap_slot_used(cb3, 1);
+      cb3->sync.heap_reset_recording = true;
+      struct hk_cs *hr_tail = test_alloc(sizeof(*hr_tail));
+      hr_tail->type = HK_CS_CDM;
+      list_addtail(&hr_tail->node, &cb3->control_streams);
+      hk_sync_stream_created(cb3, hr_tail, &cb3->current_cs.post_gfx, true);
+      cb3->sync.heap_reset_recording = false;
+      hr_tail->stats.cmds = 1;
+      cb3->current_cs.post_gfx = NULL;
+      cb3->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cb3, false);
+
+      struct hk_cs *c_tail = dispatch(cb3);
+      (void)c_tail;
+
+      struct hk_cmd_buffer *cmds[4] = {cb0, cb1, cb2, cb3};
+      struct hk_sync_resolved resolved[8] = {0};
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 4;
+      bool absorbed_mask[8] = {0};
+      struct hk_sync_absorbed_ts absorbed_ts[8] = {0};
+      T("tail-deferred heap reset + bare stamps: resolve",
+        hk_sync_resolve_submit_ex(q, cmds, 4, false, false, 0, resolved, NULL));
+      /* Stream order: 0=r1, 1=st101, 2=st102, 3=r2, 4=hr_tail, 5=c_tail. */
+      T("tail-deferred heap reset actually deferred past c_tail",
+        resolved[4].index == 4 && resolved[5].index == 3);
+
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .multi_channel_cdm = true,
+      };
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 4, false, NULL, false, prior_base, &sq_cdm, resolved,
+         6, absorbed_mask, absorbed_ts, &opts);
+      T("tail-deferred heap reset: both bare carriers absorb onto r1",
+        absorbed == 2 && !absorbed_mask[0] && absorbed_mask[1] &&
+        absorbed_mask[2] && !absorbed_mask[4] && !absorbed_mask[5] &&
+        absorbed_ts[0].count == 2 &&
+        same_slot(absorbed_ts[0].ts[0], query(101)) &&
+        same_slot(absorbed_ts[0].ts[1], query(102)));
+      T("tail-deferred heap reset: ordinals and queue watermarks shift cleanly",
+        sq_cdm == 2 && q->sync.submitted[HK_SYNC_CDM] == 2 &&
+        resolved[5].index == 1 && resolved[4].index == 2 &&
+        q->sync.last_heap_slot[1][HK_SYNC_CDM] == 2);
+   }
+
+   {
+      /* Negative safety check: if a deferred heap reset is flushed mid-submit
+       * because a later render reuses the same heap slot (with no later CDM
+       * after that render), that later VDM depends on the flushed reset's
+       * ordinal (> regular_cdm), so bare-stamp absorption must decline rather
+       * than leave a dangling CDM barrier on the later render. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = new_cmd(AGX_CHIP_G17S, true);
+      struct hk_cs *r1 = begin_render(cb0);
+      r1->timestamp.end = query(110);
+      hk_sync_heap_slot_used(cb0, 1);
+      cb0->sync.heap_reset_recording = true;
+      struct hk_cs *hr_mid = test_alloc(sizeof(*hr_mid));
+      hr_mid->type = HK_CS_CDM;
+      list_addtail(&hr_mid->node, &cb0->control_streams);
+      hk_sync_stream_created(cb0, hr_mid, &cb0->current_cs.post_gfx, true);
+      cb0->sync.heap_reset_recording = false;
+      hr_mid->stats.cmds = 1;
+      cb0->current_cs.post_gfx = NULL;
+      cb0->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cb0, false);
+
+      struct hk_cmd_buffer *cb1 = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb1, 111);
+      hk_sync_flush_lead_timestamp(cb1);
+
+      struct hk_cmd_buffer *cb2 = new_cmd(AGX_CHIP_G17S, true);
+      struct hk_cs *r2 = begin_render(cb2);
+      (void)r2;
+      hk_sync_heap_slot_used(cb2, 1);
+      cb2->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cb2, false);
+
+      struct hk_cmd_buffer *cmds[3] = {cb0, cb1, cb2};
+      struct hk_sync_resolved resolved[8] = {0};
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 2;
+      bool absorbed_mask[8] = {0};
+      struct hk_sync_absorbed_ts absorbed_ts[8] = {0};
+      T("mid-submit flushed heap reset: resolve",
+        hk_sync_resolve_submit_ex(q, cmds, 3, false, false, 0, resolved, NULL));
+      /* Stream order: 0=r1, 1=hr_mid (idx 2), 2=st111 (idx 1), 3=r2 (waits CDM 2). */
+      T("mid-submit flushed heap reset: r2 depends on hr_mid ordinal 2",
+        resolved[1].index == 2 && resolved[2].index == 1 &&
+        resolved[3].barrier[HK_SYNC_CDM] == 2);
+
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .multi_channel_cdm = true,
+      };
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 3, false, NULL, false, prior_base, &sq_cdm, resolved,
+         4, absorbed_mask, absorbed_ts, &opts);
+      T("mid-submit flushed heap reset: absorption declines safely",
+        absorbed == 0 && sq_cdm == 2 && resolved[1].index == 2 &&
+        resolved[3].barrier[HK_SYNC_CDM] == 2);
    }
 }
 

@@ -288,6 +288,18 @@ typedef enum {
    nir_address_format_logical,
    nir_address_format_64bit_global_32bit_offset_map,
    nir_address_format_64bit_bounded_global_map,
+   /**
+    * A 4x64 address format where .x is the 64-bit base address, .y is the
+    * 64-bit buffer size (used by deref_buffer_array_length), .z is the
+    * 64-bit byte offset, and .w carries optional driver map metadata.
+    */
+   nir_address_format_64bit_global_64bit_offset,
+   /**
+    * Bounds-checked variant of nir_address_format_64bit_global_64bit_offset:
+    * explicit I/O operations compare the 64-bit offset (.z) against the 64-bit
+    * buffer size (.y).
+    */
+   nir_address_format_64bit_bounded_global_64bit_offset,
 } nir_address_format;
 
 typedef union {

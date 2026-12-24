@@ -8,10 +8,84 @@
  */
 
 #include "agx3_falu_mod_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_falu_mod_core_vectors.c"
 
 #include <stdio.h>
 #include <string.h>
+
+/*
+ * f32-to-f16 narrowing toward zero is the narrowing above with field 15 set
+ * (measured with this encoder on AGX3B, G15S and G16G: field 15 alone flips
+ * the stored RGBA16Float value between toward zero and nearest even).
+ * Only the longest f32add form leaves field 15 free: 10 bytes on AGX3B, 12 on
+ * AGX3C. Every other field must decode as the round-to-nearest-even form's.
+ */
+static unsigned
+narrow_rtz_vectors(void)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      const agx3_table *table;
+      uint16_t dest, src;
+      bool saturate, discard, dest_cache;
+      uint8_t wait, size;
+   } v[] = {
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, 0, 0, false, true, false, 0, 10},
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, 1, 2, false, true, false, 32, 10},
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, 3, 6, true, false, true, 1, 10},
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, 255, 254, false, false, false, 63, 10},
+      {AGX_ISA_ENCODING_AGX3C, &agx3c_table, 0, 0, false, true, false, 0, 12},
+      {AGX_ISA_ENCODING_AGX3C, &agx3c_table, 1, 2, false, true, false, 128, 12},
+      {AGX_ISA_ENCODING_AGX3C, &agx3c_table, 3, 6, true, false, true, 0, 12},
+   };
+   static const unsigned same[] = {2, 10, 11, 14, 18, 27, 29, 34};
+   unsigned fail = 0;
+   for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); ++i) {
+      struct agx3_falu_runtime rt = {
+         .discard = {v[i].discard}, .dest_cache = v[i].dest_cache,
+         .wait_mask = v[i].wait,
+      };
+      uint8_t rtz[16], rne[16], rtz_len = 0, rne_len = 0;
+      uint64_t f_rtz[AGX3_MAX_FIELDS] = {0}, f_rne[AGX3_MAX_FIELDS] = {0};
+      if (!agx3_falu_narrow_f32_rtz(v[i].enc, v[i].dest, v[i].src,
+                                    v[i].saturate, &rt, rtz, &rtz_len) ||
+          !agx3_falu_narrow_f32(v[i].enc, v[i].dest, v[i].src, v[i].saturate,
+                                &rt, rne, &rne_len) ||
+          rtz_len != v[i].size ||
+          agx3_decode(v[i].table, rtz, rtz_len, AGX3_MN_f32add, f_rtz) < 0 ||
+          agx3_decode(v[i].table, rne, rne_len, AGX3_MN_f32add, f_rne) < 0 ||
+          f_rtz[15] != 1 || f_rne[15] != 0) {
+         fprintf(stderr, "toward-zero narrowing vector %u failed\n", i);
+         fail++;
+         continue;
+      }
+      for (unsigned j = 0; j < sizeof(same) / sizeof(same[0]); ++j) {
+         if (f_rtz[same[j]] != f_rne[same[j]]) {
+            fprintf(stderr, "toward-zero narrowing vector %u: f%u %llu != %llu\n",
+                    i, same[j], (unsigned long long)f_rtz[same[j]],
+                    (unsigned long long)f_rne[same[j]]);
+            fail++;
+         }
+      }
+      for (unsigned s = 0; s < 8; ++s) {
+         if (f_rtz[52 + s] != f_rne[52 + s])
+            fail++;
+      }
+   }
+
+   /* Outside a half destination, and on encodings without the measured form,
+    * there is nothing to encode. */
+   struct agx3_falu_runtime rt = {.discard = {true}};
+   uint8_t bytes[16], length;
+   fail += agx3_falu_narrow_f32_rtz(AGX_ISA_ENCODING_AGX2, 0, 0, false, &rt,
+                                    bytes, &length);
+   fail += agx3_falu_narrow_f32_rtz(AGX_ISA_ENCODING_AGX3B, 0, 1, false, &rt,
+                                    bytes, &length);
+   printf("f32-to-f16 toward zero (field 15) on AGX3B/AGX3C: %u failures\n",
+          fail);
+   return fail;
+}
 
 static unsigned
 narrow_runtime_vectors(void)
@@ -933,7 +1007,7 @@ m5_fma_immediate_vectors(void)
 int
 main(void)
 {
-   unsigned pass = 0, fail = runtime_vectors() + add_runtime_vectors() + narrow_runtime_vectors() + mul_runtime_vectors() + fma_addend_vectors() + fma_two_vectors() + fma_mul_imm_vectors() + m5_runtime_vectors();
+   unsigned pass = 0, fail = runtime_vectors() + add_runtime_vectors() + narrow_runtime_vectors() + narrow_rtz_vectors() + mul_runtime_vectors() + fma_addend_vectors() + fma_two_vectors() + fma_mul_imm_vectors() + m5_runtime_vectors();
    fail += m5_fma_immediate_vectors();
    fail += m5_fma_mul_imm_vectors();
    for (size_t i = 0; i < mod_vec_count; ++i) {

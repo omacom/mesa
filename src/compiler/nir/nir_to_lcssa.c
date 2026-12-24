@@ -239,6 +239,44 @@ convert_loop_exit_for_ssa(nir_def *def, void *void_state)
       nir_cursor cursor = nir_after_block(before_loop);
       nir_instr_move(cursor, nir_def_instr(def));
       return true;
+   } else if (nir_def_is_intrinsic(def) &&
+              nir_intrinsic_is_load_barycentric(
+                 nir_def_as_intrinsic(def)->intrinsic)) {
+      nir_intrinsic_instr *bary = nir_def_as_intrinsic(def);
+      if (nir_intrinsic_infos[bary->intrinsic].num_srcs == 0) {
+         nir_block *before_loop =
+            nir_cf_node_as_block(nir_cf_node_prev(&state->loop->cf_node));
+         nir_instr_move(nir_after_block(before_loop), &bary->instr);
+         return true;
+      }
+
+      bool has_outside_phi = false;
+      nir_foreach_use_including_if_safe(use, def) {
+         if (nir_src_is_if(use)) {
+            if (!is_if_use_inside_loop(use, state->loop))
+               has_outside_phi = true;
+            continue;
+         }
+         if (is_use_inside_loop(use, state->loop))
+            continue;
+
+         nir_instr *user = nir_src_use_instr(use);
+         if (user->type == nir_instr_type_phi) {
+            has_outside_phi = true;
+            continue;
+         }
+
+         nir_instr *clone = nir_instr_clone(state->shader, &bary->instr);
+         nir_instr_insert(nir_before_instr(user), clone);
+         nir_src_rewrite(use, &nir_instr_as_intrinsic(clone)->def);
+      }
+
+      if (nir_def_is_unused(def)) {
+         nir_instr_remove(&bary->instr);
+         return true;
+      }
+      if (!has_outside_phi)
+         return true;
    }
 
    /* Initialize a phi-instruction */

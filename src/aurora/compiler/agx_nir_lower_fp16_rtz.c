@@ -9,7 +9,8 @@
  * to exact fp32 operations narrowed to fp16 with round-toward-zero:
  *
  * - f2f16 / f2fmp (from fp32; preserving explicit f2f16_rtne overrides):
- *   narrow via f2f16_rtne and step back one ULP when |rtne| > |x|.
+ *   narrow via f2f16_rtne and step back one ULP when |rtne| > |x|, or, where
+ *   the hardware narrows toward zero itself (AGX3B, AGX3C), with f2f16_rtz.
  * - i2f16 / u2f16 (from 16/32-bit int): convert exact (clamping 32-bit ints
  *   to ±65536 so overflow maps to ±65504.0h) to fp32, then narrow RTZ.
  * - fmul (fp16): product of two fp16 values has <= 22 significant bits and
@@ -41,8 +42,11 @@ maybe_flush_fp16(nir_builder *b, nir_def *h)
 }
 
 static nir_def *
-f2f16_rtz_from_f32(nir_builder *b, nir_def *x)
+f2f16_rtz_from_f32(nir_builder *b, nir_def *x, bool native)
 {
+   if (native)
+      return maybe_flush_fp16(b, nir_f2f16_rtz(b, x));
+
    nir_def *r = nir_f2f16_rtne(b, x);
    nir_def *rf = nir_f2f32(b, r);
    nir_def *rounded_up = nir_flt(b, nir_fabs(b, x), nir_fabs(b, rf));
@@ -84,8 +88,10 @@ f2f16_rtz_from_twosum(nir_builder *b, nir_def *x, nir_def *y)
 }
 
 static bool
-lower_fp16_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+lower_fp16_rtz_alu(nir_builder *b, nir_alu_instr *alu, void *data)
 {
+   const bool native = *(const bool *)data;
+
    if (alu->def.bit_size != 16)
       return false;
 
@@ -100,7 +106,7 @@ lower_fp16_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       if (nir_src_bit_size(alu->src[0].src) != 32)
          break;
       nir_def *src = nir_mov_alu(b, alu->src[0], alu->def.num_components);
-      res = f2f16_rtz_from_f32(b, src);
+      res = f2f16_rtz_from_f32(b, src, native);
       break;
    }
 
@@ -122,14 +128,14 @@ lower_fp16_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
             src = nir_umin(b, src, nir_imm_int(b, 65536));
          f32 = nir_u2f32(b, src);
       }
-      res = f2f16_rtz_from_f32(b, f32);
+      res = f2f16_rtz_from_f32(b, f32, native);
       break;
    }
 
    case nir_op_fmul: {
       nir_def *x = nir_f2f32(b, nir_mov_alu(b, alu->src[0], alu->def.num_components));
       nir_def *y = nir_f2f32(b, nir_mov_alu(b, alu->src[1], alu->def.num_components));
-      res = f2f16_rtz_from_f32(b, nir_fmul(b, x, y));
+      res = f2f16_rtz_from_f32(b, nir_fmul(b, x, y), native);
       break;
    }
 
@@ -165,12 +171,18 @@ lower_fp16_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 }
 
 bool
-agx_nir_lower_fp16_rtz(nir_shader *nir)
+agx_nir_lower_fp16_rtz_ex(nir_shader *nir, bool native_f2f16_rtz)
 {
    if (!nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
       return false;
 
    return nir_shader_alu_pass(nir, lower_fp16_rtz_alu,
                               nir_metadata_block_index | nir_metadata_dominance,
-                              NULL);
+                              &native_f2f16_rtz);
+}
+
+bool
+agx_nir_lower_fp16_rtz(nir_shader *nir)
+{
+   return agx_nir_lower_fp16_rtz_ex(nir, false);
 }

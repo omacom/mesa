@@ -59,11 +59,12 @@ bool hk_split_workgroup_size_ex(const uint16_t api_local[3],
 
 /* Chips that reshape pure-global direct compute workgroups (coalescing small
  * workgroups up to 256/512 threads and splitting large workgroups on narrow
- * grids): all AGX3 path chips. */
+ * grids): AGX2 and all AGX3 path chips (both launch direct CDM grids in global
+ * threads with native hardware edge clipping). */
 static inline bool
 hk_chip_coalesces_workgroups(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   return agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
 }
 
 static inline bool

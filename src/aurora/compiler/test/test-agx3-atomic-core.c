@@ -313,13 +313,33 @@ test_device_bounds_and_operand_guards(void)
       assert(!agx3_atomic_encode_device(enc, &d, out, &len));
    }
 
-   /* Device FADD is only grounded on AGX3B. */
+   /* Device FADD is supported on both AGX3B and AGX3C (returning and
+    * non-returning, register and uniform base, immediate and register index). */
    struct agx3_device_atomic_desc fadd = valid_device_desc(AGX_ISA_ENCODING_AGX3C);
    fadd.op = AGX3_ATOMIC_FADD;
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
    fadd.returns_value = false;
    fadd.result = 0;
    fadd.slot = 0;
-   assert(!agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
+   fadd.base_kind = AGX3_ATOMIC_BASE_UNIFORM;
+   fadd.base = 4;
+   fadd.index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
+   fadd.index = 0;
+   fadd.index_kill = false;
+   fadd.index_shift = 0;
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
+   fadd.returns_value = true;
+   fadd.result = 4;
+   fadd.slot = 2;
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
 }
 
 static void
@@ -415,6 +435,96 @@ test_agx3b_high_uniform_device_bases(void)
    }
 }
 
+static void
+test_agx3_native_64bit_minmax(void)
+{
+   uint8_t out[AGX3_ATOMIC_MAX_LENGTH];
+   uint8_t len = 0;
+   static const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   static const enum agx3_atomic_op minmax_ops[] = {
+      AGX3_ATOMIC_UMIN,
+      AGX3_ATOMIC_IMIN,
+      AGX3_ATOMIC_UMAX,
+      AGX3_ATOMIC_IMAX,
+   };
+   static const enum agx3_atomic_op non_minmax[] = {
+      AGX3_ATOMIC_ADD,     AGX3_ATOMIC_SUB,  AGX3_ATOMIC_XCHG,
+      AGX3_ATOMIC_CMPXCHG, AGX3_ATOMIC_AND,  AGX3_ATOMIC_OR,
+      AGX3_ATOMIC_XOR,     AGX3_ATOMIC_FADD,
+   };
+
+   for (size_t e = 0; e < sizeof(encs) / sizeof(encs[0]); ++e) {
+      const enum agx_isa_encoding enc = encs[e];
+      const uint16_t max_val = agx_encoding_is_g17_class(enc) ? 252 : 188;
+
+      for (size_t i = 0; i < sizeof(minmax_ops) / sizeof(minmax_ops[0]); ++i) {
+         struct agx3_device_atomic_desc d = valid_device_desc(enc);
+         d.op = minmax_ops[i];
+         d.is_64bit = true;
+         d.returns_value = false;
+         d.result = 0;
+         d.slot = 0;
+         d.result_tps_half = 0;
+         d.index_shift = 3;
+         assert(agx3_atomic_encode_device(enc, &d, out, &len));
+         assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
+         /* Immediate byte offset form (8-byte element displacement). */
+         d.index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
+         d.index = 0;
+         d.index_kill = false;
+         d.index_shift = 0;
+         d.byte_offset = 40;
+         assert(agx3_atomic_encode_device(enc, &d, out, &len));
+         assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
+         /* Must reject returning 64-bit form (hardware returns a changed flag). */
+         d = valid_device_desc(enc);
+         d.op = minmax_ops[i];
+         d.is_64bit = true;
+         d.returns_value = true;
+         assert(!agx3_atomic_encode_device(enc, &d, out, &len));
+      }
+
+      /* Must reject non-minmax 64-bit ops and out-of-bounds 4-half values. */
+      for (size_t i = 0; i < sizeof(non_minmax) / sizeof(non_minmax[0]); ++i) {
+         struct agx3_device_atomic_desc d = valid_device_desc(enc);
+         d.op = non_minmax[i];
+         d.is_64bit = true;
+         d.returns_value = false;
+         d.result = 0;
+         d.slot = 0;
+         d.result_tps_half = 0;
+         assert(!agx3_atomic_encode_device(enc, &d, out, &len));
+      }
+
+      struct agx3_device_atomic_desc d = valid_device_desc(enc);
+      d.op = AGX3_ATOMIC_UMAX;
+      d.is_64bit = true;
+      d.returns_value = false;
+      d.result = 0;
+      d.slot = 0;
+      d.result_tps_half = 0;
+      d.value = max_val; /* 4 halves fit inside file_halves */
+      assert(agx3_atomic_encode_device(enc, &d, out, &len));
+      d.value = max_val + 2; /* 4 halves overflow file_halves */
+      assert(!agx3_atomic_encode_device(enc, &d, out, &len));
+   }
+
+   /* Must reject non-AGX3 encodings. */
+   struct agx3_device_atomic_desc d = valid_device_desc(AGX_ISA_ENCODING_AGX3B);
+   d.op = AGX3_ATOMIC_UMAX;
+   d.is_64bit = true;
+   d.returns_value = false;
+   d.result = 0;
+   d.slot = 0;
+   d.result_tps_half = 0;
+   assert(!agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX2, &d, out, &len));
+}
+
 int
 main(void)
 {
@@ -423,6 +533,7 @@ main(void)
    test_device_bounds_and_operand_guards();
    test_local_bounds_and_operand_guards();
    test_agx3b_high_uniform_device_bases();
+   test_agx3_native_64bit_minmax();
    printf("PASS: test-agx3-atomic-core\n");
    return 0;
 }

@@ -38,6 +38,52 @@ struct hk_memory_shader_reach {
    } ranges[HK_MEMORY_SHADER_RANGES];
 };
 
+enum hk_cover_write_cause {
+   HK_COVER_WRITE_USAGE = 1,
+   HK_COVER_WRITE_BIND,
+   HK_COVER_WRITE_SPARSE,
+   HK_COVER_WRITE_COPY,
+   HK_COVER_WRITE_FILL,
+   HK_COVER_WRITE_UPDATE,
+   HK_COVER_WRITE_MARKER,
+   HK_COVER_WRITE_QUERY,
+   HK_COVER_WRITE_STORAGE,
+   HK_COVER_WRITE_XFB,
+   HK_COVER_WRITE_BDA,
+   HK_COVER_WRITE_OOM,
+   HK_COVER_WRITE_IMAGE,
+};
+
+/* Immutable upload snapshots and write-only markers owned by the allocation.
+ * A submit holds a temporary reference because the application can free
+ * the memory as soon as the kernel signals completion. */
+#define HK_COVER_COPY_MAX (256 * 1024)
+#define HK_COVER_DEVICE_BUDGET (2 * 1024 * 1024)
+#define HK_COVER_SHADOW_BUDGET (256 * 1024)
+struct hk_cover_shadow {
+   struct hk_cover_shadow *next, *submit_next;
+   struct hk_device *dev;
+   const struct hk_queue *writer; /* Under shader_reach.lock. */
+   uint64_t offset;
+   uint32_t size, refs;
+   bool claimed, ready, transient;
+   bool marker; /* Ordered transfer with no known bytes. */
+   bool rewritten; /* Only the writing queue may consume a replacement. */
+   bool invalid; /* Sticky under shader_reach.lock, even before publication. */
+   uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
+   uint8_t data[];
+};
+
+static inline void
+hk_cover_shadow_unref(struct hk_cover_shadow *shadow)
+{
+   if (p_atomic_dec_zero(&shadow->refs)) {
+      p_atomic_add(&shadow->dev->cover_shadow_bytes,
+                   -(int)(sizeof(*shadow) + (shadow->marker ? 0 : shadow->size)));
+      free(shadow);
+   }
+}
+
 struct hk_device_memory {
    struct vk_device_memory vk;
 
@@ -83,6 +129,21 @@ struct hk_device_memory {
     * Per VUID-vkBindBufferMemory-memory-01508, no other buffer or image may
     * be bound to this memory object. */
    VkBuffer dedicated_buffer;
+
+   struct rb_node cover_node;
+   uint64_t cover_size;
+   /* Sticky across all buffer lifetimes on this allocation. */
+   uint8_t cover_gpu_written; /* enum hk_cover_write_cause, or 0 */
+   bool cover_notes;
+   /* Sorted, disjoint byte intervals under shader_reach.lock. */
+   struct util_dynarray cover_writes;
+   struct hk_cover_shadow *cover_shadows; /* Same lock, append only. */
+   bool cover_transient; /* Atomic. Host-visible copy destinations in this BO. */
+   bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
+   const char *cover_reject; /* Immutable after insertion in cover_inputs. */
+   bool cover_bda;
+   bool cover_image_ranges; /* Atomic. Direct image planes recorded by range. */
+   bool cover_mapped; /* Atomic. The application mapping itself can move. */
 
    /* Atomic flags tracking whether an image or buffer has ever been bound to
     * this memory object. has_buffer_binding covers all direct buffer bindings
@@ -143,6 +204,74 @@ static inline uint64_t
 hk_device_memory_addr(const struct hk_device_memory *mem)
 {
    return mem->bo->va->addr;
+}
+
+/* Only the WC and CPU-writeback memory types are coherent. GPU_CACHED
+ * denotes the private, non-host-visible PTE mode (hk_MapMemory2KHR). */
+static inline const char *
+hk_cover_memory_reject(const struct hk_device_memory *mem,
+                       VkMemoryPropertyFlags flags)
+{
+   const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   const bool private_bo = flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT &&
+                           (mem->bo->flags & AGX_BO_GPU_CACHED);
+   if (!private_bo && (flags & coherent) != coherent)
+      return "not_host_coherent";
+   if (mem->vk.alloc_flags & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+                               VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
+      return "alloc_flags";
+   if (mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_fd || mem->alias_import ||
+       mem->host_alias_tracked)
+      return "external";
+   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR |
+                         AGX_BO_READONLY))
+      return "bo_flags";
+   if (!private_bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
+      return "bo_flags";
+   return NULL;
+}
+
+struct hk_cover_copy_note {
+   uint64_t size, src_copy_size;
+   uintptr_t owner; /* Diagnostic identity only, never dereferenced. */
+   const char *reason, *src_reason;
+};
+struct hk_cover_copy_note hk_cover_copy_detail(struct hk_device_memory *mem,
+                                                uint64_t offset, uint64_t size);
+void hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
+                            uint64_t size, enum hk_cover_write_cause cause,
+                            struct hk_cover_copy_note copy);
+void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
+                         uint64_t size, enum hk_cover_write_cause cause);
+const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
+                                uint64_t size);
+void hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size);
+
+static inline void
+hk_cover_note_write(struct hk_device_memory *mem, enum hk_cover_write_cause cause)
+{
+   if (mem && !p_atomic_read(&mem->cover_gpu_written))
+      p_atomic_cmpxchg(&mem->cover_gpu_written, 0, cause);
+}
+
+static inline int
+hk_cover_input_compare(const struct rb_node *node, const void *key)
+{
+   const struct hk_device_memory *mem =
+      rb_node_data(struct hk_device_memory, node, cover_node);
+   const uint64_t addr = *(const uint64_t *)key;
+   const uint64_t base = hk_device_memory_addr(mem);
+   return addr < base ? -1 : (addr - base >= mem->cover_size);
+}
+
+static inline int
+hk_cover_input_order(const struct rb_node *a, const struct rb_node *b)
+{
+   const uint64_t addr = hk_device_memory_addr(
+      rb_node_data(struct hk_device_memory, b, cover_node));
+   return hk_cover_input_compare(a, &addr);
 }
 
 void *hk_device_memory_copy_map(struct hk_device_memory *mem);

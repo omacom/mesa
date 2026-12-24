@@ -310,6 +310,21 @@ vk_device_init(struct vk_device *device,
    }
 
    simple_mtx_init(&device->shader_binary_validation.lock, mtx_plain);
+   simple_mtx_init(&device->dynamic_state_ids.lock, mtx_plain);
+
+   device->supported_gfx_stages =
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+   if (physical_device->supported_features.tessellationShader) {
+      device->supported_gfx_stages |=
+         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+   }
+   if (physical_device->supported_features.geometryShader)
+      device->supported_gfx_stages |= VK_SHADER_STAGE_GEOMETRY_BIT;
+   if (physical_device->supported_features.taskShader)
+      device->supported_gfx_stages |= VK_SHADER_STAGE_TASK_BIT_EXT;
+   if (physical_device->supported_features.meshShader)
+      device->supported_gfx_stages |= VK_SHADER_STAGE_MESH_BIT_EXT;
 
    device->disable_lto = false;
 
@@ -338,6 +353,7 @@ vk_device_finish(struct vk_device *device)
    for (unsigned i = 0; i < VK_SHADER_BINARY_VALIDATION_CACHE_MAX; ++i)
       free(device->shader_binary_validation.entries[i].data);
    simple_mtx_destroy(&device->shader_binary_validation.lock);
+   simple_mtx_destroy(&device->dynamic_state_ids.lock);
 
    vk_memory_trace_finish(device);
 

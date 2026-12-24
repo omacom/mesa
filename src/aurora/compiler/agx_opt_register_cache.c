@@ -16,27 +16,482 @@
 #include "shader_enums.h"
 
 
-/* Remove bit-identical overwrites only after allocation, without extending
- * allocation live ranges. The cache pass below recomputes all use hints. */
+#define AGX_TPS_TRACK_SLOTS 512u
+#define AGX_VAL_IMM_TAG     UINT32_C(0x80000000)
+#define AGX_VAL_UNI_TAG     UINT32_C(0x40000000)
+#define AGX_VAL_SERIAL_MAX  UINT32_C(0x3ffffff0)
+
+struct agx_tps_slot {
+   uint32_t tps_half;
+   uint32_t epoch;
+   uint32_t value;
+};
+
 static void
-agx3_remove_redundant_physical_copies(agx_context *ctx)
+agx_reset_reg_epoch(uint32_t *epoch, uint32_t reg_epoch[AGX_NUM_REGS])
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+   if (++(*epoch) == 0) {
+      memset(reg_epoch, 0, sizeof(uint32_t) * AGX_NUM_REGS);
+      *epoch = 1;
+   }
+}
+
+static void
+agx_reset_tps_epoch(uint32_t *tps_epoch, struct agx_tps_slot *slots,
+                    bool *tps_inited)
+{
+   if (!*tps_inited)
+      return;
+   if (++(*tps_epoch) == 0) {
+      memset(slots, 0, sizeof(*slots) * AGX_TPS_TRACK_SLOTS);
+      *tps_epoch = 1;
+   }
+}
+
+static uint32_t
+agx_tps_lookup(const struct agx_tps_slot *slots, bool tps_inited,
+               uint32_t tps_epoch, uint32_t tps_half)
+{
+   if (!tps_inited)
+      return 0;
+   const struct agx_tps_slot *e = &slots[tps_half & (AGX_TPS_TRACK_SLOTS - 1)];
+   return (e->epoch == tps_epoch && e->tps_half == tps_half) ? e->value : 0;
+}
+
+static void
+agx_tps_store(struct agx_tps_slot *slots, bool *tps_inited, uint32_t tps_epoch,
+              uint32_t tps_half, uint32_t val)
+{
+   if (!*tps_inited) {
+      memset(slots, 0, sizeof(*slots) * AGX_TPS_TRACK_SLOTS);
+      *tps_inited = true;
+   }
+   struct agx_tps_slot *e = &slots[tps_half & (AGX_TPS_TRACK_SLOTS - 1)];
+   e->tps_half = tps_half;
+   e->epoch = tps_epoch;
+   e->value = val;
+}
+
+static bool
+agx_is_static_scalar_stack_op(const agx_instr *I, bool *is_store,
+                              uint32_t *tps_half_out, unsigned *count_out)
+{
+   const bool store = I->op == AGX_OPCODE_STACK_STORE;
+   if (!store && I->op != AGX_OPCODE_STACK_LOAD)
+      return false;
+   if (I->nr_dests != (store ? 0 : 1) || I->nr_srcs != (store ? 2 : 1) ||
+       I->memory_is_packed || I->mask != 1)
+      return false;
+
+   unsigned count;
+   if (I->format == AGX_FORMAT_I16)
+      count = 1;
+   else if (I->format == AGX_FORMAT_I32)
+      count = 2;
+   else
+      return false;
+
+   const agx_index data = store ? I->src[0] : I->dest[0];
+   const agx_index off = I->src[store ? 1 : 0];
+   if (data.type != AGX_INDEX_REGISTER || data.memory || data.abs || data.neg ||
+       data.size != (count == 2 ? AGX_SIZE_32 : AGX_SIZE_16) ||
+       agx_channels(data) != 1 || (count == 2 && (data.value & 1)) ||
+       data.value + count > AGX_NUM_REGS)
+      return false;
+
+   if (off.type != AGX_INDEX_IMMEDIATE || off.memory || off.neg ||
+       (off.value & (count == 2 ? 3u : 1u)))
+      return false;
+
+   *is_store = store;
+   *tps_half_out = off.value >> 1;
+   *count_out = count;
+   return true;
+}
+
+static bool
+agx_op_preserves_tps(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+   case AGX_OPCODE_LD_TILE:
+   case AGX_OPCODE_ST_TILE:
+   case AGX_OPCODE_ST_VARY:
+   case AGX_OPCODE_ST_VARY_MUL_AGX3:
+   case AGX_OPCODE_ST_VARY_FMA_AGX3:
+   case AGX_OPCODE_ITER:
+   case AGX_OPCODE_ITERPROJ:
+   case AGX_OPCODE_LDCF:
+   case AGX_OPCODE_GET_SR:
+   case AGX_OPCODE_GET_SR_COVERAGE:
+   case AGX_OPCODE_GET_SR_BARRIER:
+   case AGX_OPCODE_WAIT:
+   case AGX_OPCODE_WAIT_PIX:
+   case AGX_OPCODE_UNIT_TEST:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Evaluate a 4-bit LUT2 truth table on two 16-bit immediate values. */
+static uint16_t
+agx_eval_bitop16(uint8_t tt, uint16_t a, uint16_t b)
+{
+   uint16_t out = 0;
+   if (tt & 0x1u)
+      out |= (uint16_t)(~a & ~b);
+   if (tt & 0x2u)
+      out |= (uint16_t)(a & ~b);
+   if (tt & 0x4u)
+      out |= (uint16_t)(~a & b);
+   if (tt & 0x8u)
+      out |= (uint16_t)(a & b);
+   return out;
+}
+
+/* Reduce one 16-bit half of a BITOP with truth table `tt` and tracked value
+ * tokens `v0` (a) and `v1` (b). Returns 0 when the result cannot be represented
+ * as a known immediate or an existing value token.
+ */
+static uint32_t
+agx_eval_bitop_half(uint8_t tt, uint32_t v0, uint32_t v1)
+{
+   tt &= 0xfu;
+   if (tt == 0x0u)
+      return AGX_VAL_IMM_TAG | 0u;
+   if (tt == 0xfu)
+      return AGX_VAL_IMM_TAG | 0xffffu;
+   if (tt == UTIL_LUT2(a))
+      return v0;
+   if (tt == UTIL_LUT2(b))
+      return v1;
+
+   const bool imm0 = (v0 & AGX_VAL_IMM_TAG) != 0;
+   const bool imm1 = (v1 & AGX_VAL_IMM_TAG) != 0;
+   if (tt == UTIL_LUT2(~a))
+      return imm0 ? (AGX_VAL_IMM_TAG | (uint16_t)(~v0 & 0xffffu)) : 0;
+   if (tt == UTIL_LUT2(~b))
+      return imm1 ? (AGX_VAL_IMM_TAG | (uint16_t)(~v1 & 0xffffu)) : 0;
+   if (imm0 && imm1) {
+      return AGX_VAL_IMM_TAG |
+             agx_eval_bitop16(tt, (uint16_t)(v0 & 0xffffu),
+                              (uint16_t)(v1 & 0xffffu));
+   }
+
+   if (imm1) {
+      const uint16_t bval = (uint16_t)(v1 & 0xffffu);
+      if (bval == 0u || bval == 0xffffu) {
+         const uint8_t pair = (bval == 0u) ? (tt & 0x3u) : ((tt >> 2) & 0x3u);
+         if (pair == 0x0u)
+            return AGX_VAL_IMM_TAG | 0u;
+         if (pair == 0x3u)
+            return AGX_VAL_IMM_TAG | 0xffffu;
+         if (pair == 0x2u)
+            return v0;
+      }
+   }
+
+   if (imm0) {
+      const uint16_t aval = (uint16_t)(v0 & 0xffffu);
+      if (aval == 0u || aval == 0xffffu) {
+         const uint8_t b0 = (aval == 0u) ? (tt & 0x1u) : ((tt >> 1) & 0x1u);
+         const uint8_t b1 =
+            (aval == 0u) ? ((tt >> 2) & 0x1u) : ((tt >> 3) & 0x1u);
+         if (!b0 && !b1)
+            return AGX_VAL_IMM_TAG | 0u;
+         if (b0 && b1)
+            return AGX_VAL_IMM_TAG | 0xffffu;
+         if (!b0 && b1)
+            return v1;
+      }
+   }
+
+   if (v0 != 0 && v0 == v1) {
+      const uint8_t b0 = tt & 0x1u;
+      const uint8_t b1 = (tt >> 3) & 0x1u;
+      if (!b0 && !b1)
+         return AGX_VAL_IMM_TAG | 0u;
+      if (b0 && b1)
+         return AGX_VAL_IMM_TAG | 0xffffu;
+      if (!b0 && b1)
+         return v0;
+   }
+
+   return 0;
+}
+
+static bool
+agx_resolve_plain_src(const agx_index src, enum agx_size dst_size,
+                      unsigned count, uint32_t *serial, uint32_t epoch,
+                      uint32_t reg_epoch[AGX_NUM_REGS],
+                      uint32_t value[AGX_NUM_REGS], uint32_t out[4])
+{
+   if (src.memory || src.abs || src.neg || count == 0 || count > 4)
+      return false;
+
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      if (count > 2 || src.value > 0xffffu)
+         return false;
+      out[0] = AGX_VAL_IMM_TAG | src.value;
+      if (count == 2)
+         out[1] = AGX_VAL_IMM_TAG | 0u;
+      return true;
+   }
+
+   if (src.size != dst_size || agx_index_size_16(src) != count)
+      return false;
+
+   if (src.type == AGX_INDEX_REGISTER && src.value + count <= AGX_NUM_REGS) {
+      for (unsigned c = 0; c < count; ++c) {
+         unsigned sr = src.value + c;
+         if (reg_epoch[sr] != epoch || !value[sr]) {
+            value[sr] = ++(*serial);
+            reg_epoch[sr] = epoch;
+         }
+         out[c] = value[sr];
+      }
+      return true;
+   }
+
+   if (src.type == AGX_INDEX_UNIFORM && src.value + count <= 512) {
+      for (unsigned c = 0; c < count; ++c)
+         out[c] = AGX_VAL_UNI_TAG | (src.value + c);
+      return true;
+   }
+
+   return false;
+}
+
+/* Remove bit-identical physical overwrites and forward/eliminate redundant
+ * block-local static TPS spill/fill accesses after allocation. The cache pass
+ * below recomputes all post-RA liveness and use hints. */
+static void
+agx_remove_redundant_physical_copies(agx_context *ctx)
+{
+   if (ctx->is_preamble)
       return;
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        ctx->stage != MESA_SHADER_FRAGMENT)
       return;
 
+   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   /* AGX2 inserts scoreboard waits (agx_insert_waits) before this pass, so
+    * forwarding an in-flight async STACK_LOAD into a synchronous register copy
+    * would read its destination before the matching WAIT. On AGX3, waits are
+    * computed later during agx3_pack_binary(). */
+   const bool track_tps = agx_isa_is_agx3(ctx->key->dev.encoding);
    uint32_t serial = 0;
    uint32_t epoch = 1;
+   uint32_t tps_epoch = 1;
    uint32_t reg_epoch[AGX_NUM_REGS] = {0};
    uint32_t value[AGX_NUM_REGS];
+   struct agx_tps_slot tps_slots[AGX_TPS_TRACK_SLOTS];
+   bool tps_inited = false;
+
    agx_foreach_block(ctx, block) {
-      if (++epoch == 0) {
-         memset(reg_epoch, 0, sizeof(reg_epoch));
-         epoch = 1;
-      }
+      agx_reset_reg_epoch(&epoch, reg_epoch);
+      agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited);
+
       agx_foreach_instr_in_block_safe(block, I) {
+         if (serial >= AGX_VAL_SERIAL_MAX) {
+            agx_reset_reg_epoch(&epoch, reg_epoch);
+            agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited);
+            serial = 0;
+         }
+
+         bool stack_is_store = false;
+         uint32_t tps_half = 0;
+         unsigned stack_count = 0;
+         if (track_tps &&
+             agx_is_static_scalar_stack_op(I, &stack_is_store, &tps_half,
+                                           &stack_count)) {
+            if (stack_is_store) {
+               const agx_index src = I->src[0];
+               uint32_t src_val[2];
+               bool redundant = true;
+               for (unsigned c = 0; c < stack_count; ++c) {
+                  unsigned sr = src.value + c;
+                  if (reg_epoch[sr] != epoch || !value[sr]) {
+                     value[sr] = ++serial;
+                     reg_epoch[sr] = epoch;
+                  }
+                  src_val[c] = value[sr];
+                  if (agx_tps_lookup(tps_slots, tps_inited, tps_epoch,
+                                     tps_half + c) != src_val[c])
+                     redundant = false;
+               }
+               if (redundant) {
+                  agx_remove_instruction(I);
+                  continue;
+               }
+               for (unsigned c = 0; c < stack_count; ++c) {
+                  agx_tps_store(tps_slots, &tps_inited, tps_epoch, tps_half + c,
+                                src_val[c]);
+               }
+               continue;
+            }
+
+            /* Static scalar STACK_LOAD. */
+            const agx_index dst = I->dest[0];
+            uint32_t tps_val[2];
+            bool all_known = true;
+            for (unsigned c = 0; c < stack_count; ++c) {
+               tps_val[c] = agx_tps_lookup(tps_slots, tps_inited, tps_epoch,
+                                           tps_half + c);
+               if (!tps_val[c])
+                  all_known = false;
+            }
+
+            const bool tex_staged = I->agx3_tex_coord_stage ||
+                                    I->agx3_tex_coord_component ||
+                                    I->agx3_tex_coord_start;
+            if (all_known && !tex_staged) {
+               /* 1. Redundant self-load: destination already holds this value. */
+               bool same_dst = true;
+               for (unsigned c = 0; c < stack_count; ++c) {
+                  unsigned dr = dst.value + c;
+                  if (reg_epoch[dr] != epoch || value[dr] != tps_val[c]) {
+                     same_dst = false;
+                     break;
+                  }
+               }
+               if (same_dst) {
+                  agx_remove_instruction(I);
+                  continue;
+               }
+
+               /* 2. Forward known immediate stored to TPS -> MOV_IMM. */
+               bool all_imm = true;
+               for (unsigned c = 0; c < stack_count; ++c) {
+                  if (!(tps_val[c] & AGX_VAL_IMM_TAG))
+                     all_imm = false;
+               }
+               if (all_imm) {
+                  uint64_t imm = tps_val[0] & 0xffffu;
+                  if (stack_count == 2)
+                     imm |= (uint64_t)(tps_val[1] & 0xffffu) << 16;
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_mov_imm_to(&b, agx_register(dst.value, dst.size), imm);
+                  agx_remove_instruction(I);
+                  for (unsigned c = 0; c < stack_count; ++c) {
+                     unsigned dr = dst.value + c;
+                     value[dr] = tps_val[c];
+                     reg_epoch[dr] = epoch;
+                  }
+                  continue;
+               }
+
+               /* 3. Forward contiguous uniform stored to TPS -> uniform copy. */
+               if (!is_g18g && (tps_val[0] & AGX_VAL_UNI_TAG)) {
+                  const uint32_t u = tps_val[0] & ~AGX_VAL_UNI_TAG;
+                  const bool uni_ok =
+                     stack_count == 1
+                        ? (u < 512)
+                        : ((u & 1) == 0 && u + 2 <= 512 &&
+                           tps_val[1] == (AGX_VAL_UNI_TAG | (u + 1)));
+                  if (uni_ok) {
+                     agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                     agx_bitop_to(&b, agx_register(dst.value, dst.size),
+                                  agx_uniform(u, dst.size), agx_zero(),
+                                  UTIL_LUT2(a));
+                     agx_remove_instruction(I);
+                     for (unsigned c = 0; c < stack_count; ++c) {
+                        unsigned dr = dst.value + c;
+                        value[dr] = tps_val[c];
+                        reg_epoch[dr] = epoch;
+                     }
+                     continue;
+                  }
+               }
+
+               /* 4. Forward from another live physical register -> reg copy. */
+               if (!is_g18g || stack_count == 2) {
+                  unsigned match_sr = AGX_NUM_REGS;
+                  for (unsigned sr = 0; sr + stack_count <= AGX_NUM_REGS;
+                       sr += stack_count) {
+                     bool match = true;
+                     for (unsigned c = 0; c < stack_count; ++c) {
+                        if (reg_epoch[sr + c] != epoch ||
+                            value[sr + c] != tps_val[c]) {
+                           match = false;
+                           break;
+                        }
+                     }
+                     if (match) {
+                        match_sr = sr;
+                        break;
+                     }
+                  }
+                  if (match_sr < AGX_NUM_REGS) {
+                     agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                     agx_bitop_to(&b, agx_register(dst.value, dst.size),
+                                  agx_register(match_sr, dst.size), agx_zero(),
+                                  UTIL_LUT2(a));
+                     agx_remove_instruction(I);
+                     for (unsigned c = 0; c < stack_count; ++c) {
+                        unsigned dr = dst.value + c;
+                        value[dr] = tps_val[c];
+                        reg_epoch[dr] = epoch;
+                     }
+                     continue;
+                  }
+               }
+            }
+
+            /* Surviving STACK_LOAD: bind destination and TPS half-slots. */
+            for (unsigned c = 0; c < stack_count; ++c) {
+               uint32_t v = tps_val[c];
+               if (!v) {
+                  v = ++serial;
+                  agx_tps_store(tps_slots, &tps_inited, tps_epoch, tps_half + c,
+                                v);
+               }
+               unsigned dr = dst.value + c;
+               value[dr] = v;
+               reg_epoch[dr] = epoch;
+            }
+            continue;
+         }
+
+         /* Non-TPS device/local stores do not touch GPRs or TPS. */
+         if (track_tps &&
+             (I->op == AGX_OPCODE_DEVICE_STORE ||
+              I->op == AGX_OPCODE_LOCAL_STORE)) {
+            continue;
+         }
+
+         /* Non-TPS device/local loads write only their explicit destination
+          * register and never alias TPS. */
+         if (track_tps &&
+             (I->op == AGX_OPCODE_DEVICE_LOAD ||
+              I->op == AGX_OPCODE_LOCAL_LOAD)) {
+            agx_foreach_dest(I, d) {
+               const agx_index dest = I->dest[d];
+               const unsigned n = agx_index_size_16(dest);
+               if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
+                   dest.value + n > AGX_NUM_REGS) {
+                  agx_reset_reg_epoch(&epoch, reg_epoch);
+                  break;
+               }
+               for (unsigned c = 0; c < n; ++c) {
+                  unsigned r = dest.value + c;
+                  value[r] = ++serial;
+                  reg_epoch[r] = epoch;
+               }
+            }
+            continue;
+         }
+
          const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
          /* Texture and image instructions can clobber undeclared physical
           * scratch GPRs during packing (for example AGX3B cube CEM scratch in
@@ -48,67 +503,103 @@ agx3_remove_redundant_physical_copies(agx_context *ctx)
              I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
              I->op == AGX_OPCODE_TEXTURE_LOAD ||
              I->op == AGX_OPCODE_IMAGE_LOAD) {
-            if (++epoch == 0) {
-               memset(reg_epoch, 0, sizeof(reg_epoch));
-               epoch = 1;
-            }
+            agx_reset_reg_epoch(&epoch, reg_epoch);
+            if (!agx_op_preserves_tps(I->op))
+               agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited);
             continue;
          }
 
          uint32_t copied[4] = {0}, old_value[4] = {0};
-         bool copy = false;
+         bool tracked = false;
          const agx_index dst = I->nr_dests == 1 ? I->dest[0] : agx_null();
          const unsigned count = agx_is_null(dst) ? 0 : agx_index_size_16(dst);
          const bool plain_dst = dst.type == AGX_INDEX_REGISTER && !dst.memory &&
             !dst.abs && !dst.neg && !I->saturate && !I->shift &&
             !I->invert_cond && !I->memory_is_packed &&
             count >= 1 && count <= 4 && dst.value + count <= AGX_NUM_REGS;
-         if (plain_dst) {
+         const bool tex_staged = I->agx3_tex_coord_stage ||
+                                 I->agx3_tex_coord_component ||
+                                 I->agx3_tex_coord_start;
+
+         if (plain_dst && I->op == AGX_OPCODE_MOV_IMM && count <= 2) {
+            for (unsigned c = 0; c < count; ++c)
+               copied[c] = AGX_VAL_IMM_TAG |
+                           ((I->imm >> (16 * c)) & 0xffff);
+            tracked = true;
+         } else if (plain_dst && I->op == AGX_OPCODE_BITOP && I->nr_srcs == 2) {
+            const uint8_t tt = I->truth_table & 0xfu;
+            const bool uses_a = (tt & 0x5u) != ((tt >> 1) & 0x5u);
+            const bool uses_b = (tt & 0x3u) != ((tt >> 2) & 0x3u);
+            uint32_t v0[4] = {0}, v1[4] = {0};
+            if (uses_a) {
+               agx_resolve_plain_src(I->src[0], dst.size, count, &serial, epoch,
+                                     reg_epoch, value, v0);
+            }
+            if (uses_b) {
+               agx_resolve_plain_src(I->src[1], dst.size, count, &serial, epoch,
+                                     reg_epoch, value, v1);
+            }
+            for (unsigned c = 0; c < count; ++c) {
+               copied[c] = agx_eval_bitop_half(tt, v0[c], v1[c]);
+               tracked |= (copied[c] != 0);
+            }
+         } else if (plain_dst && I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 &&
+                    count <= 2) {
+            uint32_t v0[4] = {0}, v1[4] = {0};
+            const bool ok0 = agx_resolve_plain_src(
+               I->src[0], dst.size, count, &serial, epoch, reg_epoch, value, v0);
+            const bool ok1 = agx_resolve_plain_src(
+               I->src[1], dst.size, count, &serial, epoch, reg_epoch, value, v1);
+            if (ok0 && ok1) {
+               bool zero0 = true, zero1 = true, imm_both = true;
+               for (unsigned c = 0; c < count; ++c) {
+                  zero0 &= (v0[c] == (AGX_VAL_IMM_TAG | 0u));
+                  zero1 &= (v1[c] == (AGX_VAL_IMM_TAG | 0u));
+                  imm_both &= ((v0[c] & AGX_VAL_IMM_TAG) != 0) &&
+                              ((v1[c] & AGX_VAL_IMM_TAG) != 0);
+               }
+               if (zero1) {
+                  for (unsigned c = 0; c < count; ++c)
+                     copied[c] = v0[c];
+                  tracked = true;
+               } else if (zero0) {
+                  for (unsigned c = 0; c < count; ++c)
+                     copied[c] = v1[c];
+                  tracked = true;
+               } else if (imm_both) {
+                  if (count == 1) {
+                     uint16_t sum = (uint16_t)((v0[0] & 0xffffu) +
+                                               (v1[0] & 0xffffu));
+                     copied[0] = AGX_VAL_IMM_TAG | sum;
+                  } else {
+                     uint32_t a =
+                        (v0[0] & 0xffffu) | ((v0[1] & 0xffffu) << 16);
+                     uint32_t b =
+                        (v1[0] & 0xffffu) | ((v1[1] & 0xffffu) << 16);
+                     uint32_t sum = a + b;
+                     copied[0] = AGX_VAL_IMM_TAG | (sum & 0xffffu);
+                     copied[1] = AGX_VAL_IMM_TAG | ((sum >> 16) & 0xffffu);
+                  }
+                  tracked = true;
+               }
+            }
+         }
+
+         if (tracked) {
             for (unsigned c = 0; c < count; ++c) {
                unsigned r = dst.value + c;
                old_value[c] = reg_epoch[r] == epoch ? value[r] : 0;
             }
-         }
-         if (plain_dst && I->op == AGX_OPCODE_MOV_IMM && count <= 2) {
+            bool redundant = !tex_staged;
             for (unsigned c = 0; c < count; ++c)
-               copied[c] = UINT32_C(0x80000000) |
-                           ((I->imm >> (16 * c)) & 0xffff);
-            copy = true;
-         } else if (plain_dst && I->op == AGX_OPCODE_BITOP &&
-                    I->truth_table == UTIL_LUT2(a) && I->nr_srcs == 2) {
-            const agx_index src = I->src[0];
-            if (!src.memory && !src.abs && !src.neg && src.size == dst.size &&
-                agx_index_size_16(src) == count) {
-               if (src.type == AGX_INDEX_REGISTER &&
-                   src.value + count <= AGX_NUM_REGS) {
-                  for (unsigned c = 0; c < count; ++c) {
-                     unsigned sr = src.value + c;
-                     if (reg_epoch[sr] != epoch || !value[sr]) {
-                        value[sr] = ++serial;
-                        reg_epoch[sr] = epoch;
-                     }
-                     copied[c] = value[sr];
-                  }
-                  copy = true;
-               } else if (src.type == AGX_INDEX_UNIFORM &&
-                          src.value + count <= 512) {
-                  for (unsigned c = 0; c < count; ++c)
-                     copied[c] = UINT32_C(0x40000000) | (src.value + c);
-                  copy = true;
-               }
-            }
-         }
-         if (copy) {
-            bool redundant = true;
-            for (unsigned c = 0; c < count; ++c)
-               redundant &= old_value[c] == copied[c];
+               redundant &= (copied[c] != 0 && old_value[c] == copied[c]);
             if (redundant) {
                agx_remove_instruction(I);
                continue;
             }
             for (unsigned c = 0; c < count; ++c) {
                unsigned r = dst.value + c;
-               value[r] = copied[c];
+               value[r] = copied[c] ? copied[c] : ++serial;
                reg_epoch[r] = epoch;
             }
          } else {
@@ -117,10 +608,7 @@ agx3_remove_redundant_physical_copies(agx_context *ctx)
                const unsigned n = agx_index_size_16(dest);
                if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
                    dest.value + n > AGX_NUM_REGS) {
-                  if (++epoch == 0) {
-                     memset(reg_epoch, 0, sizeof(reg_epoch));
-                     epoch = 1;
-                  }
+                  agx_reset_reg_epoch(&epoch, reg_epoch);
                   break;
                }
                for (unsigned c = 0; c < n; ++c) {
@@ -1106,11 +1594,12 @@ agx_compute_register_cache(agx_context *ctx)
 
       /* Live-set at each point in the program */
       BITSET_DECLARE(live, AGX_NUM_REGS);
-      memcpy(live, block->reg_live_out, sizeof(live));
       if (physical) {
          memcpy(live,
                 phys.live_out + (size_t)phys.pos[block->index] * phys.words,
                 sizeof(live));
+      } else {
+         memcpy(live, block->reg_live_out, sizeof(live));
       }
 
       /* Set of registers read "soon" by an ALU instruction. These are
@@ -1123,7 +1612,9 @@ agx_compute_register_cache(agx_context *ctx)
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
       const uint32_t agx3b_cache_window = 16;
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
-      uint32_t next_alu_read[AGX_NUM_REGS] = {0};
+      uint32_t next_alu_read[AGX_NUM_REGS];
+      if (bound_agx3b_cache)
+         memset(next_alu_read, 0, sizeof(next_alu_read));
       uint32_t alu_pos = 1;
 
       agx_foreach_instr_in_block_rev(block, I) {
@@ -1249,9 +1740,6 @@ agx_compute_register_cache(agx_context *ctx)
     * reads are at the top of the loop, across the back edge. Cache a loop
     * compare's register source when the loop header reads it with an ALU
     * instruction before writing it, unless this read is its last use. */
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
-      return;
-
    agx_foreach_block(ctx, block) {
       agx_block *header = NULL;
       agx_foreach_successor(block, succ) {
@@ -1306,6 +1794,6 @@ agx_compute_register_cache(agx_context *ctx)
 void
 agx_opt_register_cache(agx_context *ctx)
 {
-   agx3_remove_redundant_physical_copies(ctx);
+   agx_remove_redundant_physical_copies(ctx);
    agx_compute_register_cache(ctx);
 }

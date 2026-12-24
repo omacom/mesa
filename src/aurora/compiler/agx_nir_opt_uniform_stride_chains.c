@@ -13,8 +13,10 @@ struct stride_chain {
    nir_scalar base;
    nir_scalar stride;
    unsigned step;
+   unsigned len;
    unsigned root;
-   unsigned max_step;
+   unsigned max_len;
+   bool is_sub;
 };
 
 struct hoist_ctx {
@@ -227,36 +229,146 @@ mark_hoistable_cf_list(struct hoist_ctx *ctx, struct exec_list *list)
    }
 }
 
-/* Flatten serial uniform-stride 32-bit addition chains in one block:
+static bool
+is_candidate_stride_op(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.num_components != 1)
+      return false;
+   if (alu->op != nir_op_iadd && alu->op != nir_op_isub)
+      return false;
+   return alu->def.bit_size == 16 || alu->def.bit_size == 32 ||
+          alu->def.bit_size == 64;
+}
+
+static bool
+block_has_enough_stride_ops(nir_block *block)
+{
+   unsigned count = 0;
+   nir_foreach_instr(instr, block) {
+      if (is_candidate_stride_op(instr) && ++count >= 2)
+         return true;
+   }
+   return false;
+}
+
+static bool
+impl_has_candidate_block(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      if (block_has_enough_stride_ops(block))
+         return true;
+   }
+   return false;
+}
+
+static bool
+match_scaled_stride(nir_scalar sc, nir_scalar stride, unsigned bit_size,
+                    unsigned *k_out)
+{
+   sc = nir_scalar_chase_movs(sc);
+   if (!nir_scalar_is_alu(sc) || sc.def->bit_size != bit_size)
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(sc);
+   if (op == nir_op_ishl) {
+      nir_scalar v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, 0));
+      nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, 1));
+      if (!nir_scalar_equal(v, stride) || !nir_scalar_is_const(sh))
+         return false;
+      unsigned shift = nir_scalar_as_uint(sh) & (bit_size - 1);
+      if (shift < 1 || shift > 3)
+         return false;
+      *k_out = 1u << shift;
+      return true;
+   }
+
+   if (op == nir_op_imul) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, 0));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, 1));
+      for (unsigned side = 0; side < 2; ++side) {
+         nir_scalar v = side ? b : a;
+         nir_scalar c = side ? a : b;
+         if (!nir_scalar_equal(v, stride) || !nir_scalar_is_const(c))
+            continue;
+         uint64_t k = nir_scalar_as_uint(c) & BITFIELD64_MASK(bit_size);
+         if (k >= 2 && k <= 8) {
+            *k_out = (unsigned)k;
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+match_base_scaled_stride(nir_scalar p, nir_scalar stride, bool is_sub,
+                         unsigned bit_size, nir_scalar *base_out,
+                         unsigned *k_out)
+{
+   p = nir_scalar_chase_movs(p);
+   if (!nir_scalar_is_alu(p) || p.def->bit_size != bit_size ||
+       p.def->num_components != 1)
+      return false;
+   nir_alu_instr *alu = nir_scalar_as_alu(p);
+   if (alu->op != (is_sub ? nir_op_isub : nir_op_iadd))
+      return false;
+
+   const unsigned m_start = is_sub ? 1 : 0;
+   for (unsigned m = m_start; m < 2; ++m) {
+      if (nir_src_is_divergent(&alu->src[m].src) ||
+          !nir_src_is_divergent(&alu->src[1 - m].src))
+         continue;
+      nir_scalar sc = nir_scalar_chase_alu_src(p, m);
+      unsigned k = 0;
+      if (match_scaled_stride(sc, stride, bit_size, &k)) {
+         *base_out = nir_scalar_chase_alu_src(p, 1 - m);
+         *k_out = k;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Flatten serial uniform-stride 16-, 32-, and 64-bit addition/subtraction
+ * chains in one block:
  *
- *    v1 = base + s; v2 = v1 + s; ...; vk = v_{k-1} + s
+ *    v1 = base +/- s; v2 = v1 +/- s; ...; vk = v_{k-1} +/- s
  *
- * becomes base + (2 * s), ..., base + (k * s) when s is non-constant,
- * preamble-hoistable, and k >= 3. Both forms are exact 32-bit modular sums;
+ * becomes base +/- (2 * s), ..., base +/- (k * s) when s is non-constant,
+ * preamble-hoistable, and the chain has length >= 3 (including chains seeded
+ * from `base +/- (k * s)`). Both forms are exact modular integer sums;
  * requiring s to be preamble-hoistable ensures the uniform multiples j * s
  * move into the preamble instead of adding main-shader multiplies, leaving
- * every strided address to compute independently in one add. */
+ * every strided address to compute independently in one add/sub. */
 static bool
 opt_block_add_chains(nir_builder *b, nir_block *block,
                      const BITSET_WORD *can_move,
                      struct util_dynarray *chains)
 {
+   if (!block_has_enough_stride_ops(block))
+      return false;
+
    util_dynarray_clear(chains);
    nir_foreach_instr(instr, block) {
-      if (instr->type != nir_instr_type_alu)
+      if (!is_candidate_stride_op(instr))
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
-          alu->def.num_components != 1)
-         continue;
+      const unsigned bit_size = alu->def.bit_size;
+      const bool is_sub = (alu->op == nir_op_isub);
+      const unsigned step_cap = (bit_size == 64) ? 8u : 16u;
 
       const unsigned n =
          util_dynarray_num_elements(chains, struct stride_chain);
-      if (n >= 64)
+      if (n >= 128)
          break;
 
       nir_scalar def = nir_get_scalar(&alu->def, 0);
-      for (unsigned m = 0; m < 2; ++m) {
+      const unsigned m_start = is_sub ? 1 : 0;
+      for (unsigned m = m_start; m < 2; ++m) {
          if (nir_src_is_divergent(&alu->src[m].src) ||
              !nir_src_is_divergent(&alu->src[1 - m].src))
             continue;
@@ -268,7 +380,8 @@ opt_block_add_chains(nir_builder *b, nir_block *block,
          struct stride_chain *arr = chains->data;
          int prev = -1;
          for (unsigned i = n; i-- > 0;) {
-            if (nir_scalar_equal(p, nir_get_scalar(&arr[i].add->def, 0)) &&
+            if (arr[i].is_sub == is_sub &&
+                nir_scalar_equal(p, nir_get_scalar(&arr[i].add->def, 0)) &&
                 nir_scalar_equal(s, arr[i].stride)) {
                prev = (int)i;
                break;
@@ -276,22 +389,42 @@ opt_block_add_chains(nir_builder *b, nir_block *block,
          }
 
          struct stride_chain entry;
-         if (prev >= 0 && arr[prev].step < 16) {
+         if (prev >= 0 && arr[prev].step < step_cap) {
             entry.add = alu;
             entry.base = arr[prev].base;
             entry.stride = s;
             entry.step = arr[prev].step + 1;
+            entry.len = arr[prev].len + 1;
             entry.root = arr[prev].root;
-            entry.max_step = entry.step;
-            if (entry.step > arr[entry.root].max_step)
-               arr[entry.root].max_step = entry.step;
+            entry.max_len = entry.len;
+            entry.is_sub = is_sub;
+            if (entry.len > arr[entry.root].max_len)
+               arr[entry.root].max_len = entry.len;
          } else {
-            entry.add = alu;
-            entry.base = p;
-            entry.stride = s;
-            entry.step = 1;
-            entry.root = n;
-            entry.max_step = 1;
+            nir_scalar seed_base = p;
+            unsigned seed_k = 0;
+            if (prev < 0 &&
+                match_base_scaled_stride(p, s, is_sub, bit_size, &seed_base,
+                                         &seed_k) &&
+                seed_k + 1 <= step_cap) {
+               entry.add = alu;
+               entry.base = seed_base;
+               entry.stride = s;
+               entry.step = seed_k + 1;
+               entry.len = 2;
+               entry.root = n;
+               entry.max_len = 2;
+               entry.is_sub = is_sub;
+            } else {
+               entry.add = alu;
+               entry.base = p;
+               entry.stride = s;
+               entry.step = 1;
+               entry.len = 1;
+               entry.root = n;
+               entry.max_len = 1;
+               entry.is_sub = is_sub;
+            }
          }
          util_dynarray_append(chains, entry);
          break;
@@ -302,7 +435,7 @@ opt_block_add_chains(nir_builder *b, nir_block *block,
    struct stride_chain *arr = chains->data;
    bool progress = false;
    for (unsigned i = 0; i < n; ++i) {
-      if (arr[i].step < 2 || arr[arr[i].root].max_step < 3)
+      if (arr[i].step < 2 || arr[arr[i].root].max_len < 3)
          continue;
       b->cursor = nir_before_instr(&arr[i].add->instr);
       /* Read the base from the root: a chain that starts where a capped
@@ -312,7 +445,8 @@ opt_block_add_chains(nir_builder *b, nir_block *block,
       nir_def *stride = nir_mov_scalar(b, arr[i].stride);
       nir_def *offset = nir_imul_imm(b, stride, arr[i].step);
       nir_def *old = &arr[i].add->def;
-      nir_def *repl = nir_iadd(b, base, offset);
+      nir_def *repl = arr[i].is_sub ? nir_isub(b, base, offset)
+                                    : nir_iadd(b, base, offset);
       nir_def_replace(old, repl);
       for (unsigned j = i + 1; j < n; ++j) {
          if (arr[j].root == j && arr[j].base.def == old)
@@ -326,11 +460,34 @@ opt_block_add_chains(nir_builder *b, nir_block *block,
 bool
 agx_nir_opt_uniform_stride_chains(nir_shader *shader, bool no_textures)
 {
-   nir_divergence_analysis(shader);
+   bool any_cand = false;
+   bool need_divergence = false;
+   nir_foreach_function_impl(impl, shader) {
+      if (impl_has_candidate_block(impl)) {
+         any_cand = true;
+         if (!(impl->valid_metadata & nir_metadata_divergence))
+            need_divergence = true;
+      }
+   }
+
+   if (!any_cand) {
+      nir_foreach_function_impl(impl, shader)
+         nir_no_progress(impl);
+      return false;
+   }
+
+   if (need_divergence)
+      nir_divergence_analysis(shader);
+
    bool any = false;
    struct util_dynarray chains;
    util_dynarray_init(&chains, NULL);
    nir_foreach_function_impl(impl, shader) {
+      if (!impl_has_candidate_block(impl)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_index_ssa_defs(impl);
       BITSET_WORD *can_move =
          calloc(BITSET_WORDS(impl->ssa_alloc), sizeof(BITSET_WORD));

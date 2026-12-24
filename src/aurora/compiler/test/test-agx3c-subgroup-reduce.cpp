@@ -2344,4 +2344,132 @@ TEST(Agx3cSubgroupReduce, SharedElementIndexByteAddressedAtomicAliasesReduction)
    ralloc_free(b.shader);
 }
 
+TEST(Agx3cSubgroupReduce, SinkInvertedSingleLaneSelectAndFastOuts)
+{
+   /* 1. Inverted polarity: bcsel(tid != 0, fallback, expensive_cone) must sink
+    *    the private cone into if (!(tid != 0)) with then=cone, else=fallback. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "single-lane-inverted");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_def *acc = x;
+      for (unsigned i = 0; i < 16; i++)
+         acc = nir_ffma(&b, acc, y, nir_imm_float(&b, (float)(i + 1) * 0.25f));
+
+      nir_def *not0 = nir_ine_imm(&b, tid, 0);
+      nir_def *fallback = nir_imm_float(&b, 0.0f);
+      nir_def *sel = nir_bcsel(&b, not0, fallback, acc);
+      nir_store_global(
+         &b, sel, nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+         .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_sink_single_lane_select(b.shader));
+      nir_validate_shader(b.shader, "sink inverted wg64");
+
+      nir_if *nif = NULL;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+         if (n->type == nir_cf_node_if)
+            nif = nir_cf_node_as_if(n);
+      }
+      ASSERT_NE(nif, nullptr);
+
+      /* Verify branch condition is !(tid != 0) and the cone moved into then. */
+      nir_instr *ci = nir_def_instr(nif->condition.ssa);
+      ASSERT_EQ(ci->type, nir_instr_type_alu);
+      EXPECT_EQ(nir_instr_as_alu(ci)->op, nir_op_inot);
+      EXPECT_EQ(nir_instr_as_alu(ci)->src[0].src.ssa, not0);
+
+      unsigned ffma_in_then = 0;
+      nir_foreach_instr(instr, nir_if_first_then_block(nif)) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_ffma)
+            ffma_in_then++;
+      }
+      EXPECT_EQ(ffma_in_then, 16u);
+
+      /* Verify merge phi maps then -> acc and else -> fallback. */
+      nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+      nir_phi_instr *phi = NULL;
+      nir_foreach_phi(p, merge)
+         phi = p;
+      ASSERT_NE(phi, nullptr);
+      nir_phi_src *ts = nir_phi_get_src_from_block(phi, nir_if_first_then_block(nif));
+      nir_phi_src *es = nir_phi_get_src_from_block(phi, nir_if_first_else_block(nif));
+      ASSERT_NE(ts, nullptr);
+      ASSERT_NE(es, nullptr);
+      EXPECT_EQ(ts->src.ssa, acc);
+      EXPECT_EQ(es->src.ssa, fallback);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative control: bcsel(tid != 0, expensive_cone, fallback) has the
+    *    expensive cone on the ALL-OTHER-LANES arm, so it must NOT sink. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "single-lane-inverted-neg");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_def *acc = x;
+      for (unsigned i = 0; i < 16; i++)
+         acc = nir_ffma(&b, acc, y, nir_imm_float(&b, (float)(i + 1) * 0.25f));
+
+      nir_def *sel =
+         nir_bcsel(&b, nir_ine_imm(&b, tid, 0), acc, nir_imm_float(&b, 0.0f));
+      nir_store_global(
+         &b, sel, nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+         .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_sink_single_lane_select(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Fast-outs: compute shaders without shared-barrier/if or single-lane
+    *    bcsel must skip nir_divergence_analysis() cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "subgroup-reduce-fastouts");
+      b.shader->info.internal = false;
+      b.shader->info.shared_size = 256;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+         .align_mul = 4);
+      nir_store_shared(&b, v, nir_u2u16(&b, tid), .write_mask = 0x1, .align_mul = 4);
+      nir_store_global(&b, nir_iadd_imm(&b, v, 1), addr, .align_mul = 4);
+      nir_validate_shader(b.shader, "before subgroup reduce fastouts");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_single_lane_select(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */

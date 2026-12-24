@@ -1522,3 +1522,191 @@ TEST_F(FlattenLoadsKeeps, RefusesUnreachableIfAfterNoExitLoop)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(FlattenLoadsKeeps, FastOutsSkipDominanceAndDivergenceWhenInapplicable)
+{
+   /* Straight-line shader without ifs, loops, or granule-tagged UBO loads:
+    * all seven entry points must fast-out without computing metadata. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fastout_straight_line");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *v = nir_load_global(&b, 1, 32, base,
+                                   .access = ACCESS_NON_WRITEABLE,
+                                   .align_mul = 4);
+      nir_store_global(&b, nir_iadd_imm(&b, v, 1), base, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before straight-line fastouts");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_flatten_short_circuit_uniform_loads(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_loop_sample_uses(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_hoist_loop_samples(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_hoist_loop_invariant_guard_bits(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_ubo_granule_zero_page(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Simple break-exit loop with ALU only: short-circuit flatten, loop sample
+    * sink/hoist, guard-bit hoist, and UBO granule collapse must all skip
+    * metadata computation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fastout_simple_loop");
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = SLOT_COND);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *c = nir_ige_imm(&b, n, 10);
+      nir_if *nif = nir_push_if(&b, c);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, n, out, .align_mul = 4);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before simple-loop fastouts");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_flatten_short_circuit_uniform_loads(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_loop_sample_uses(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_hoist_loop_samples(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_hoist_loop_invariant_guard_bits(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_ubo_granule_zero_page(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Loop with a texture fetch in its first block (not preceded by an if):
+    * agx_nir_opt_hoist_loop_samples must fast-out without dominance. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "fastout_loop_header_tex");
+      nir_def *coord = nir_imm_vec2(&b, 0.5f, 0.5f);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = SLOT_COND), 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, nir_channel(&b, &tex->def, 0), out, .align_mul = 4);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, nif);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before header-tex hoist fastout");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_hoist_loop_samples(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      /* Sanity check: sink_loop_sample_uses sees the loop texture and still
+       * runs analysis (not over-gated by the fast-out). */
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_loop_sample_uses(b.shader));
+      EXPECT_TRUE(b.impl->valid_metadata & nir_metadata_dominance);
+
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(FlattenLoadsKeeps, LazyLivenessAndTargetedFastOuts)
+{
+   /* A single divergent guarded load (< 4 burst) must not compute live_defs,
+    * and its 32-bit PHI must let short-circuit flattening fast-out cleanly. */
+   {
+      nir_shader *s = make_guarded_load(ARM_THEN, index_times_4, {}, false);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+
+      impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_flatten_short_circuit_uniform_loads(s));
+      EXPECT_EQ(impl->valid_metadata, nir_metadata_none);
+
+      impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(s, 64, 4));
+      EXPECT_TRUE(impl->valid_metadata & nir_metadata_dominance);
+      EXPECT_TRUE(impl->valid_metadata & nir_metadata_divergence);
+      EXPECT_FALSE(impl->valid_metadata & nir_metadata_live_defs);
+      EXPECT_EQ(count_ifs(s), 1u);
+
+      ralloc_free(s);
+   }
+
+   /* A pure store_shared diamond without redirectable loads sinks the store
+    * using dominance only, skipping divergence and live_defs entirely. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "store_shared_only_diamond");
+      b.shader->info.shared_size = 256;
+      nir_def *cond =
+         nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, SLOT_COND), 0);
+      nir_def *addr = agx_test_load_preamble(&b, 1, 32, SLOT_I);
+      nir_def *v0 = agx_test_load_preamble(&b, 1, 32, SLOT_J);
+      nir_def *v1 = nir_iadd_imm(&b, v0, 7);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_store_shared(&b, v0, addr, .base = 0, .write_mask = 1,
+                       .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_store_shared(&b, v1, addr, .base = 0, .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      nir_validate_shader(b.shader, "before store_shared_only_diamond");
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_TRUE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_TRUE(b.impl->valid_metadata & nir_metadata_dominance);
+      EXPECT_FALSE(b.impl->valid_metadata & nir_metadata_divergence);
+      EXPECT_FALSE(b.impl->valid_metadata & nir_metadata_live_defs);
+      nir_validate_shader(b.shader, "after store_shared_only_diamond");
+
+      ralloc_free(b.shader);
+   }
+}

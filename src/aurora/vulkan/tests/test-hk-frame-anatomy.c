@@ -39,9 +39,62 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
       }                                                                        \
    } while (0)
 
+static int
+test_shader_hash(void)
+{
+   const uint32_t binary[] = {5, 0xabc, 17};
+   const uint32_t replacement[] = {5, 0xabc, 18};
+   struct hk_shader shader = {.code_ptr = binary, .code_size = sizeof(binary)};
+   struct hk_cs cs = {.type = HK_CS_CDM};
+   hk_shader_init_anatomy_hash(&shader, binary, false);
+   CHECK(!shader.anatomy_hash_valid && !shader.anatomy_hash);
+   hk_frame_anatomy_note_fs(&cs, &shader);
+
+   /* The uncached device-init path and the cached path emit identical records. */
+   char original[512], cached[512], expected[32];
+   hk_frame_anatomy_format_compute(original, sizeof(original), NULL, 1, 0, 0,
+                                   &cs, false, 0);
+   const uint32_t hash = _mesa_hash_data(binary, sizeof(binary));
+   snprintf(expected, sizeof(expected), " cs=%08x:d1:", hash);
+   CHECK(strstr(original, expected));
+   hk_shader_init_anatomy_hash(&shader, binary, true);
+   CHECK(shader.anatomy_hash_valid && shader.anatomy_hash == hash);
+
+   /* A sampled submit must not need to read the uploaded code again. */
+   shader.code_ptr = NULL;
+   hk_frame_anatomy_format_compute(cached, sizeof(cached), NULL, 1, 0, 0,
+                                   &cs, false, 0);
+   CHECK(!strcmp(cached, original));
+
+   /* Zero is a valid hash. */
+   shader.anatomy_hash = 0;
+   hk_frame_anatomy_format_compute(cached, sizeof(cached), NULL, 1, 0, 0,
+                                   &cs, false, 0);
+   CHECK(strstr(cached, " cs=00000000:d1:"));
+
+   /* A copied shader with a different program must use the new binary. */
+   struct hk_shader layout = shader;
+   layout.code_ptr = replacement;
+   hk_shader_init_anatomy_hash(&layout, replacement, true);
+   CHECK(layout.anatomy_hash_valid);
+   CHECK(layout.anatomy_hash == _mesa_hash_data(replacement, sizeof(replacement)));
+   hk_shader_init_anatomy_hash(&layout, NULL, true);
+   CHECK(!layout.anatomy_hash_valid);
+
+   shader.code_size = 0;
+   hk_shader_init_anatomy_hash(&shader, NULL, true);
+   CHECK(!shader.anatomy_hash_valid);
+   hk_frame_anatomy_format_compute(cached, sizeof(cached), NULL, 1, 0, 0,
+                                   &cs, false, 0);
+   CHECK(strstr(cached, " cs=00000000:d1:"));
+   return 0;
+}
+
 int
 main(void)
 {
+   CHECK(test_shader_hash() == 0);
+
    /* 1. Ordinary compute stream: rq=0 m5_rq=0 and no M5 RT phase tags. */
    struct hk_cs plain = {0};
    plain.stats.cmds = 2;

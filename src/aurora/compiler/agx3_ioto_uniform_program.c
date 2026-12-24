@@ -211,7 +211,10 @@ span_overlaps_workspace(struct agx3_ioto_uniform_program_workspace workspace,
                          sizeof(workspace.relocations[0]), span, span_size) ||
           (workspace.relocations != NULL &&
            spans_overlap(workspace.relocation_count,
-                         sizeof(*workspace.relocation_count), span, span_size));
+                         sizeof(*workspace.relocation_count), span, span_size)) ||
+          (workspace.first_copy_offset != NULL &&
+           spans_overlap(workspace.first_copy_offset,
+                         sizeof(*workspace.first_copy_offset), span, span_size));
 }
 
 static bool
@@ -237,6 +240,9 @@ workspace_overlaps(struct agx3_ioto_uniform_program_workspace workspace)
       workspace.relocation_capacity * sizeof(struct agx_ioto_load_relocation);
    const size_t reloc_count_size =
       workspace.relocations != NULL ? sizeof(*workspace.relocation_count) : 0;
+   const size_t first_copy_size =
+      workspace.first_copy_offset != NULL ? sizeof(*workspace.first_copy_offset)
+                                          : 0;
 
    return spans_overlap(workspace.body, workspace.body_capacity,
                         workspace.loads, loads_size) ||
@@ -267,7 +273,19 @@ workspace_overlaps(struct agx3_ioto_uniform_program_workspace workspace)
           spans_overlap(workspace.relocation_count, reloc_count_size,
                         workspace.cache, cache_size) ||
           spans_overlap(workspace.relocation_count, reloc_count_size,
-                        workspace.relocations, reloc_size);
+                        workspace.relocations, reloc_size) ||
+          spans_overlap(workspace.first_copy_offset, first_copy_size,
+                        workspace.body, workspace.body_capacity) ||
+          spans_overlap(workspace.first_copy_offset, first_copy_size,
+                        workspace.loads, loads_size) ||
+          spans_overlap(workspace.first_copy_offset, first_copy_size,
+                        workspace.sort, sort_size) ||
+          spans_overlap(workspace.first_copy_offset, first_copy_size,
+                        workspace.cache, cache_size) ||
+          spans_overlap(workspace.first_copy_offset, first_copy_size,
+                        workspace.relocations, reloc_size) ||
+          spans_overlap(workspace.first_copy_offset, first_copy_size,
+                        workspace.relocation_count, reloc_count_size);
 }
 
 bool
@@ -320,16 +338,16 @@ agx3_ioto_uniform_program_body_generate(
    };
    struct agx3_ioto_load_packer packer;
    struct agx_ioto_load_emit_ops ops;
-   if (desc->preshader_inputs != NULL) {
-      if (!agx3_ioto_load_packer_init(&packer, chip))
-         return false;
+   if (!agx3_ioto_load_packer_init(&packer, chip))
+      return false;
+   if (desc->preshader_inputs != NULL)
       packer.cprog_inputs = desc->preshader_inputs;
-      agx3_ioto_load_packer_ops(&packer, &ops);
-   }
+   agx3_ioto_load_packer_ops(&packer, &ops);
    uint32_t cprog_dest_half = 0;
 
    for (size_t i = 0; i < desc->range_count; ++i) {
       const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
+      const size_t reloc_start = core.relocation_count;
       uint32_t dword = 0;
       if (desc->patchable)
          agx_ioto_load_core_forget_bases(&core);
@@ -360,27 +378,30 @@ agx3_ioto_uniform_program_body_generate(
             }
          }
          struct agx_ioto_load_allocation allocation;
-         const bool loaded = desc->preshader_inputs != NULL
-            ? agx_ioto_load_absolute(&core, &load, &ops, sort, &allocation)
-            : agx3_ioto_load_absolute_native(&core, &load, sort, &allocation);
-         if (!loaded)
+         if (!agx_ioto_load_absolute(&core, &load, &ops, sort, &allocation))
             return false;
 
          cprog_dest_half += 2u * (2u * count);
          dword += count;
       }
+      if (core.relocations) {
+         for (size_t r = reloc_start; r < core.relocation_count; ++r)
+            core.relocations[r].range_index = (uint16_t)i;
+      }
    }
 
-   const bool finished = desc->preshader_inputs != NULL
-      ? agx_ioto_load_finish_round(&core, true, &ops, sort)
-      : agx3_ioto_load_finish_round_native(&core, true, sort);
-   if (!finished)
+   if (!agx_ioto_load_finish_round(&core, true, &ops, sort))
       return false;
 
    *written = core.sink.length;
    *copy_offset = core.copy_suffix_offset;
    if (workspace.relocations)
       *workspace.relocation_count = core.relocation_count;
+   if (workspace.first_copy_offset) {
+      *workspace.first_copy_offset =
+         core.first_copy_offset == SIZE_MAX ? core.sink.length
+                                            : core.first_copy_offset;
+   }
    return true;
 }
 
@@ -408,9 +429,12 @@ agx3_ioto_uniform_program_generate(
    (void)body_bound;
    (void)chunk_count;
    size_t body_size, copy_offset, staged_relocation_count = 0;
+   size_t staged_first_copy = 0;
    struct agx3_ioto_uniform_program_workspace staged_ws = workspace;
    if (staged_ws.relocations != NULL)
       staged_ws.relocation_count = &staged_relocation_count;
+   if (staged_ws.first_copy_offset != NULL)
+      staged_ws.first_copy_offset = &staged_first_copy;
    if (!agx3_ioto_uniform_program_body_generate(chip, desc, staged_ws,
                                                 &body_size, &copy_offset))
       return false;
@@ -430,5 +454,7 @@ agx3_ioto_uniform_program_generate(
    *written = staged_written;
    if (workspace.relocations != NULL)
       *workspace.relocation_count = staged_relocation_count;
+   if (workspace.first_copy_offset != NULL)
+      *workspace.first_copy_offset = staged_first_copy;
    return true;
 }

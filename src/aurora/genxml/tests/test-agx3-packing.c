@@ -1032,7 +1032,7 @@ test_agx3_cdm_barrier(void)
     * memory. */
    const enum agx_chip memory_scope[] = {
       AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
-      AGX_CHIP_G17P,
+      AGX_CHIP_G17P, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(memory_scope); ++i) {
       struct agx3_cdm_barrier_info full = {

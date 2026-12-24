@@ -78,6 +78,11 @@ struct hk_host_qcopy_worker {
    uint64_t next_point;
    uint64_t completed_point;
    int32_t inflight;
+   /* Active jobs that write VkBuffers (op_count > 0) or own deferred user
+    * output signals (signal_count > 0), requiring subsequent signal-bearing
+    * submissions on this queue to FIFO-defer their signals behind the worker.
+    * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
+   int32_t signal_barrier_inflight;
 
    /* Active struct hk_host_qcopy_job nodes in FIFO order. */
    struct list_head jobs;
@@ -307,6 +312,9 @@ struct hk_queue {
     * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
     * host-qreset, and submit-body wait checks for the same submit wait list. */
    bool waits_known_internal_active;
+   struct hk_cover_shadow *cover_pending;
+   const struct vk_queue_submit *cover_submit;
+   bool cover_inputs_ready; /* No pending host or external dependencies. */
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
 
@@ -361,11 +369,14 @@ struct hk_queue {
       struct util_dynarray runs;
       struct util_dynarray targets;
       struct util_dynarray slice_cs;
+      struct util_dynarray aux_cs;
+      struct util_dynarray table_rebases;
       struct hk_render_packet *packets;
       unsigned packets_cap;
       struct hk_cmd_buffer *slices;
       unsigned slices_cap;
       struct agx_bo *pre_bo;
+      struct agx_bo *table_bo;
    } rpack;
 
    /* Reusable scratch for submit-time deferred leading timestamp detachment
@@ -617,35 +628,30 @@ hk_queue_sibling_compute_supported(const struct agx_device *dev,
  * vkCmdCopyQueryPoolResults streams asynchronously on a per-queue host-CPU
  * worker thread instead of stalling the GPU compute queue. */
 static inline bool
-hk_queue_host_qcopy_supported(const struct agx_device *dev,
-                              bool host_qcopy_enabled)
+hk_queue_host_qcopy_supported(const struct agx_device *dev)
 {
-   return host_qcopy_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_SYNC) && agx_chip_native_agx3(dev->chip);
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_SYNC) &&
+          agx_chip_is_admitted(dev->chip);
 }
 
 /* Whether a device may elide pure VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool
- * command buffers and control streams on the host (controlled by
- * HK_HOST_QRESET, default enabled on NO_QUERY_ACCESS devices). */
+ * command buffers and control streams on the host (enabled on
+ * NO_QUERY_ACCESS devices). */
 static inline bool
-hk_queue_host_qreset_supported(const struct agx_device *dev,
-                               bool host_qreset_enabled)
+hk_queue_host_qreset_supported(const struct agx_device *dev)
 {
-   return host_qreset_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_TRACE) &&
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_TRACE) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
 /* Whether a device may pack aliased end-timestamps onto a producing stream and
  * fall back to queue->ts_carrier_bo carriers when host qcopy cannot satisfy a
- * consumer (controlled by HK_TS_ALIAS_PACK, default enabled). */
+ * consumer. */
 static inline bool
 hk_queue_ts_alias_pack_supported(const struct agx_device *dev,
-                                 bool host_qcopy_enabled,
-                                 bool ts_alias_pack_env)
+                                 bool host_qcopy_enabled)
 {
-   return ts_alias_pack_env && host_qcopy_enabled &&
-          hk_ts_carrier_supported(dev->chip) &&
+   return host_qcopy_enabled && hk_ts_carrier_supported(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
@@ -712,6 +718,9 @@ void hk_device_wait_host_qcopy_idle(struct hk_device *dev);
 void hk_device_wait_host_qcopy_range(struct hk_device *dev,
                                      uint32_t pool_handle, uint64_t start_B,
                                      uint64_t end_B);
+void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
+                                           uint32_t pool_handle,
+                                           uint64_t start_B, uint64_t end_B);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(
@@ -723,6 +732,11 @@ VkResult hk_host_qcopy_enqueue_direct(
    struct hk_device *dev, struct hk_queue *queue, uint64_t wait_point,
    uint64_t empty_wait_point, const struct hk_host_qcopy_op *ops,
    unsigned op_count, uint32_t alias_gen, uint32_t signal_count,
+   const struct vk_sync_signal *signals);
+VkResult hk_host_qcopy_enqueue_ts_alias_direct(
+   struct hk_device *dev, struct hk_queue *queue, uint64_t wait_point,
+   uint64_t empty_wait_point, const struct hk_host_ts_alias_op *ops,
+   unsigned op_count, uint32_t signal_count,
    const struct vk_sync_signal *signals);
 
 VkResult hk_queue_init(struct hk_device *dev,
@@ -809,8 +823,17 @@ VkResult hk_queue_ensure_ts_carrier(struct hk_device *dev,
                                     struct hk_queue *queue);
 bool hk_render_pack_overflow_stamps_ok(const struct hk_device *dev);
 
+#define HK_QUEUE_PACK_PACKETS_MAX_RETAIN    4u
+#define HK_QUEUE_RPACK_PACKETS_MAX_RETAIN   4u
+#define HK_QUEUE_RPACK_SLICES_MAX_RETAIN    4u
+#define HK_QUEUE_TS_MAT_CBS_MAX_RETAIN      2u
+#define HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN 2u
+#define HK_QUEUE_CS_SCRATCH_MAX_RETAIN      (256u * 1024u)
+#define HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN    (64u * 1024u)
+
 void hk_queue_rpack_free_packets(struct hk_queue *queue);
 void hk_queue_lead_ts_detach_free(struct hk_queue *queue);
+void hk_queue_trim_scratch(struct hk_queue *queue);
 
 bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,

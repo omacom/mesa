@@ -408,7 +408,7 @@ int
 main(void)
 {
    static const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S,
-                                         AGX_CHIP_G17D};
+                                         AGX_CHIP_G17D, AGX_CHIP_G18G};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
       assert(pdev);

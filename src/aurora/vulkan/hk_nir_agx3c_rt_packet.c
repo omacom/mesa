@@ -266,11 +266,11 @@ hk_m5_rt_admit_tmax(nir_builder *b, nir_def *tmax)
    return nir_bcsel(b, small, nir_imm_float(b, FLT_MIN), tmax);
 }
 
-/* The major axis of the direction, and the two shear axes after it,
- * swapped when the major component is negative (watertight test). */
+/* The major axis of the direction and the pre-shifted shear-axis bits
+ * ((kx << KX_SHIFT) | (ky << KY_SHIFT)) for the control word, swapped when
+ * the major component is negative (watertight test). */
 static void
-shear_axes(nir_builder *b, nir_def *direction, nir_def **kx, nir_def **ky,
-           nir_def **kz)
+shear_axes(nir_builder *b, nir_def *direction, nir_def **xy_bits, nir_def **kz)
 {
    nir_def *ax = nir_fabs(b, nir_channel(b, direction, 0));
    nir_def *ay = nir_fabs(b, nir_channel(b, direction, 1));
@@ -279,21 +279,30 @@ shear_axes(nir_builder *b, nir_def *direction, nir_def **kx, nir_def **ky,
    nir_def *y_major = nir_fge(b, ay, ax);
    *kz = nir_bcsel(b, z_major, nir_imm_int(b, 2),
                    nir_bcsel(b, y_major, nir_imm_int(b, 1), nir_imm_int(b, 0)));
-   nir_def *x = nir_bcsel(b, nir_ieq_imm(b, *kz, 2), nir_imm_int(b, 0),
-                          nir_iadd_imm(b, *kz, 1));
-   nir_def *y = nir_bcsel(b, nir_ieq_imm(b, x, 2), nir_imm_int(b, 0),
-                          nir_iadd_imm(b, x, 1));
+   if (!xy_bits)
+      return;
    nir_def *dkz = nir_bcsel(b, z_major, nir_channel(b, direction, 2),
                             nir_bcsel(b, y_major, nir_channel(b, direction, 1),
                                       nir_channel(b, direction, 0)));
    nir_def *negative = nir_flt_imm(b, dkz, 0.0);
-   *kx = nir_bcsel(b, negative, y, x);
-   *ky = nir_bcsel(b, negative, x, y);
+   const uint32_t pos_z = (0u << HK_M5_RT_CTRL_KX_SHIFT) | (1u << HK_M5_RT_CTRL_KY_SHIFT);
+   const uint32_t pos_y = (2u << HK_M5_RT_CTRL_KX_SHIFT) | (0u << HK_M5_RT_CTRL_KY_SHIFT);
+   const uint32_t pos_x = (1u << HK_M5_RT_CTRL_KX_SHIFT) | (2u << HK_M5_RT_CTRL_KY_SHIFT);
+   const uint32_t neg_z = (1u << HK_M5_RT_CTRL_KX_SHIFT) | (0u << HK_M5_RT_CTRL_KY_SHIFT);
+   const uint32_t neg_y = (0u << HK_M5_RT_CTRL_KX_SHIFT) | (2u << HK_M5_RT_CTRL_KY_SHIFT);
+   const uint32_t neg_x = (2u << HK_M5_RT_CTRL_KX_SHIFT) | (1u << HK_M5_RT_CTRL_KY_SHIFT);
+   nir_def *pos_xy = nir_bcsel(b, z_major, nir_imm_int(b, pos_z),
+                               nir_bcsel(b, y_major, nir_imm_int(b, pos_y),
+                                         nir_imm_int(b, pos_x)));
+   nir_def *neg_xy = nir_bcsel(b, z_major, nir_imm_int(b, neg_z),
+                               nir_bcsel(b, y_major, nir_imm_int(b, neg_y),
+                                         nir_imm_int(b, neg_x)));
+   *xy_bits = nir_bcsel(b, negative, neg_xy, pos_xy);
 }
 
 static nir_def *
 m5_rt_control_with_axes(nir_builder *b, nir_def *flags, nir_def *cull_mask,
-                        nir_def *kx, nir_def *ky,
+                        nir_def *xy_bits,
                         const struct hk_m5_rt_flag_bits *known,
                         bool force_callback, bool enable_first_hit)
 {
@@ -350,8 +359,7 @@ m5_rt_control_with_axes(nir_builder *b, nir_def *flags, nir_def *cull_mask,
          w = nir_bcsel(b, hw_first, nir_ior_imm(b, w, HK_M5_RT_CTRL_FIRST_HIT), w);
       }
    }
-   w = nir_ior(b, w, nir_ishl_imm(b, kx, HK_M5_RT_CTRL_KX_SHIFT));
-   w = nir_ior(b, w, nir_ishl_imm(b, ky, HK_M5_RT_CTRL_KY_SHIFT));
+   w = nir_ior(b, w, xy_bits);
    w = nir_ior(b, w, nir_ishl_imm(b, nir_iand_imm(b, cull_mask, 0xff),
                                   HK_M5_RT_CTRL_MASK_SHIFT));
    return w;
@@ -387,6 +395,7 @@ hk_m5_rt_encode_bound(nir_builder *b, nir_def *bound)
 nir_def *
 hk_m5_rt_setup_with_kz(nir_builder *b, const struct hk_m5_rt_ray *ray, nir_def *kz)
 {
+   static_assert(HK_M5_RT_SETUP_BOUND_SHIFT == 18u, "bound field shift");
    nir_def *lo = nir_fabs(b, nir_fsub(b, ray->root_min, ray->origin));
    nir_def *hi = nir_fabs(b, nir_fsub(b, ray->root_max, ray->origin));
    nir_def *d = nir_fmax(b, lo, hi);
@@ -395,20 +404,23 @@ hk_m5_rt_setup_with_kz(nir_builder *b, const struct hk_m5_rt_ray *ray, nir_def *
    /* An empty structure's NaN bounds give no distance. Use nir_fisnan()
     * (nir_fp_preserve_nan) so nir_opt_algebraic does not fold the check away. */
    d = nir_bcsel(b, nir_fisnan(b, d), nir_imm_float(b, 0.0), d);
+   /* d is nonnegative and non-NaN, so bound = d * 2^-20 lies in [0, 0x7f800000]
+    * (sign bit clear). Adding one ulp (+1) then rounding up bits 17..30
+    * (+0x1ffff, >> 17, << 18) never saturates 14 bits (max 0x3fc1 <= 0x3fff)
+    * and folds to ((bound + 0x20000) << 1) & 0xfffc0000. */
    nir_def *bound = nir_fmul_imm(b, d, HK_M5_RT_BOUND_SCALE);
-   /* One ulp outward. */
-   bound = nir_iadd_imm(b, bound, 1);
+   nir_def *bound_shifted =
+      nir_iand_imm(b, nir_ishl_imm(b, nir_iadd_imm(b, bound, 0x20000u), 1),
+                   0xfffc0000u);
 
-   return nir_ior(b, nir_ishl_imm(b, kz, HK_M5_RT_SETUP_KZ_SHIFT),
-                  nir_ishl_imm(b, hk_m5_rt_encode_bound(b, bound),
-                               HK_M5_RT_SETUP_BOUND_SHIFT));
+   return nir_ior(b, nir_ishl_imm(b, kz, HK_M5_RT_SETUP_KZ_SHIFT), bound_shifted);
 }
 
 nir_def *
 hk_m5_rt_setup(nir_builder *b, const struct hk_m5_rt_ray *ray)
 {
-   nir_def *kx, *ky, *kz;
-   shear_axes(b, ray->direction, &kx, &ky, &kz);
+   nir_def *kz;
+   shear_axes(b, ray->direction, NULL, &kz);
    return hk_m5_rt_setup_with_kz(b, ray, kz);
 }
 
@@ -419,10 +431,10 @@ hk_m5_rt_control_with_kz(nir_builder *b, nir_def *flags, nir_def *cull_mask,
                          bool force_callback, bool enable_first_hit,
                          nir_def **out_kz)
 {
-   nir_def *kx, *ky, *kz;
-   shear_axes(b, direction, &kx, &ky, &kz);
+   nir_def *xy_bits, *kz;
+   shear_axes(b, direction, &xy_bits, &kz);
    *out_kz = kz;
-   return m5_rt_control_with_axes(b, flags, cull_mask, kx, ky, known,
+   return m5_rt_control_with_axes(b, flags, cull_mask, xy_bits, known,
                                   force_callback, enable_first_hit);
 }
 

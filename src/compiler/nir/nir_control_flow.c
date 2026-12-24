@@ -970,6 +970,11 @@ nir_cf_list_detach_ssa(nir_cf_list *cf_list)
          nir_foreach_instr_safe(instr, block) {
             if (instr->type == nir_instr_type_deref)
                nir_rematerialize_deref_in_use_blocks(nir_instr_as_deref(instr));
+            else if (instr->type == nir_instr_type_intrinsic &&
+                     nir_intrinsic_is_load_barycentric(
+                        nir_instr_as_intrinsic(instr)->intrinsic))
+               nir_rematerialize_barycentric_in_use_blocks(
+                  nir_instr_as_intrinsic(instr));
          }
          nir_lower_ssa_defs_to_regs_block(block);
       }

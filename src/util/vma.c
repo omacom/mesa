@@ -30,9 +30,39 @@
 
 struct util_vma_hole {
    struct list_head link;
+   struct rb_node rb_node;
    uint64_t offset;
    uint64_t size;
 };
+
+static int
+util_vma_hole_cmp(const struct rb_node *a, const struct rb_node *b)
+{
+   const struct util_vma_hole *ha =
+      rb_node_data(struct util_vma_hole, a, rb_node);
+   const struct util_vma_hole *hb =
+      rb_node_data(struct util_vma_hole, b, rb_node);
+
+   if (hb->offset < ha->offset)
+      return -1;
+   if (hb->offset > ha->offset)
+      return 1;
+   return 0;
+}
+
+static int
+util_vma_hole_cmp_offset(const struct rb_node *a, const void *key)
+{
+   const struct util_vma_hole *ha =
+      rb_node_data(struct util_vma_hole, a, rb_node);
+   const uint64_t offset = *(const uint64_t *)key;
+
+   if (offset < ha->offset)
+      return -1;
+   if (offset > ha->offset)
+      return 1;
+   return 0;
+}
 
 #define util_vma_foreach_hole(_hole, _heap) \
    list_for_each_entry(struct util_vma_hole, _hole, &(_heap)->holes, link)
@@ -48,6 +78,7 @@ util_vma_heap_init(struct util_vma_heap *heap,
                    uint64_t start, uint64_t size)
 {
    list_inithead(&heap->holes);
+   rb_tree_init(&heap->holes_tree);
    heap->free_size = 0;
    if (size > 0)
       util_vma_heap_free(heap, start, size);
@@ -64,15 +95,24 @@ util_vma_heap_finish(struct util_vma_heap *heap)
 {
    util_vma_foreach_hole_safe(hole, heap)
       free(hole);
+   list_inithead(&heap->holes);
+   rb_tree_init(&heap->holes_tree);
+   heap->free_size = 0;
 }
 
 #ifndef NDEBUG
 static void
 util_vma_heap_validate(struct util_vma_heap *heap)
 {
+   rb_tree_validate(&heap->holes_tree);
+
+   struct rb_node *rb = rb_tree_last(&heap->holes_tree);
    uint64_t free_size = 0;
    uint64_t prev_offset = 0;
    util_vma_foreach_hole(hole, heap) {
+      assert(rb == &hole->rb_node);
+      rb = rb_node_prev(rb);
+
       assert(hole->offset > 0);
       assert(hole->size > 0);
 
@@ -96,6 +136,7 @@ util_vma_heap_validate(struct util_vma_heap *heap)
       prev_offset = hole->offset;
    }
 
+   assert(rb == NULL);
    assert(free_size == heap->free_size);
 }
 #else
@@ -113,6 +154,7 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
    if (offset == hole->offset && size == hole->size) {
       /* Just get rid of the hole. */
       list_del(&hole->link);
+      rb_tree_remove(&heap->holes_tree, &hole->rb_node);
       free(hole);
       goto done;
    }
@@ -148,6 +190,7 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
     * from high to low.
     */
    list_addtail(&high_hole->link, &hole->link);
+   rb_tree_insert(&heap->holes_tree, &high_hole->rb_node, util_vma_hole_cmp);
 
  done:
    heap->free_size -= size;
@@ -262,25 +305,30 @@ util_vma_heap_alloc_addr(struct util_vma_heap *heap,
     */
    assert(offset + size == 0 || offset + size > offset);
 
-   /* Find the hole if one exists. */
-   util_vma_foreach_hole_safe(hole, heap) {
-      if (hole->offset > offset)
-         continue;
+   util_vma_heap_validate(heap);
 
-      /* Holes are ordered high-to-low so the first hole we find with
-       * hole->offset <= is our hole.  If it's not big enough to contain the
-       * requested range, then the allocation fails.
-       */
-      assert(hole->offset <= offset);
-      if (hole->size < offset - hole->offset + size)
+   /* Find the largest hole with hole->offset <= offset, if one exists. */
+   struct rb_node *n =
+      rb_tree_search_sloppy(&heap->holes_tree, &offset,
+                            util_vma_hole_cmp_offset);
+   if (!n)
+      return false;
+
+   struct util_vma_hole *hole =
+      rb_node_data(struct util_vma_hole, n, rb_node);
+   if (hole->offset > offset) {
+      if (hole->link.next == &heap->holes)
          return false;
-
-      util_vma_hole_alloc(heap, hole, offset, size);
-      return true;
+      hole = list_entry(hole->link.next, struct util_vma_hole, link);
    }
 
-   /* We didn't find a suitable hole */
-   return false;
+   assert(hole->offset <= offset);
+   if (hole->size < offset - hole->offset + size)
+      return false;
+
+   util_vma_hole_alloc(heap, hole, offset, size);
+   util_vma_heap_validate(heap);
+   return true;
 }
 
 void
@@ -304,12 +352,21 @@ util_vma_heap_free(struct util_vma_heap *heap,
 
    /* Find immediately higher and lower holes if they exist. */
    struct util_vma_hole *high_hole = NULL, *low_hole = NULL;
-   util_vma_foreach_hole(hole, heap) {
+   struct rb_node *n =
+      rb_tree_search_sloppy(&heap->holes_tree, &offset,
+                            util_vma_hole_cmp_offset);
+   if (n) {
+      struct util_vma_hole *hole =
+         rb_node_data(struct util_vma_hole, n, rb_node);
       if (hole->offset <= offset) {
          low_hole = hole;
-         break;
+         if (hole->link.prev != &heap->holes)
+            high_hole = list_entry(hole->link.prev, struct util_vma_hole, link);
+      } else {
+         high_hole = hole;
+         if (hole->link.next != &heap->holes)
+            low_hole = list_entry(hole->link.next, struct util_vma_hole, link);
       }
-      high_hole = hole;
    }
 
    if (high_hole)
@@ -326,6 +383,7 @@ util_vma_heap_free(struct util_vma_heap *heap,
       /* Merge the two holes */
       low_hole->size += size + high_hole->size;
       list_del(&high_hole->link);
+      rb_tree_remove(&heap->holes_tree, &high_hole->rb_node);
       free(high_hole);
    } else if (low_adjacent) {
       /* Merge into the low hole */
@@ -346,6 +404,7 @@ util_vma_heap_free(struct util_vma_heap *heap,
          list_add(&hole->link, &high_hole->link);
       else
          list_add(&hole->link, &heap->holes);
+      rb_tree_insert(&heap->holes_tree, &hole->rb_node, util_vma_hole_cmp);
    }
 
    heap->free_size += size;

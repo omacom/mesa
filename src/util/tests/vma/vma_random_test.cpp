@@ -72,10 +72,11 @@ struct random_test {
    static const uint64_t MEM_SIZE = 0xfffffffffffff000;
    static const uint64_t MEM_PAGES = MEM_SIZE / MEM_PAGE_SIZE;
 
-   random_test(uint_fast32_t seed)
+   random_test(uint_fast32_t seed, bool alloc_high = true)
       : heap_holes{allocation{MEM_START_PAGE, MEM_PAGES}}, rand{seed}
    {
       util_vma_heap_init(&heap, MEM_START_PAGE * MEM_PAGE_SIZE, MEM_SIZE);
+      heap.alloc_high = alloc_high;
    }
 
    ~random_test()
@@ -226,6 +227,82 @@ struct random_test {
    std::vector<allocation> allocations;
 };
 
+void test_coalesce_and_alloc_addr()
+{
+   struct util_vma_heap heap;
+   const uint64_t base = 0x10000;
+   const uint64_t block = 0x1000;
+   const unsigned n = 512;
+
+   for (int high = 0; high < 2; high++) {
+      util_vma_heap_init(&heap, base, n * block);
+      heap.alloc_high = high != 0;
+
+      /* Allocate the entire heap in block-sized chunks. */
+      std::vector<uint64_t> addrs;
+      addrs.reserve(n);
+      for (unsigned i = 0; i < n; i++) {
+         uint64_t a = util_vma_heap_alloc(&heap, block, block);
+         assert(a >= base && a < base + n * block);
+         addrs.push_back(a);
+      }
+      assert(heap.free_size == 0);
+      assert(util_vma_heap_alloc(&heap, block, block) == 0);
+      assert(!util_vma_heap_alloc_addr(&heap, base, block));
+
+      /* Free every even block in ascending order -> n/2 disjoint holes
+       * (tests fragmented low-address frees and isolated hole insertion). */
+      std::sort(addrs.begin(), addrs.end());
+      for (unsigned i = 0; i < n; i += 2)
+         util_vma_heap_free(&heap, addrs[i], block);
+      assert(heap.free_size == (n / 2) * block);
+
+      /* Exercise alloc_addr hits and misses across fragmented holes. */
+      assert(!util_vma_heap_alloc_addr(&heap, base - block, block));
+      assert(!util_vma_heap_alloc_addr(&heap, addrs[1], block));
+      assert(!util_vma_heap_alloc_addr(&heap, addrs[0], block * 2));
+      assert(!util_vma_heap_alloc_addr(&heap, base + n * block, block));
+
+      /* Split middle of an even hole via alloc_addr, then re-free to coalesce
+       * both sides. */
+      assert(util_vma_heap_alloc_addr(&heap, addrs[4] + 0x400, 0x400));
+      assert(!util_vma_heap_alloc_addr(&heap, addrs[4] + 0x400, 0x400));
+      util_vma_heap_free(&heap, addrs[4] + 0x400, 0x400);
+
+      /* Allocate bottom and top sub-ranges of holes via alloc_addr. */
+      assert(util_vma_heap_alloc_addr(&heap, addrs[6], 0x400));
+      assert(util_vma_heap_alloc_addr(&heap, addrs[6] + 0xc00, 0x400));
+      assert(util_vma_heap_alloc_addr(&heap, addrs[6] + 0x400, 0x800));
+      /* Coalesce left-only (bottom), right-only (top), and both-sides (mid). */
+      util_vma_heap_free(&heap, addrs[6], 0x400);
+      util_vma_heap_free(&heap, addrs[6] + 0xc00, 0x400);
+      util_vma_heap_free(&heap, addrs[6] + 0x400, 0x800);
+
+      /* Free all remaining odd blocks to coalesce everything into one hole. */
+      for (unsigned i = 1; i < n; i += 2)
+         util_vma_heap_free(&heap, addrs[i], block);
+      assert(heap.free_size == n * block);
+      assert(util_vma_heap_get_max_free_continuous_size(&heap) == n * block);
+
+      /* Re-allocate the entire coalesced region with alloc_addr. */
+      assert(util_vma_heap_alloc_addr(&heap, base, n * block));
+      assert(heap.free_size == 0);
+      util_vma_heap_free(&heap, base, n * block);
+
+      util_vma_heap_finish(&heap);
+   }
+
+   /* Top-of-64-bit address space boundary (offset + size wraps to 0). */
+   const uint64_t top_start = UINT64_C(0xffffffffffff0000);
+   const uint64_t top_size = UINT64_C(0x10000);
+   util_vma_heap_init(&heap, top_start, top_size);
+   assert(util_vma_heap_alloc_addr(&heap, top_start + 0x8000, 0x8000));
+   assert(heap.free_size == 0x8000);
+   util_vma_heap_free(&heap, top_start + 0x8000, 0x8000);
+   assert(heap.free_size == top_size);
+   util_vma_heap_finish(&heap);
+}
+
 }
 
 int main(int argc, char **argv)
@@ -249,8 +326,13 @@ int main(int argc, char **argv)
       errx(1, "USAGE: %s seed iter_count\n", argv[0]);
    }
 
-   random_test r{(uint_fast32_t)seed};
-   r.test(count);
+   random_test r_high{(uint_fast32_t)seed, true};
+   r_high.test(count);
+
+   random_test r_low{(uint_fast32_t)seed + 1, false};
+   r_low.test(count);
+
+   test_coalesce_and_alloc_addr();
 
    printf("ok\n");
    return 0;

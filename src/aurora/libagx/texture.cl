@@ -748,6 +748,27 @@ libagx_buffer_raw_load(uint64_t base, uint index, uint kind)
 void
 libagx_buffer_raw_store(uint64_t base, uint index, uint kind, uint4 v)
 {
+   /* Saturate to the channel width, as the PBE store of a UINT format does */
+   switch (kind) {
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8:
+      v = min(v, (uint4)0xff);
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16:
+      v = min(v, (uint4)0xffff);
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32:
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2:
+      v = min(v, (uint4)(0x3ff, 0x3ff, 0x3ff, 0x3));
+      break;
+   }
+
    global uchar *b = (global uchar *)base;
    global ushort *h = (global ushort *)base;
    global uint *w = (global uint *)base;

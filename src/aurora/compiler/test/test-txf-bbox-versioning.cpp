@@ -214,15 +214,18 @@ struct Gen9TxfEvaluator {
       if (d.is_null)
          return out;
 
-      uint32_t w = std::max(d.width >> lod, 1u);
-      uint32_t h = std::max(d.height >> lod, 1u);
-      uint32_t dep = (dim == GLSL_SAMPLER_DIM_3D)
-                        ? std::max(d.depth >> lod, 1u)
-                        : d.depth;
+      bool oob = (lod >= d.levels);
+      if (!oob) {
+         uint32_t w = lod < 32 ? std::max(d.width >> lod, 1u) : 1u;
+         uint32_t h = lod < 32 ? std::max(d.height >> lod, 1u) : 1u;
+         uint32_t dep = (dim == GLSL_SAMPLER_DIM_3D)
+                           ? (lod < 32 ? std::max(d.depth >> lod, 1u) : 1u)
+                           : d.depth;
 
-      bool oob = (lod >= d.levels) || (x >= w) || (y >= h);
-      if (dim == GLSL_SAMPLER_DIM_3D || is_array)
-         oob |= (z >= dep);
+         oob = (x >= w) || (y >= h);
+         if (dim == GLSL_SAMPLER_DIM_3D || is_array)
+            oob |= (z >= dep);
+      }
 
       if (oob) {
          out[3] = d.alpha_one ? 1u : 0u;
@@ -1286,6 +1289,333 @@ TEST(TxfBboxVersioning, MultiClusterCapAndInterleavedDualTexture)
       EXPECT_EQ(count_list_stats(&ifs[0]->then_list).bcsel_count, 0u);
       EXPECT_EQ(count_list_stats(&ifs[1]->then_list).txf_no_clamp, 4u);
       EXPECT_EQ(count_list_stats(&ifs[1]->then_list).bcsel_count, 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(TxfBboxVersioning, MultiTermLinearAndShiftedCoords)
+{
+   /* 1. Commutative/reassociated 2-term additive coords (wg + lid + delta)
+    *    with non-minimum first tap. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "2-term additive txf");
+      nir_def *in = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *wg_x = nir_channel(&b, in, 0);
+      nir_def *lid_x = nir_channel(&b, in, 1);
+      nir_def *wg_y = nir_channel(&b, in, 2);
+      nir_def *lid_y = nir_channel(&b, in, 3);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *lod0 = nir_imm_int(&b, 0);
+
+      nir_def *cxs[4] = {
+         nir_iadd(&b, nir_iadd_imm(&b, wg_x, 1), lid_x),               /* +1 (first) */
+         nir_iadd(&b, wg_x, lid_x),                                    /* +0 (min)   */
+         nir_iadd(&b, nir_iadd_imm(&b, lid_x, 2), wg_x),               /* +2         */
+         nir_iadd(&b, nir_iadd_imm(&b, wg_x, 1), nir_iadd_imm(&b, lid_x, 2)), /* +3 */
+      };
+      nir_def *cys[4] = {
+         nir_iadd(&b, wg_y, lid_y),
+         nir_iadd(&b, lid_y, wg_y),
+         nir_iadd(&b, nir_iadd_imm(&b, wg_y, 1), lid_y),
+         nir_iadd(&b, wg_y, nir_iadd_imm(&b, lid_y, 1)),
+      };
+
+      nir_def *reads[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_tex_instr *t =
+            make_txf(&b, handle, nir_vec2(&b, cxs[i], cys[i]), lod0);
+         reads[i] = &t->def;
+      }
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_ssbo(&b, reads[i], nir_imm_int(&b, 0),
+                        nir_imm_int(&b, 16 * (int)(i + 1)),
+                        .write_mask = 15, .align_mul = 16);
+      }
+      b.shader->info.num_ssbos = 1;
+      lower_gen9_robust(b.shader);
+
+      auto ifs = collect_txf_ifs(b.shader);
+      ASSERT_EQ(ifs.size(), 1u);
+      EXPECT_EQ(count_list_stats(&ifs[0]->then_list).txf_no_clamp, 4u);
+      EXPECT_EQ(count_list_stats(&ifs[0]->then_list).bcsel_count, 0u);
+
+      const uint32_t dxs[4] = {1u, 0u, 2u, 3u};
+      const uint32_t dys[4] = {0u, 0u, 1u, 1u};
+      std::vector<Gen9TexDesc> descs = {
+         Gen9TexDesc::make(8, 8, 1, 1, AGX_TEXTURE_DIMENSION_2D, true),
+         Gen9TexDesc::make(3, 3, 1, 1, AGX_TEXTURE_DIMENSION_2D, false),
+         Gen9TexDesc::make_null(),
+      };
+      const std::array<std::array<uint32_t, 4>, 6> cases = {{
+         {1u, 1u, 2u, 1u},                 /* interior -> fast on 8x8 */
+         {3u, 2u, 4u, 2u},                 /* x_min=5, x_max=8 -> slow */
+         {UINT32_MAX - 1u, 3u, 0u, 2u},    /* wrapped wg+lid=1 -> fast on 8x8 */
+         {UINT32_MAX, 0u, 0u, 0u},         /* wrapped x_min=UINT32_MAX -> slow */
+         {0u, 4u, 0u, 6u},                 /* interior x=4..7, y=6..7 -> fast */
+         {0u, 4u, 0u, 7u},                 /* y_max=8 -> slow */
+      }};
+
+      bool saw_fast = false, saw_slow = false;
+      for (const auto &d : descs) {
+         for (const auto &tc : cases) {
+            Gen9TxfEvaluator ev;
+            ev.desc = d;
+            ev.in_x = tc[0];
+            ev.in_y = tc[1];
+            ev.in_z = tc[2];
+            ev.in_lod = tc[3];
+            ev.run(b.shader);
+            ASSERT_EQ(ev.outputs.size(), 4u);
+
+            uint32_t bx = tc[0] + tc[1];
+            uint32_t by = tc[2] + tc[3];
+            for (unsigned i = 0; i < 4; ++i) {
+               auto exp = Gen9TxfEvaluator::ref_txf(
+                  d, bx + dxs[i], by + dys[i], 0, 0, GLSL_SAMPLER_DIM_2D, false);
+               for (unsigned c = 0; c < 4; ++c)
+                  EXPECT_EQ(ev.outputs[i][c], exp[c]);
+            }
+
+            const bool expect_fast =
+               !d.is_null && d.width > 3u && d.height > 1u &&
+               bx < d.width - 3u && by < d.height - 1u;
+            EXPECT_EQ(ev.fast_txfs, expect_fast ? 4u : 0u);
+            EXPECT_EQ(ev.slow_txfs, expect_fast ? 0u : 4u);
+            saw_fast |= expect_fast;
+            saw_slow |= !expect_fast;
+         }
+      }
+      EXPECT_TRUE(saw_fast);
+      EXPECT_TRUE(saw_slow);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Subtractive 2-term coordinates (a - b) with offsets on both sides. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "2-term subtractive txf");
+      nir_def *in = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *a = nir_channel(&b, in, 0);
+      nir_def *off = nir_channel(&b, in, 1);
+      nir_def *by = nir_channel(&b, in, 2);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *lod0 = nir_imm_int(&b, 0);
+
+      nir_def *cxs[4] = {
+         nir_isub(&b, nir_iadd_imm(&b, a, 2), off),   /* (a - off) + 2 */
+         nir_isub(&b, a, nir_iadd_imm(&b, off, 1)),   /* (a - off) - 1 */
+         nir_isub(&b, a, nir_iadd_imm(&b, off, -1)),  /* (a - off) + 1 */
+         nir_isub(&b, a, off),                        /* (a - off) + 0 */
+      };
+      const int32_t dxs[4] = {2, -1, 1, 0};
+
+      nir_def *reads[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_tex_instr *t =
+            make_txf(&b, handle, nir_vec2(&b, cxs[i], by), lod0);
+         reads[i] = &t->def;
+      }
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_ssbo(&b, reads[i], nir_imm_int(&b, 0),
+                        nir_imm_int(&b, 16 * (int)(i + 1)),
+                        .write_mask = 15, .align_mul = 16);
+      }
+      b.shader->info.num_ssbos = 1;
+      lower_gen9_robust(b.shader);
+
+      auto ifs = collect_txf_ifs(b.shader);
+      ASSERT_EQ(ifs.size(), 1u);
+      EXPECT_EQ(count_list_stats(&ifs[0]->then_list).txf_no_clamp, 4u);
+      EXPECT_EQ(count_list_stats(&ifs[0]->then_list).bcsel_count, 0u);
+
+      Gen9TexDesc d = Gen9TexDesc::make(10, 4, 1, 1, AGX_TEXTURE_DIMENSION_2D, true);
+      const std::array<std::array<uint32_t, 2>, 5> pairs = {{
+         {5u, 2u},          /* a-off=3 -> taps 2..5 -> fast */
+         {2u, 2u},          /* a-off=0 -> tap -1 wraps -> slow */
+         {1u, 3u},          /* a-off=-2 -> wraps -> slow */
+         {10u, 2u},         /* a-off=8 -> tap +2=10 OOB -> slow */
+         {9u, 2u},          /* a-off=7 -> taps 6..9 -> fast */
+      }};
+      for (const auto &p : pairs) {
+         Gen9TxfEvaluator ev;
+         ev.desc = d;
+         ev.in_x = p[0];
+         ev.in_y = p[1];
+         ev.in_z = 1;
+         ev.run(b.shader);
+         ASSERT_EQ(ev.outputs.size(), 4u);
+         uint32_t base = p[0] - p[1];
+         for (unsigned i = 0; i < 4; ++i) {
+            auto exp = Gen9TxfEvaluator::ref_txf(
+               d, base + uint32_t(dxs[i]), 1, 0, 0, GLSL_SAMPLER_DIM_2D, false);
+            for (unsigned c = 0; c < 4; ++c)
+               EXPECT_EQ(ev.outputs[i][c], exp[c]);
+         }
+         const bool expect_fast = uint32_t(base - 1u) < (10u - 3u);
+         EXPECT_EQ(ev.fast_txfs, expect_fast ? 4u : 0u);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Shifted 2x-downsample stencil: 2*(gx+1), 2*gx, (2*gx)|1, (2*(gx+1))|1 */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shifted 2x downsample txf");
+      nir_def *in = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *gx = nir_channel(&b, in, 0);
+      nir_def *by = nir_channel(&b, in, 1);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *lod0 = nir_imm_int(&b, 0);
+
+      nir_def *x0 = nir_ishl_imm(&b, gx, 1);
+      nir_def *x2 = nir_ishl_imm(&b, nir_iadd_imm(&b, gx, 1), 1);
+      nir_def *cxs[4] = {
+         x2,                       /* delta +2 (first, non-min) */
+         x0,                       /* delta  0 (min)            */
+         nir_ior_imm(&b, x0, 1),   /* delta +1                  */
+         nir_ior_imm(&b, x2, 1),   /* delta +3                  */
+      };
+      const uint32_t dxs[4] = {2u, 0u, 1u, 3u};
+
+      nir_def *reads[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_tex_instr *t =
+            make_txf(&b, handle, nir_vec2(&b, cxs[i], by), lod0);
+         reads[i] = &t->def;
+      }
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_ssbo(&b, reads[i], nir_imm_int(&b, 0),
+                        nir_imm_int(&b, 16 * (int)(i + 1)),
+                        .write_mask = 15, .align_mul = 16);
+      }
+      b.shader->info.num_ssbos = 1;
+      lower_gen9_robust(b.shader);
+
+      auto ifs = collect_txf_ifs(b.shader);
+      ASSERT_EQ(ifs.size(), 1u);
+      EXPECT_EQ(count_list_stats(&ifs[0]->then_list).txf_no_clamp, 4u);
+      EXPECT_EQ(count_list_stats(&ifs[0]->then_list).bcsel_count, 0u);
+
+      Gen9TexDesc d = Gen9TexDesc::make(8, 4, 1, 1, AGX_TEXTURE_DIMENSION_2D, true);
+      for (uint32_t gxv : {0u, 2u, 3u, 4u, 0x7fffffffu, 0x80000000u, UINT32_MAX}) {
+         Gen9TxfEvaluator ev;
+         ev.desc = d;
+         ev.in_x = gxv;
+         ev.in_y = 1;
+         ev.run(b.shader);
+         ASSERT_EQ(ev.outputs.size(), 4u);
+         uint32_t base = gxv << 1;
+         for (unsigned i = 0; i < 4; ++i) {
+            auto exp = Gen9TxfEvaluator::ref_txf(
+               d, base + dxs[i], 1, 0, 0, GLSL_SAMPLER_DIM_2D, false);
+            for (unsigned c = 0; c < 4; ++c)
+               EXPECT_EQ(ev.outputs[i][c], exp[c]);
+         }
+         const bool expect_fast = base < (8u - 3u);
+         EXPECT_EQ(ev.fast_txfs, expect_fast ? 4u : 0u);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative controls: self-cancelling zero coords (isub(a, a), 0) must
+    *    not trigger an empty predicate, mismatched signs (a - b vs b - a) must
+    *    not cluster, and 3 isolated taps across separate blocks must fast-out. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "self-cancelling zero txf");
+      nir_def *in = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *a = nir_channel(&b, in, 0);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *lod0 = nir_imm_int(&b, 0);
+      nir_def *zero_sub = nir_isub(&b, a, a);
+      nir_def *reads[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_tex_instr *t = make_txf(
+            &b, handle, nir_vec2(&b, zero_sub, nir_imm_int(&b, 0)), lod0);
+         reads[i] = &t->def;
+      }
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_store_ssbo(&b, reads[i], nir_imm_int(&b, 0),
+                        nir_imm_int(&b, 16 * (int)(i + 1)),
+                        .write_mask = 15, .align_mul = 16);
+      }
+      b.shader->info.num_ssbos = 1;
+      EXPECT_FALSE(agx_nir_opt_txf_bounds(b.shader));
+      nir_validate_shader(b.shader, "after self-cancelling zero txf");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "mismatched sign txf");
+      nir_def *in = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *a = nir_channel(&b, in, 0);
+      nir_def *off = nir_channel(&b, in, 1);
+      nir_def *by = nir_channel(&b, in, 2);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *lod0 = nir_imm_int(&b, 0);
+      nir_def *cxs[3] = {
+         nir_iadd(&b, a, off),
+         nir_isub(&b, a, off),
+         nir_isub(&b, off, a),
+      };
+      nir_def *reads[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_tex_instr *t =
+            make_txf(&b, handle, nir_vec2(&b, cxs[i], by), lod0);
+         reads[i] = &t->def;
+      }
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_store_ssbo(&b, reads[i], nir_imm_int(&b, 0),
+                        nir_imm_int(&b, 16 * (int)(i + 1)),
+                        .write_mask = 15, .align_mul = 16);
+      }
+      b.shader->info.num_ssbos = 1;
+      EXPECT_FALSE(agx_nir_opt_txf_bounds(b.shader));
+      nir_validate_shader(b.shader, "after mismatched sign txf");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cross-block isolated txf");
+      nir_def *in = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *bx = nir_channel(&b, in, 0);
+      nir_def *by = nir_channel(&b, in, 1);
+      nir_def *cond = nir_ine_imm(&b, nir_channel(&b, in, 2), 0);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *lod0 = nir_imm_int(&b, 0);
+
+      nir_tex_instr *t0 = make_txf(&b, handle, nir_vec2(&b, bx, by), lod0);
+      nir_store_ssbo(&b, &t0->def, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                     .write_mask = 15, .align_mul = 16);
+      nir_push_if(&b, cond);
+      nir_tex_instr *t1 = make_txf(
+         &b, handle, nir_vec2(&b, nir_iadd_imm(&b, bx, 1), by), lod0);
+      nir_store_ssbo(&b, &t1->def, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                     .write_mask = 15, .align_mul = 16);
+      nir_pop_if(&b, NULL);
+      nir_tex_instr *t2 = make_txf(
+         &b, handle, nir_vec2(&b, nir_iadd_imm(&b, bx, 2), by), lod0);
+      nir_store_ssbo(&b, &t2->def, nir_imm_int(&b, 0), nir_imm_int(&b, 48),
+                     .write_mask = 15, .align_mul = 16);
+
+      b.shader->info.num_ssbos = 1;
+      EXPECT_FALSE(agx_nir_opt_txf_bounds(b.shader));
+      nir_validate_shader(b.shader, "after cross-block isolated txf");
       ralloc_free(b.shader);
    }
 }

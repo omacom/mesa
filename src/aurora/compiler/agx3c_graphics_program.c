@@ -27,18 +27,90 @@ agx3_g17g_graphics_program_bound(
    return true;
 }
 
+struct g17g_program_body {
+   uint8_t bytes[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   struct agx_ioto_state_tail_output tail;
+   size_t size, bound, first_copy, relocation_count;
+};
+
+/* Every range must own its base. Neither its first load nor any later
+ * chunk may reach another range with a signed 16-bit displacement. This
+ * keeps register allocation and intra-range displacements independent of
+ * the addresses, even if two ranges exchange order between draws.
+ */
 static bool
-g17g_graphics_program_generate(
+mesh_body_independent(const struct agx3_ioto_uniform_program_desc *desc)
+{
+   for (size_t i = 0; i < desc->range_count; ++i) {
+      for (size_t j = 0; j < i; ++j) {
+         const struct agx3_ioto_uniform_range *a = &desc->ranges[i];
+         const struct agx3_ioto_uniform_range *b = &desc->ranges[j];
+         if (a->address < b->address) {
+            if (b->address - a->address <= INT16_MAX + 2u * a->size_halfs)
+               return false;
+         } else if (a->address - b->address <= INT16_MAX + 2u * b->size_halfs) {
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+mesh_body_reuse(enum agx_chip chip,
+                const struct agx3_ioto_uniform_program_desc *desc,
+                const struct agx3_g17g_mesh_body_cache *entry,
+                struct g17g_program_body *body)
+{
+   STATIC_ASSERT(sizeof(entry->bytes) <= sizeof(body->bytes));
+   if (!entry->size || entry->size > sizeof(entry->bytes) ||
+       entry->first_copy > entry->size || entry->chip != chip ||
+       entry->count != desc->range_count)
+      return false;
+
+   memcpy(body->bytes, entry->bytes, entry->size);
+   for (size_t i = 0; i < entry->count; ++i) {
+      const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
+      if (range->start_halfs != entry->ranges[i].start_halfs ||
+          range->size_halfs != entry->ranges[i].size_halfs)
+         return false;
+
+      const struct agx_ioto_load_relocation *r = &entry->relocations[i];
+      if (r->offset > entry->size ||
+          r->low_length + r->high_length > entry->size - r->offset ||
+          r->address != entry->ranges[i].address)
+         return false;
+      if (r->address == range->address)
+         continue;
+
+      /* Short and long LDIMMs are not interchangeable in the schedule. */
+      uint8_t imm[AGX_IOTO_LOAD_LDIMM_MAX_SIZE], len;
+      if (!agx_ioto_load_pack_ldimm(chip, r->dest_half, (uint32_t)range->address,
+                                    imm, &len) || len != r->low_length)
+         return false;
+      memcpy(body->bytes + r->offset, imm, len);
+      if (!agx_ioto_load_pack_ldimm(chip, r->dest_half + 2, range->address >> 32,
+                                    imm, &len) || len != r->high_length)
+         return false;
+      memcpy(body->bytes + r->offset + r->low_length, imm, len);
+   }
+   body->first_copy = entry->first_copy;
+   body->size = entry->size;
+   return true;
+}
+
+static bool
+g17g_program_body_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    enum agx_ioto_g17g_program_stage stage,
-   struct agx3_g17p_graphics_program *program,
-   struct agx3_g17p_graphics_program_template *template)
+   struct agx3_g17p_graphics_program_template *template,
+   struct agx3_g17g_mesh_body_cache *entry,
+   struct g17g_program_body *body)
 {
-   size_t bound;
    const bool mesh = stage == AGX_IOTO_G17G_PROGRAM_MESH ||
                      stage == AGX_IOTO_G17G_PROGRAM_OBJECT;
    if (!agx_chip_g17_m5(chip) ||
-       !desc || !program || (mesh && desc->fragment) ||
+       !desc || (mesh && desc->fragment) ||
        !desc->shader_binary_size ||
        desc->preloaded_root ||
        (desc->cprog_inputs && desc->cprog_inputs->count &&
@@ -79,7 +151,7 @@ g17g_graphics_program_generate(
          desc->imageblock.sample_size_B * desc->imageblock.nr_samples *
             desc->imageblock.tile_size_px > 65536)) ||
        !agx3_g17g_graphics_program_bound(chip, desc->uniform_ranges,
-                                          desc->uniform_range_count, &bound))
+                                          desc->uniform_range_count, &body->bound))
       return false;
 
 
@@ -144,11 +216,10 @@ g17g_graphics_program_generate(
                             AGX_IOTO_LDSHDR_SIZE, AGX_IOTO_SPECTPR_SIZE))
       return false;
 
-   uint8_t body[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
    struct agx_ioto_inflight_load loads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
-   size_t relocation_count = 0;
+   body->relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
       .program_va = desc->program_va,
       .ranges = desc->uniform_ranges,
@@ -156,33 +227,85 @@ g17g_graphics_program_generate(
       .patchable = desc->patchable,
       .cprog_inputs = desc->cprog_inputs,
    };
-   const struct agx3_ioto_uniform_program_workspace workspace = {
-      .body = body, .body_capacity = sizeof(body),
+   body->first_copy = 0;
+   struct agx3_ioto_uniform_program_workspace workspace = {
+      .body = body->bytes, .body_capacity = sizeof(body->bytes),
       .loads = loads, .load_capacity = ARRAY_SIZE(loads),
       .sort = sort, .sort_capacity = ARRAY_SIZE(sort),
       .cache = cache, .cache_capacity = ARRAY_SIZE(cache),
       .relocations = template ? template->relocations : NULL,
       .relocation_capacity = template ? ARRAY_SIZE(template->relocations) : 0,
-      .relocation_count = &relocation_count,
+      .relocation_count = &body->relocation_count,
+      .first_copy_offset = &body->first_copy,
    };
    size_t input_bound, input_chunks;
    if (!agx3_ioto_uniform_program_desc_body_bound(
           chip, &load_desc, &input_bound, &input_chunks) ||
-       input_chunks > ARRAY_SIZE(loads) || input_bound > sizeof(body))
+       input_chunks > ARRAY_SIZE(loads) || input_bound > sizeof(body->bytes))
       return false;
    /* The existing range bound excludes import stores and CProg suffix.
     * The public program buffer is the transactional final bound here. */
    if (desc->constant_program.code_size)
-      bound = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
-   size_t body_size, copy_offset, written;
-   struct agx3_g17p_graphics_program staged = {0};
+      body->bound = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
+
+   body->tail = tail;
+   /* Only native mesh uploads supply an entry. Cache the uniform body
+    * alone, keeping all state packing and USC composition per draw. */
+   if (entry && !desc->patchable && load_desc.range_count &&
+       load_desc.range_count <= ARRAY_SIZE(entry->ranges) &&
+       input_chunks <= ARRAY_SIZE(entry->relocations) &&
+       mesh_body_independent(&load_desc)) {
+      if (mesh_body_reuse(chip, &load_desc, entry, body))
+         return true;
+
+      /* One relocation at most per load chunk, including round rollover. */
+      entry->size = 0;
+      workspace.relocations = entry->relocations;
+      workspace.relocation_capacity = ARRAY_SIZE(entry->relocations);
+   } else {
+      entry = NULL;
+   }
+
+   size_t copy_offset;
    if (!agx3_ioto_uniform_program_body_generate(
-          chip, &load_desc, workspace, &body_size, &copy_offset) ||
-       !agx_ioto_m5_resource_program_compose_classes(
-          chip, desc->usc_clusters, desc->program_va, body, body_size, &tail,
-          stage, MAX2(desc->colour_classes, 1),
+          chip, &load_desc, workspace, &body->size, &copy_offset))
+      return false;
+
+   if (entry && body->relocation_count == load_desc.range_count &&
+       body->size <= sizeof(entry->bytes)) {
+      for (size_t i = 0; i < load_desc.range_count; ++i) {
+         if (entry->relocations[i].address != load_desc.ranges[i].address)
+            return true;
+         entry->ranges[i] = load_desc.ranges[i];
+      }
+      memcpy(entry->bytes, body->bytes, body->size);
+      entry->chip = chip;
+      entry->count = load_desc.range_count;
+      entry->first_copy = body->first_copy;
+      entry->size = body->size;
+   }
+   return true;
+}
+
+static bool
+g17g_graphics_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   enum agx_ioto_g17g_program_stage stage,
+   struct agx3_g17p_graphics_program *program,
+   struct agx3_g17p_graphics_program_template *template)
+{
+   struct g17g_program_body body;
+   if (!program ||
+       !g17g_program_body_generate(chip, desc, stage, template, NULL, &body))
+      return false;
+
+   size_t written;
+   struct agx3_g17p_graphics_program staged = {0};
+   if (!agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+          chip, desc->usc_clusters, desc->program_va, body.bytes, body.size,
+          body.first_copy, &body.tail, stage, MAX2(desc->colour_classes, 1),
           staged.bytes, sizeof(staged.bytes), &written) ||
-       written > bound || written > UINT16_MAX)
+       written > body.bound || written > UINT16_MAX)
       return false;
    /* The retained native compute loader executes the profile callback before
     * publishing CProg input TPS. The callback context effect is
@@ -201,12 +324,12 @@ g17g_graphics_program_generate(
       const size_t prefix_size = state_size + helper_size;
       const size_t end_size = AGX_IOTO_PROGRAM_TERMINATE_SIZE;
       uint8_t helper[AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE];
-      if (written != body_size + prefix_size + end_size)
+      if (written != body.size + prefix_size + end_size)
          return false;
-      memcpy(helper, staged.bytes + body_size + state_size, helper_size);
-      memcpy(staged.bytes, tail.bytes, state_size);
+      memcpy(helper, staged.bytes + body.size + state_size, helper_size);
+      memcpy(staged.bytes, body.tail.bytes, state_size);
       memcpy(staged.bytes + state_size, helper, helper_size);
-      memcpy(staged.bytes + prefix_size, body, body_size);
+      memcpy(staged.bytes + prefix_size, body.bytes, body.size);
    }
    const size_t constant_suffix_offset = written - AGX_IOTO_PROGRAM_TERMINATE_SIZE;
    if (desc->constant_program.code_size) {
@@ -226,30 +349,69 @@ g17g_graphics_program_generate(
    if (template) {
       /* A large uniform pool can flush an earlier allocation round.
        * Initialize shader state before its copies too, then relocate every
-       * later address materialization past the inserted state prefix. */
-      size_t first_copy;
-      if (!agx_ioto_program_first_copy_offset(chip, body, body_size, &first_copy))
-         return false;
+       * later address materialization past the inserted state prefix.
+       * first_copy was already established during body generation. */
       const size_t prefix = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
          (stage == AGX_IOTO_G17G_PROGRAM_COMPUTE ? 0 :
           AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE);
-      for (size_t i = 0; i < relocation_count; ++i) {
+      for (size_t i = 0; i < body.relocation_count; ++i) {
          struct agx_ioto_load_relocation *r = &template->relocations[i];
          if (compute_cprog) {
             r->offset += AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
                          AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
-         } else if (r->offset >= first_copy) {
+         } else if (r->offset >= body.first_copy) {
             r->offset += prefix;
-         } else if (r->offset + r->low_length + r->high_length > first_copy) {
+         } else if (r->offset + r->low_length + r->high_length > body.first_copy) {
             return false;
          }
       }
-      template->relocation_count = relocation_count;
+      template->relocation_count = body.relocation_count;
       template->constant_suffix_offset = constant_suffix_offset;
    }
    staged.length = written;
    *program = staged;
    return true;
+}
+
+bool
+agx3_g17g_mesh_program_upload(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   bool object, struct agx3_g17g_mesh_body_cache *cache,
+   void *dst, size_t capacity, size_t *written)
+{
+   /* Reject wrapping spans and a length store inside the USC allocation
+    * before the composer can publish any bytes. */
+   const uintptr_t start = (uintptr_t)dst, len = (uintptr_t)written;
+   if (!desc || desc->cprog_inputs || desc->constant_program.code_size ||
+       desc->preshader || !dst || !written || capacity > UINTPTR_MAX - start ||
+       len % _Alignof(size_t) || len > UINTPTR_MAX - sizeof(*written) ||
+       (start < len + sizeof(*written) && len < start + capacity))
+      return false;
+
+   /* A miss may populate the scratch even when composition later fails.
+    * Never let that change either output. */
+   if (cache) {
+      const uintptr_t base = (uintptr_t)cache;
+      if (base % _Alignof(struct agx3_g17g_mesh_body_cache) ||
+          base > UINTPTR_MAX - sizeof(*cache) ||
+          (start < base + sizeof(*cache) && base < start + capacity) ||
+          (len < base + sizeof(*cache) && base < len + sizeof(*written)))
+         return false;
+   }
+
+   const enum agx_ioto_g17g_program_stage stage =
+      object ? AGX_IOTO_G17G_PROGRAM_OBJECT : AGX_IOTO_G17G_PROGRAM_MESH;
+   struct g17g_program_body body;
+   if (!g17g_program_body_generate(chip, desc, stage, NULL, cache, &body))
+      return false;
+
+   /* No suffix fixups or relocations. The composer checks both limits
+    * before the first write to the USC allocation. */
+   STATIC_ASSERT(AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE <= UINT16_MAX);
+   return agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+      chip, desc->usc_clusters, desc->program_va, body.bytes, body.size,
+      body.first_copy, &body.tail, stage, 1, dst, MIN2(capacity, body.bound),
+      written);
 }
 
 bool
@@ -364,14 +526,18 @@ agx3_g17g_vertex_inline_imm_program_generate(
    const uint16_t *uniform_halfs, const uint32_t *initial_values,
    unsigned dword_count, struct agx3_inline_imm_program *program)
 {
-   if (!agx_chip_g17_m5(chip) || !desc || !uniform_halfs || !program ||
+   const bool is_agx3d = agx_chip_is_agx3d(chip);
+   const enum agx_chip emit_chip = is_agx3d ? AGX_CHIP_G17G : chip;
+   if (!agx_chip_hal300_path(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
        desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
        desc->preshader || desc->threadgroup_memory_size_B ||
        !desc->shader_binary_size || !desc->nr_gprs || desc->nr_gprs > 256 ||
-       desc->scratch_size > UINT16_MAX * 4u || !desc->compiler_d_valid ||
-       desc->compiler_d > 512)
+       (is_agx3d ? desc->scratch_size != 0
+                 : desc->scratch_size > UINT16_MAX * 4u) ||
+       !desc->compiler_d_valid ||
+       desc->compiler_d > (is_agx3d ? 256u : 512u))
       return false;
 
    static const uint8_t vertex_speclm[AGX_IOTO_SPECLM_SIZE] = {
@@ -395,11 +561,11 @@ agx3_g17g_vertex_inline_imm_program_generate(
       .length = AGX_IOTO_STATE_TAIL_TYPE0_SIZE,
    };
    memcpy(tail.bytes, vertex_speclm, AGX_IOTO_SPECLM_SIZE);
-   if (!agx_ioto_state_pack_ldshdr(chip, &ldshdr,
+   if (!agx_ioto_state_pack_ldshdr(emit_chip, &ldshdr,
                                    tail.bytes + AGX_IOTO_SPECLM_SIZE,
                                    AGX_IOTO_LDSHDR_SIZE) ||
        !agx_ioto_state_pack_spectpr(
-          chip, &spectpr,
+          emit_chip, &spectpr,
           tail.bytes + AGX_IOTO_SPECLM_SIZE + AGX_IOTO_LDSHDR_SIZE,
           AGX_IOTO_SPECTPR_SIZE))
       return false;
@@ -437,11 +603,17 @@ agx3_g17g_vertex_inline_imm_program_generate(
    }
 
    size_t written = 0;
-   if (!agx_ioto_m5_resource_program_compose_classes(
-          chip, desc->usc_clusters, desc->program_va, body, copy_pos, &tail,
-          AGX_IOTO_G17G_PROGRAM_VERTEX, 1, staged.program.bytes,
-          sizeof(staged.program.bytes), &written) ||
-       written > sizeof(staged.program.bytes) || written > UINT16_MAX)
+   const bool composed = is_agx3d
+      ? agx_ioto_g17g_resource_program_compose_classes(
+           desc->program_va, body, copy_pos, &tail,
+           AGX_IOTO_G17G_PROGRAM_VERTEX, 1, staged.program.bytes,
+           sizeof(staged.program.bytes), &written)
+      : agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+           chip, desc->usc_clusters, desc->program_va, body, copy_pos,
+           pre_copy_size, &tail, AGX_IOTO_G17G_PROGRAM_VERTEX, 1,
+           staged.program.bytes, sizeof(staged.program.bytes), &written);
+   if (!composed || written > sizeof(staged.program.bytes) ||
+       written > UINT16_MAX)
       return false;
 
    staged.program.length = (uint16_t)written;

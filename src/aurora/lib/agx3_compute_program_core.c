@@ -10,9 +10,6 @@
 #include <assert.h>
 #include <string.h>
 
-_Static_assert(AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE ==
-                  AGX3_CDM_DIRECT_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE,
-               "G17S dispatch size must cover launch plus barrier");
 _Static_assert(AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE ==
                   AGX3_CDM_DIRECT_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE,
                "G17P native dispatch size must cover launch plus barrier");
@@ -310,10 +307,10 @@ agx3_g17p_native_compute_dispatch_append(
 }
 
 bool
-agx3_g17g_native_compute_dispatch_append(
+agx3_g17g_native_compute_dispatch_append_ex(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
-   struct agx3_compute_dispatch_sink *sink)
+   bool flush_memory, struct agx3_compute_dispatch_sink *sink)
 {
    if (!program || !agx_chip_m5_paths(program->chip) ||
        !program->g17g_native_compute_live_bound)
@@ -322,9 +319,20 @@ agx3_g17g_native_compute_dispatch_append(
    const struct agx3_cdm_barrier_info barrier = {
       .chip = program->chip,
       .flags = barrier_flags,
+      .flush_memory = flush_memory,
    };
    return agx3_native_compute_dispatch_append_common(program, grid, &barrier,
                                                      sink);
+}
+
+bool
+agx3_g17g_native_compute_dispatch_append(
+   const struct agx3_compute_program *program,
+   const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   return agx3_g17g_native_compute_dispatch_append_ex(
+      program, grid, barrier_flags, false, sink);
 }
 
 bool
@@ -622,157 +630,6 @@ agx3_g17p_native_indirect_compute_dispatch_append(
           agx3_native_indirect_compute_dispatch_size(program->chip));
    memcpy(sink->data + sink->length, staged, helper_sink.length);
    sink->length += helper_sink.length;
-   return true;
-}
-
-bool
-agx3_g17s_minimal_compute_program_prepare(
-   const struct agx3_g17s_minimal_compute_program_desc *desc, void *output,
-   size_t capacity, size_t *written, struct agx3_compute_program *program)
-{
-   if (!desc || !output || !written || !program ||
-       spans_overlap(output, capacity, desc, sizeof(*desc)) ||
-       spans_overlap(output, capacity, program, sizeof(*program)) ||
-       spans_overlap(output, capacity, written, sizeof(*written)) ||
-       spans_overlap(program, sizeof(*program), written, sizeof(*written)))
-      return false;
-
-   /* G17S live witness: a uniform load from a user buffer.  Exact arguments
-    * are (w1..w6) = (4, 1, 0, 0x20000001, 0, 0).  The binding tag is
-    * constructed from user-buffer index one; keep only caller-visible/raw
-    * UniformData axes here and fail closed on every other layout. */
-   if (desc->root_uniform.user_buffer_binding != 1 ||
-       desc->root_uniform.byte_offset != 0 ||
-       desc->root_uniform.uniform_data_destination != 4 ||
-       desc->root_uniform.uniform_data_count != 1 ||
-       desc->root_uniform.temporary_base != 0)
-      return false;
-
-   struct agx3_cdm_direct_template launch_template;
-   if (!agx3_cdm_direct_template_build_from_sources(&desc->launch_sources,
-                                                    &launch_template))
-      return false;
-
-   size_t staged_written;
-   if (!agx_ioto_g17s_minimal_compute_program_compose(
-          desc->program_va, desc->shader_va, output, capacity,
-          &staged_written))
-      return false;
-
-   *program = (struct agx3_compute_program){
-      .chip = AGX_CHIP_G17S,
-      .program_va = desc->program_va,
-      .shader_va = desc->shader_va,
-      .launch_template = launch_template,
-   };
-   *written = staged_written;
-   return true;
-}
-
-/* Narrow production condition for the independently witnessed G17S minimal
- * root-uniform program.  This does not imply chip-wide Ioto load readiness. */
-bool
-agx3_g17s_minimal_compute_dispatch_ready(enum agx_chip chip)
-{
-   return chip == AGX_CHIP_G17S;
-}
-
-bool
-agx3_g17s_minimal_compute_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   struct agx3_compute_dispatch_sink *sink)
-{
-   if (!program || !grid || !sink ||
-       (sink->capacity != 0 && !sink->data) || sink->length > sink->capacity ||
-       AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE >
-          sink->capacity - sink->length ||
-       !agx3_g17s_minimal_compute_dispatch_ready(program->chip) ||
-       !program->g17s_minimal_live_admitted)
-      return false;
-
-   uint8_t staged[AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE];
-   if (!agx3_compute_program_pack_direct_launch(program, grid, staged))
-      return false;
-
-   const struct agx3_cdm_barrier_info barrier = {
-      .chip = AGX_CHIP_G17S,
-      .flags = 5,
-   };
-   if (!agx3_cdm_barrier_pack(&barrier,
-                              staged + AGX3_CDM_DIRECT_LAUNCH_SIZE))
-      return false;
-
-   memcpy(sink->data + sink->length, staged, sizeof(staged));
-   sink->length += sizeof(staged);
-   return true;
-}
-
-bool
-agx3_g17s_minimal_compute_program_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program)
-{
-   if (chip != AGX_CHIP_G17S || !desc || !upload || !upload->cpu ||
-       !written || !program ||
-       spans_overlap(upload->cpu, upload->capacity, upload, sizeof(*upload)) ||
-       ((uintptr_t)upload->cpu & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       upload->gpu_va != desc->program_va)
-      return false;
-
-   return agx3_g17s_minimal_compute_program_prepare(
-      desc, upload->cpu, upload->capacity, written, program);
-}
-
-bool
-agx3_g17s_minimal_compute_program_live_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program)
-{
-   if (chip != AGX_CHIP_G17S || !desc || !resources || !upload ||
-       !upload->cpu || !written || !program ||
-       spans_overlap(upload->cpu, upload->capacity, desc, sizeof(*desc)) ||
-       spans_overlap(upload->cpu, upload->capacity, resources,
-                     sizeof(*resources)) ||
-       spans_overlap(upload->cpu, upload->capacity, upload, sizeof(*upload)) ||
-       spans_overlap(upload->cpu, upload->capacity, program,
-                     sizeof(*program)) ||
-       spans_overlap(upload->cpu, upload->capacity, written,
-                     sizeof(*written)) ||
-       spans_overlap(program, sizeof(*program), written, sizeof(*written)) ||
-       ((uintptr_t)upload->cpu & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       upload->gpu_va != desc->program_va ||
-       desc->root_uniform.user_buffer_binding != 1 ||
-       desc->root_uniform.byte_offset != 0 ||
-       desc->root_uniform.uniform_data_destination != 4 ||
-       desc->root_uniform.uniform_data_count != 1 ||
-       desc->root_uniform.temporary_base != 0)
-      return false;
-
-   struct agx3_cdm_direct_template launch_template;
-   if (!agx3_cdm_direct_template_build_from_sources(&desc->launch_sources,
-                                                    &launch_template))
-      return false;
-
-   size_t staged_written;
-   if (!agx_ioto_g17s_minimal_compute_program_compose_resources(
-          desc->program_va, desc->shader_va, resources, upload->cpu,
-          upload->capacity, &staged_written))
-      return false;
-
-   *program = (struct agx3_compute_program){
-      .chip = AGX_CHIP_G17S,
-      .program_va = desc->program_va,
-      .shader_va = desc->shader_va,
-      .launch_template = launch_template,
-      .g17s_minimal_live_admitted = true,
-   };
-   *written = staged_written;
    return true;
 }
 

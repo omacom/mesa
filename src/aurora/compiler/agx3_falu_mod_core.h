@@ -114,6 +114,15 @@ bool agx3_falu_narrow_f32(enum agx_isa_encoding enc, uint16_t dest, uint16_t src
                          bool saturate, const struct agx3_falu_runtime *runtime,
                          uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len);
 
+/* The same conversion rounding toward zero (field 15 = 1, AGX3B and AGX3C):
+ * nir_op_f2f16_rtz, including a float colour narrowed into a 16-bit float
+ * tile. Only the longest f32add form encodes it. */
+bool agx3_falu_narrow_f32_rtz(enum agx_isa_encoding enc, uint16_t dest,
+                              uint16_t src, bool saturate,
+                              const struct agx3_falu_runtime *runtime,
+                              uint8_t out[AGX3_FALU_MOD_MAX_LENGTH],
+                              uint8_t *len);
+
 /* minifloat - src, narrowed to a half. Runtime source0 describes src. */
 bool agx3_falu_narrow_imm_sub_f32(enum agx_isa_encoding enc, uint16_t dest,
                                  uint8_t minifloat, uint16_t src,

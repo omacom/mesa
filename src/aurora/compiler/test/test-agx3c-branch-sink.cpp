@@ -706,4 +706,288 @@ TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePostIfUse)
    ralloc_free(b.shader);
 }
 
+
+TEST(Agx3cBranchSink, Agx2LateOptimizeSinksConditionalBufferLoad)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_late_sink_cond_load");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+   /* Non-reorderable buffer load consumed exclusively inside the then-arm. */
+   nir_def *val = make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                                   (gl_access_qualifier)0);
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      nir_def *scaled = nir_fmul(&b, val, nir_imm_float(&b, 2.0f));
+      make_store_global(&b, scaled, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_GE(count_ifs(b.shader), 1u);
+   EXPECT_EQ(count_load_agx_inside_if(b.shader), 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+static nir_def *
+make_tex2d(nir_builder *b, nir_texop op, nir_def *coord)
+{
+   const bool has_lod = (op == nir_texop_txf || op == nir_texop_txl);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, has_lod ? 2 : 1);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (has_lod) {
+      nir_def *lod = op == nir_texop_txf ? nir_imm_int(b, 0)
+                                         : nir_imm_float(b, 0.0f);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   }
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+TEST(Agx3cBranchSink, PreserveIndependentComputeFetches)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "compute-fetch-pair");
+   b.shader->info.workgroup_size[0] = 32;
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *a = make_tex2d(&b, nir_texop_txf, nir_vec2(&b, tid, tid));
+   nir_def *z = make_tex2d(&b, nir_texop_txf,
+                            nir_vec2(&b, tid, nir_imm_int(&b, 1)));
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   make_store_global(&b, nir_channel(&b, z, 0), base, 4);
+   nir_pop_if(&b, NULL);
+   make_store_global(&b, nir_channel(&b, a, 0), nir_iadd_imm(&b, base, 4), 4);
+
+   agx_nir_opt_sink_conditional_loads(b.shader);
+   nir_validate_shader(b.shader, "after compute fetch pair");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(z)));
+   ralloc_free(b.shader);
+}
+
+TEST(Agx3cBranchSink, SinkConditionalLoadsHandlesSharedAndImageLoadsAndHazards)
+{
+   /* 1. Shared load + dependent txf cascade-sink into the consuming if arm. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-shared-tex-chain");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 256;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+      nir_def *sh = nir_load_shared(&b, 2, 32, nir_ishl_imm(&b, tid, 3),
+                                    .base = 0, .align_mul = 8);
+      nir_def *tx = make_tex2d(&b, nir_texop_txf, sh);
+
+      nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+      make_store_global(&b, nir_channel(&b, tx, 0), nir_iadd(&b, out_base, off),
+                        4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_sink_conditional_loads(b.shader));
+      nir_validate_shader(b.shader, "after sink shared+txf chain");
+      EXPECT_TRUE(instr_inside_if(nir_def_instr(sh)));
+      EXPECT_TRUE(instr_inside_if(nir_def_instr(tx)));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Intervening store_shared or ACCESS_COHERENT blocks load_shared sink. */
+   for (bool coherent : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-shared-hazard");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 256;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+      nir_def *sh = nir_load_shared(
+         &b, 1, 32, nir_ishl_imm(&b, tid, 2), .base = 0,
+         .access = coherent ? ACCESS_COHERENT : (gl_access_qualifier)0,
+         .align_mul = 4);
+      if (!coherent)
+         nir_store_shared(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                          .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+      make_store_global(&b, sh, nir_iadd(&b, out_base, off), 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+      nir_validate_shader(b.shader, "after sink shared hazard");
+      EXPECT_FALSE(instr_inside_if(nir_def_instr(sh)));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Non-reorderable bindless_image_load sinks cleanly unless an image
+    *    store intervenes or ACCESS_COHERENT is set. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool store_before_if = (mode == 1);
+      const bool coherent = (mode == 2);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-image-load");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+      nir_def *handle = nir_imm_int(&b, 1);
+      nir_def *coord = nir_vec4(&b, tid, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      nir_def *sample = nir_undef(&b, 1, 32);
+      nir_def *lod = nir_imm_int(&b, 0);
+
+      nir_def *img = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, sample, lod,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .access = coherent ? ACCESS_COHERENT : (gl_access_qualifier)0,
+         .dest_type = nir_type_float32);
+      if (store_before_if) {
+         nir_bindless_image_store(
+            &b, handle, coord, sample, nir_imm_vec4(&b, 0, 0, 0, 0), lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D,
+            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_type = nir_type_float32);
+      }
+
+      nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+      make_store_global(&b, nir_channel(&b, img, 0),
+                        nir_iadd(&b, out_base, off), 4);
+      nir_pop_if(&b, NULL);
+
+      const bool moved = agx_nir_opt_sink_conditional_loads(b.shader);
+      nir_validate_shader(b.shader, "after sink image load");
+      EXPECT_EQ(moved, mode == 0);
+      EXPECT_EQ(instr_inside_if(nir_def_instr(img)), mode == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Agx3cBranchSink, SinkConditionalLoadsRespectsPreambleAndDerivatives)
+{
+   /* 1. Uniform txf stays outside a divergent if (preserves preamble hoisting),
+    *    but sinks cleanly into a uniform if. */
+   for (bool uniform_if : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-uniform-txf");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *ucond = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+      nir_def *utex = make_tex2d(&b, nir_texop_txf,
+                                 nir_vec2(&b, ucond, nir_imm_int(&b, 0)));
+
+      nir_def *cond = uniform_if ? nir_ine_imm(&b, ucond, 0)
+                                 : nir_ine_imm(&b, tid, 0);
+      nir_push_if(&b, cond);
+      make_store_global(&b, nir_channel(&b, utex, 0),
+                        nir_iadd(&b, out_base, off), 4);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      const bool moved = agx_nir_opt_sink_conditional_loads(b.shader);
+      nir_validate_shader(b.shader, "after uniform txf sink check");
+      EXPECT_EQ(moved, uniform_if);
+      EXPECT_EQ(instr_inside_if(nir_def_instr(utex)), uniform_if);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Without live divergence metadata (and with nir_jump_return present,
+    *    which nir_divergence_analysis() cannot run on), the pass must not
+    *    crash and still sinks non-preamble loads safely. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-with-return");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 256;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+      nir_def *sh = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, tid, 2),
+                                    .base = 0, .align_mul = 4);
+      nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+      make_store_global(&b, sh, nir_iadd(&b, out_base, off), 4);
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_sink_conditional_loads(b.shader));
+      nir_validate_shader(b.shader, "after sink with return");
+      EXPECT_TRUE(instr_inside_if(nir_def_instr(sh)));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Implicit-derivative texture sample must never sink, and a load
+    *    consumed directly by ddx inside a divergent if must stay outside. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-deriv-guard");
+      nir_def *pos = nir_load_frag_coord(&b);
+      nir_def *uv = nir_trim_vector(&b, pos, 2);
+      nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *idx = nir_f2u32(&b, nir_channel(&b, pos, 0));
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, idx, 2));
+
+      nir_def *implicit_tex = make_tex2d(&b, nir_texop_tex, uv);
+      nir_def *buf_val =
+         make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                          (gl_access_qualifier)0);
+
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, pos, 0), 16.0f));
+      nir_def *dx = nir_ddx(&b, buf_val);
+      nir_def *sum = nir_fadd(&b, nir_channel(&b, implicit_tex, 0), dx);
+      make_store_global(&b, sum, nir_iadd(&b, out_base, off), 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+      nir_validate_shader(b.shader, "after deriv guard check");
+      EXPECT_FALSE(instr_inside_if(nir_def_instr(implicit_tex)));
+      EXPECT_FALSE(instr_inside_if(nir_def_instr(buf_val)));
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */

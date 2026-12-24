@@ -306,49 +306,146 @@ test_multi_impl_with_preamble(void)
    ralloc_free(b.shader);
 }
 
-/* 5. Negative: non-unit step IV (`iv += 2`) must NOT strength-reduce `m += iv * val`. */
+/* 5. General loop-invariant step IV (`iv += 2`) strength-reduces cleanly,
+ *    while loop-variant step (`iv += val`) and non-zero sum_init with
+ *    non-unit step (`step == 2`) are rejected. */
 static void
-test_negative_non_unit_step_iv(void)
+test_step2_and_variant_step_iv(void)
 {
-   nir_builder b =
-      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "step2");
+   /* Case A: constant step = 2 with zero-initialized sum_phi -> strength-reduced. */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "step2");
 
-   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
-   nir_def *base = nir_imm_int64(&b, 0x90000);
-   nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *base = nir_imm_int64(&b, 0x90000);
+      nir_def *zero = nir_imm_int(&b, 0);
 
-   nir_block *pre = nir_cursor_current_block(b.cursor);
-   nir_loop *loop = nir_push_loop(&b);
-   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
-   nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
-   nir_phi_instr *m_phi = make_phi(&b, pre, zero, 32);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *m_phi = make_phi(&b, pre, zero, 32);
 
-   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
-   nir_jump(&b, nir_jump_break);
-   nir_pop_if(&b, NULL);
+      nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
 
-   nir_block *body = nir_cursor_current_block(b.cursor);
-   nir_def *val = nir_load_global(&b, 1, 32,
-                                  nir_iadd(&b, base, nir_u2u64(&b, &iv_phi->def)),
-                                  .align_mul = 4);
-   nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
-   nir_def *m_next = nir_iadd(&b, &m_phi->def, nir_imul(&b, &iv_phi->def, val));
-   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 2);
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *val = nir_load_global(&b, 1, 32,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &iv_phi->def)),
+                                     .align_mul = 4);
+      nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+      nir_def *m_next = nir_iadd(&b, &m_phi->def, nir_imul(&b, &iv_phi->def, val));
+      nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 2);
 
-   finish_phi(iv_phi, body, iv_next);
-   finish_phi(sum_phi, body, sum_next);
-   finish_phi(m_phi, body, m_next);
-   nir_pop_loop(&b, loop);
+      finish_phi(iv_phi, body, iv_next);
+      finish_phi(sum_phi, body, sum_next);
+      finish_phi(m_phi, body, m_next);
+      nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
-                    nir_imm_int64(&b, 0xa0000), .write_mask = 3, .align_mul = 4);
+      nir_block *exit_blk = nir_cursor_current_block(b.cursor);
+      nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
+                       nir_imm_int64(&b, 0xa0000), .write_mask = 3, .align_mul = 4);
 
-   nir_validate_shader(b.shader, "before step2");
-   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
-   nir_validate_shader(b.shader, "after step2");
-   CHECK(count_alu_op_in_block(body, nir_op_imul) == 1);
+      nir_validate_shader(b.shader, "before step2");
+      CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after step2");
+      nir_opt_dce(b.shader);
+      CHECK(count_alu_op_in_block(body, nir_op_imul) == 0);
+      /* Exit computes (iv_exit - 2) * sum_exit - 2 * w_exit -> 2 imuls. */
+      CHECK(count_alu_op_in_block(exit_blk, nir_op_imul) == 2);
 
-   ralloc_free(b.shader);
+      ralloc_free(b.shader);
+   }
+
+   /* Case B (negative): loop-variant step `iv += val` must NOT transform. */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "step_var");
+
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *base = nir_imm_int64(&b, 0x90000);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *m_phi = make_phi(&b, pre, zero, 32);
+
+      nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *val = nir_load_global(&b, 1, 32,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &iv_phi->def)),
+                                     .align_mul = 4);
+      nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+      nir_def *m_next = nir_iadd(&b, &m_phi->def, nir_imul(&b, &iv_phi->def, val));
+      nir_def *iv_next = nir_iadd(&b, &iv_phi->def, val);
+
+      finish_phi(iv_phi, body, iv_next);
+      finish_phi(sum_phi, body, sum_next);
+      finish_phi(m_phi, body, m_next);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
+                       nir_imm_int64(&b, 0xa0000), .write_mask = 3, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before step_var");
+      CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after step_var");
+      CHECK(count_alu_op_in_block(body, nir_op_imul) == 1);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Case C (negative): non-zero sum_init with step == 2 cannot recover trip
+    * count mod 2^32 from (iv_exit - iv_init) and must NOT transform. */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "step2_nz");
+
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *sum0 = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *base = nir_imm_int64(&b, 0x90000);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *sum_phi = make_phi(&b, pre, sum0, 32);
+      nir_phi_instr *m_phi = make_phi(&b, pre, zero, 32);
+
+      nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *val = nir_load_global(&b, 1, 32,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &iv_phi->def)),
+                                     .align_mul = 4);
+      nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+      nir_def *m_next = nir_iadd(&b, &m_phi->def, nir_imul(&b, &iv_phi->def, val));
+      nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 2);
+
+      finish_phi(iv_phi, body, iv_next);
+      finish_phi(sum_phi, body, sum_next);
+      finish_phi(m_phi, body, m_next);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
+                       nir_imm_int64(&b, 0xa0000), .write_mask = 3, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before step2_nz");
+      CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after step2_nz");
+      CHECK(count_alu_op_in_block(body, nir_op_imul) == 1);
+
+      ralloc_free(b.shader);
+   }
 }
 
 /* 6. Negative: accumulator used inside loop body outside its own update. */
@@ -1058,6 +1155,355 @@ test_continue_construct_refused(void)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_phis_in_block(nir_block *blk)
+{
+   unsigned n = 0;
+   nir_foreach_phi(phi, blk) {
+      (void)phi;
+      n++;
+   }
+   return n;
+}
+
+/* 17. Subtract-accumulate, invariant shift-accumulate, non-zero companion
+ *     `sum += vec.y`, and vector component matching (plus small-const-shift
+ *     negative guard when no companion sum exists). */
+static void
+test_sub_shift_nonzero_sum_and_vec_component(void)
+{
+   /* Case A: non-zero `sum += vec.y`, `acc_sub -= inv * vec.y`,
+    * `acc_shl += vec.y << k`, and `acc_shl2 -= vec.y << 2` (reusing `sum`). */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "sub_shl");
+
+      nir_def *inv = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *k = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *sum0 = nir_load_preamble(&b, 1, 32, .base = 6);
+      nir_def *base = nir_imm_int64(&b, 0x140000);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+      nir_phi_instr *i_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *sum_phi = make_phi(&b, pre, sum0, 32);
+      nir_phi_instr *sub_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *shl_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *shl2_phi = make_phi(&b, pre, zero, 32);
+
+      nir_push_if(&b, nir_ige(&b, &i_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *vec = nir_load_global(&b, 4, 32,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &i_phi->def)),
+                                     .align_mul = 16);
+      nir_def *sum_next = iadd_vec_comp(&b, &sum_phi->def, vec, 1);
+
+      nir_alu_instr *mul = nir_alu_instr_create(b.shader, nir_op_imul);
+      nir_def_init(&mul->instr, &mul->def, 1, 32);
+      mul->src[0].src = nir_src_for_ssa(inv);
+      mul->src[1].src = nir_src_for_ssa(vec);
+      mul->src[1].swizzle[0] = 1;
+      nir_builder_instr_insert(&b, &mul->instr);
+      nir_def *sub_next = nir_isub(&b, &sub_phi->def, &mul->def);
+
+      nir_alu_instr *shl = nir_alu_instr_create(b.shader, nir_op_ishl);
+      nir_def_init(&shl->instr, &shl->def, 1, 32);
+      shl->src[0].src = nir_src_for_ssa(vec);
+      shl->src[0].swizzle[0] = 1;
+      shl->src[1].src = nir_src_for_ssa(k);
+      nir_builder_instr_insert(&b, &shl->instr);
+      nir_def *shl_next = nir_iadd(&b, &shl_phi->def, &shl->def);
+
+      nir_alu_instr *shl2 = nir_alu_instr_create(b.shader, nir_op_imsubshl_agx);
+      nir_def_init(&shl2->instr, &shl2->def, 1, 32);
+      shl2->src[0].src = nir_src_for_ssa(&shl2_phi->def);
+      shl2->src[1].src = nir_src_for_ssa(nir_imm_int(&b, 1));
+      shl2->src[2].src = nir_src_for_ssa(vec);
+      shl2->src[2].swizzle[0] = 1;
+      shl2->src[3].src = nir_src_for_ssa(nir_imm_int(&b, 2));
+      nir_builder_instr_insert(&b, &shl2->instr);
+
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+      finish_phi(i_phi, body, i_next);
+      finish_phi(sum_phi, body, sum_next);
+      finish_phi(sub_phi, body, sub_next);
+      finish_phi(shl_phi, body, shl_next);
+      finish_phi(shl2_phi, body, &shl2->def);
+      nir_pop_loop(&b, loop);
+
+      nir_block *exit_blk = nir_cursor_current_block(b.cursor);
+      nir_store_global(&b,
+                       nir_vec4(&b, &sum_phi->def, &sub_phi->def,
+                                &shl_phi->def, &shl2_phi->def),
+                       nir_imm_int64(&b, 0x150000), .write_mask = 0xf,
+                       .align_mul = 16);
+
+      nir_validate_shader(b.shader, "before sub_shl");
+      CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after sub_shl");
+      nir_opt_dce(b.shader);
+
+      /* All three derived reductions reuse `sum_phi`: only `i` and `sum` remain. */
+      CHECK(count_phis_in_block(hdr) == 2);
+      CHECK(count_alu_op_in_block(body, nir_op_imul) == 0);
+      CHECK(count_alu_op_in_block(body, nir_op_ishl) == 0);
+      CHECK(count_alu_op_in_block(body, nir_op_imsubshl_agx) == 0);
+      CHECK(count_alu_op_in_block(exit_blk, nir_op_imul) == 1);
+      CHECK(count_alu_op_in_block(exit_blk, nir_op_ishl) == 2);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Case B (negative): standalone `acc += val << 3` with no companion sum
+    * must stay as native imadshl_agx inside the loop. */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "shl_small");
+
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *base = nir_imm_int64(&b, 0x160000);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *i_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *acc_phi = make_phi(&b, pre, zero, 32);
+
+      nir_push_if(&b, nir_ige(&b, &i_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *val = nir_load_global(&b, 1, 32,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &i_phi->def)),
+                                     .align_mul = 4);
+      nir_def *acc_next = nir_iadd(&b, &acc_phi->def, nir_ishl_imm(&b, val, 3));
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+
+      finish_phi(i_phi, body, i_next);
+      finish_phi(acc_phi, body, acc_next);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, &acc_phi->def, nir_imm_int64(&b, 0x170000),
+                       .write_mask = 1, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before shl_small");
+      CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after shl_small");
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* 18. 16-bit countdown linear-IV MAC with non-zero sum_init + shared `w_phi`
+ *     across multiple linear-IV MACs over the same companion `sum_phi`. */
+static void
+test_countdown_16bit_and_shared_w_phi(void)
+{
+   /* Case A: 16-bit countdown `iv -= 1`, non-zero `sum0`, `m -= iv * val`. */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "cd16");
+
+      nir_def *start = nir_u2u16(&b, nir_load_preamble(&b, 1, 32, .base = 0));
+      nir_def *sum0 = nir_u2u16(&b, nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *base = nir_imm_int64(&b, 0x180000);
+      nir_def *zero16 = nir_imm_intN_t(&b, 0, 16);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv_phi = make_phi(&b, pre, start, 16);
+      nir_phi_instr *sum_phi = make_phi(&b, pre, sum0, 16);
+      nir_phi_instr *m_phi = make_phi(&b, pre, zero16, 16);
+
+      nir_push_if(&b, nir_ieq(&b, &iv_phi->def, zero16));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *val = nir_load_global(&b, 1, 16,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &iv_phi->def)),
+                                     .align_mul = 2);
+      nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+      nir_def *m_next = nir_isub(&b, &m_phi->def, nir_imul(&b, &iv_phi->def, val));
+      nir_def *iv_next = nir_isub(&b, &iv_phi->def, nir_imm_intN_t(&b, 1, 16));
+
+      finish_phi(iv_phi, body, iv_next);
+      finish_phi(sum_phi, body, sum_next);
+      finish_phi(m_phi, body, m_next);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
+                       nir_imm_int64(&b, 0x190000), .write_mask = 3, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before cd16");
+      CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after cd16");
+      nir_opt_dce(b.shader);
+      CHECK(count_alu_op_in_block(body, nir_op_imul) == 0);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Case B: Two linear IVs (`i += 1`, `j += stride`) sharing ONE `w_phi`. */
+   {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "shared_w");
+
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *stride = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *base = nir_imm_int64(&b, 0x1a0000);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+      nir_phi_instr *i_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *j_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *m1_phi = make_phi(&b, pre, zero, 32);
+      nir_phi_instr *m2_phi = make_phi(&b, pre, zero, 32);
+
+      nir_push_if(&b, nir_ige(&b, &i_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *body = nir_cursor_current_block(b.cursor);
+      nir_def *val = nir_load_global(&b, 1, 32,
+                                     nir_iadd(&b, base, nir_u2u64(&b, &i_phi->def)),
+                                     .align_mul = 4);
+      nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+      nir_def *m1_next = nir_iadd(&b, &m1_phi->def, nir_imul(&b, &i_phi->def, val));
+      nir_def *m2_next = nir_isub(&b, &m2_phi->def, nir_imul(&b, &j_phi->def, val));
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+      nir_def *j_next = nir_iadd(&b, &j_phi->def, stride);
+
+      finish_phi(i_phi, body, i_next);
+      finish_phi(j_phi, body, j_next);
+      finish_phi(sum_phi, body, sum_next);
+      finish_phi(m1_phi, body, m1_next);
+      finish_phi(m2_phi, body, m2_next);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_vec3(&b, &sum_phi->def, &m1_phi->def, &m2_phi->def),
+                       nir_imm_int64(&b, 0x1b0000), .write_mask = 7, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before shared_w");
+      CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+      nir_validate_shader(b.shader, "after shared_w");
+      nir_opt_dce(b.shader);
+
+      /* Both m1 and m2 eliminated; single shared w_phi added -> 4 phis (i, j, sum, w). */
+      CHECK(count_phis_in_block(hdr) == 4);
+      CHECK(count_alu_op_in_block(body, nir_op_imul) == 0);
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* 19. 2x-unrolled 16-bit Abel prefix-sum chain reassociates cleanly. */
+static void
+test_abel_chain_2x_16bit(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "abel2_16");
+
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *base = nir_imm_int64(&b, 0x1c0000);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *zero16 = nir_imm_intN_t(&b, 0, 16);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *w_phi = make_phi(&b, pre, zero16, 16);
+   nir_phi_instr *s_phi = make_phi(&b, pre, zero16, 16);
+
+   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *v0 = nir_load_global(&b, 1, 16,
+                                 nir_iadd(&b, base, nir_u2u64(&b, &iv_phi->def)),
+                                 .align_mul = 2);
+   nir_def *v1 = nir_load_global(&b, 1, 16,
+                                 nir_iadd(&b, base,
+                                          nir_u2u64(&b, nir_iadd_imm(&b, &iv_phi->def, 2))),
+                                 .align_mul = 2);
+
+   nir_def *w = &w_phi->def;
+   nir_def *s = &s_phi->def;
+   w = nir_iadd(&b, w, s);
+   s = nir_iadd(&b, s, v0);
+   w = nir_iadd(&b, w, s);
+   s = nir_iadd(&b, s, v1);
+
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 4);
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(w_phi, body, w);
+   finish_phi(s_phi, body, s);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_vec2(&b, &w_phi->def, &s_phi->def),
+                    nir_imm_int64(&b, 0x1d0000), .write_mask = 3, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before abel2_16");
+   CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after abel2_16");
+   nir_opt_dce(b.shader);
+   CHECK(count_alu_op_in_block(body, nir_op_ishl) == 1);
+   /* Re-running must be idempotent. */
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_noop_loop_skips_dominance(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "factor_loop_mac_noop_skip_dom");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+
+   nir_push_if(&b, nir_uge(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *v = nir_load_global(&b, 1, 32,
+                                nir_iadd(&b, base,
+                                         nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2))),
+                                .align_mul = 4);
+   nir_def *sum_next = nir_iadd(&b, &sum_phi->def, v);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(sum_phi, body, sum_next);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, &sum_phi->def, base, .align_mul = 4);
+
+   nir_metadata_invalidate(b.shader);
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   CHECK((b.impl->valid_metadata &
+          (nir_metadata_dominance | nir_metadata_block_index)) == 0);
+   nir_validate_shader(b.shader, "after noop_skip_dom");
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1073,7 +1519,7 @@ main(int argc, char **argv)
    if (!only || strcmp(only, "multi_impl") == 0)
       test_multi_impl_with_preamble();
    if (!only || strcmp(only, "step2") == 0)
-      test_negative_non_unit_step_iv();
+      test_step2_and_variant_step_iv();
    if (!only || strcmp(only, "acc_use") == 0)
       test_negative_in_loop_acc_use();
    if (!only || strcmp(only, "nested_if") == 0)
@@ -1096,6 +1542,14 @@ main(int argc, char **argv)
       test_abel_chain_unreachable_loop();
    if (!only || strcmp(only, "cont_construct") == 0)
       test_continue_construct_refused();
+   if (!only || strcmp(only, "sub_shl") == 0)
+      test_sub_shift_nonzero_sum_and_vec_component();
+   if (!only || strcmp(only, "cd16_shared_w") == 0)
+      test_countdown_16bit_and_shared_w_phi();
+   if (!only || strcmp(only, "abel2_16") == 0)
+      test_abel_chain_2x_16bit();
+   if (!only || strcmp(only, "noop_skip_dom") == 0)
+      test_noop_loop_skips_dominance();
 
    if (failures) {
       fprintf(stderr, "%u test failure(s)\n", failures);

@@ -331,6 +331,14 @@ agx_fill_uint4_threads_x(uint32_t count_uint4)
    return count_uint4 ? (((count_uint4 - 1u) >> 2) + 1u) : 0u;
 }
 
+/* Each thread of libagx_copy_uint4() copies up to 4 contiguous uint4s (64 B).
+ * Compute ceil(count_uint4 / 4) without 32-bit overflow up to UINT32_MAX. */
+static inline uint32_t
+agx_copy_uint4_threads_x(uint32_t count_uint4)
+{
+   return count_uint4 ? (((count_uint4 - 1u) >> 2) + 1u) : 0u;
+}
+
 struct agx_border_packed;
 
 void agx_pack_border(struct agx_border_packed *out, const uint32_t in[4],

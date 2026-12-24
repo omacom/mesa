@@ -1634,9 +1634,9 @@ opcode("extr_agx", 0, tuint32,
 # The shift must be <= 4 (domain restriction). For performance, it should be
 # constant.
 opcode("imadshl_agx", 0, tint, [0, 0, 0, 0], [tint, tint, tint, tint], False,
-       "", f"(src0 * src1) + (src2 << src3)")
+       "", "((uint64_t)src0 * (uint64_t)src1) + ((uint64_t)src2 << ((uint64_t)src3 & (sizeof(src2) * 8 - 1)))")
 opcode("imsubshl_agx", 0, tint, [0, 0, 0, 0], [tint, tint, tint, tint], False,
-       "", f"(src0 * src1) - (src2 << src3)")
+       "", "((uint64_t)src0 * (uint64_t)src1) - ((uint64_t)src2 << ((uint64_t)src3 & (sizeof(src2) * 8 - 1)))")
 
 # Address arithmetic instructions: extend, shift, and add
 # Shift must be a small constant.

@@ -100,4 +100,70 @@ hk_g17p_static_no_early_reject(const struct vk_graphics_pipeline_state *state)
    return depth_no_reject && stencil_no_reject;
 }
 
+static inline bool
+hk_blend_factor_reads_dst(VkBlendFactor factor)
+{
+   switch (factor) {
+   case VK_BLEND_FACTOR_DST_COLOR:
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR:
+   case VK_BLEND_FACTOR_DST_ALPHA:
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA:
+   case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+hk_logic_op_reads_dst(VkLogicOp op)
+{
+   switch (op) {
+   case VK_LOGIC_OP_CLEAR:
+   case VK_LOGIC_OP_COPY:
+   case VK_LOGIC_OP_COPY_INVERTED:
+   case VK_LOGIC_OP_SET:
+      return false;
+   default:
+      return true;
+   }
+}
+
+/* Whether a written color attachment genuinely reads the destination tilebuffer
+ * (and therefore already requires AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH when
+ * paired with discard, sacrificing no HSR by running prolog early-Z/S reject). */
+static inline bool
+hk_blend_attachment_reads_dst(const struct vk_color_blend_attachment_state *cb,
+                              unsigned write_mask, bool colormask_full,
+                              bool has_alpha, bool is_pure_integer)
+{
+   if (write_mask == 0)
+      return false;
+
+   if (!colormask_full)
+      return true;
+
+   if (!cb->blend_enable || is_pure_integer)
+      return false;
+
+   if (cb->color_blend_op >= VK_BLEND_OP_ZERO_EXT)
+      return true;
+
+   if ((write_mask & 0x7u) &&
+       (cb->color_blend_op == VK_BLEND_OP_MIN ||
+        cb->color_blend_op == VK_BLEND_OP_MAX ||
+        hk_blend_factor_reads_dst(cb->src_color_blend_factor) ||
+        cb->dst_color_blend_factor != VK_BLEND_FACTOR_ZERO))
+      return true;
+
+   if ((write_mask & 0x8u) && has_alpha &&
+       (cb->alpha_blend_op == VK_BLEND_OP_MIN ||
+        cb->alpha_blend_op == VK_BLEND_OP_MAX ||
+        hk_blend_factor_reads_dst(cb->src_alpha_blend_factor) ||
+        cb->dst_alpha_blend_factor != VK_BLEND_FACTOR_ZERO))
+      return true;
+
+   return false;
+}
+
 #endif /* HK_EARLY_REJECT_H */

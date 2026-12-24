@@ -1267,6 +1267,8 @@ libagx_robust_index_coalesce_empty_jump(
 #define LIBAGX_INDIRECT_VDM_MAX_RELOCS 8u
 #define LIBAGX_INDIRECT_VDM_LANES_PER_DRAW 4u
 
+#define LIBAGX_INDIRECT_IOTO_RELOC_RAW32 4u
+
 struct libagx_indirect_ioto_reloc {
    uint64_t dest_lo;
    uint64_t dest_hi;
@@ -1274,7 +1276,8 @@ struct libagx_indirect_ioto_reloc {
    uint16_t offset;
    /* 0 = DRAW_PARAMS, 1 = DRAW_ID */
    uint8_t kind;
-   /* bit 0: low LDIMM is 2-byte form, bit 1: high LDIMM is 2-byte form */
+   /* bit 0: low LDIMM is 2-byte form, bit 1: high LDIMM is 2-byte form,
+    * bit 2: raw 32-bit little-endian immediate at byte offset 'offset' */
    uint8_t short_mask;
 };
 static_assert(sizeof(struct libagx_indirect_ioto_reloc) == 24,
@@ -1303,9 +1306,11 @@ struct libagx_indirect_vdm_desc {
    uint32_t ioto_copy_dwords;
    uint32_t ioto_stride_B;
    uint32_t reloc_count;
+   uint32_t draw_id_base;
+   uint32_t _pad;
    struct libagx_indirect_ioto_reloc relocs[LIBAGX_INDIRECT_VDM_MAX_RELOCS];
 };
-static_assert(sizeof(struct libagx_indirect_vdm_desc) == 296,
+static_assert(sizeof(struct libagx_indirect_vdm_desc) == 304,
               "indirect VDM builder host/device ABI");
 
 static inline uint64_t
@@ -1344,6 +1349,24 @@ libagx_ioto_patch_dword(uint32_t w, uint32_t byte_off, uint32_t patch_off,
       return (uint32_t)(word >> 16);
    /* patch_off + 6u == byte_off */
    return (w & 0xffff0000u) | (uint32_t)(word >> 48);
+}
+
+static inline uint32_t
+libagx_ioto_patch_raw32_dword(uint32_t w, uint32_t byte_off, uint32_t patch_off,
+                              uint32_t imm)
+{
+   if (byte_off + 4u <= patch_off || byte_off >= patch_off + 4u)
+      return w;
+   if (patch_off == byte_off)
+      return imm;
+   if (patch_off > byte_off) {
+      const uint32_t shift = (patch_off - byte_off) * 8u;
+      const uint32_t keep_mask = (1u << shift) - 1u;
+      return (w & keep_mask) | (imm << shift);
+   }
+   const uint32_t shift = (byte_off - patch_off) * 8u;
+   const uint32_t keep_mask = ~((1u << (32u - shift)) - 1u);
+   return (w & keep_mask) | (imm >> shift);
 }
 
 static inline void
@@ -1407,7 +1430,7 @@ libagx_build_indirect_vdm_sublane_slice(
       if (desc->draw_ids_out && sublane == 0) {
          GLOBAL uint32_t *draw_ids =
             (GLOBAL uint32_t *)(uintptr_t)desc->draw_ids_out;
-         draw_ids[draw] = draw;
+         draw_ids[draw] = desc->draw_id_base + draw;
       }
 
       prog_va = ioto_out_base + (uint64_t)draw * desc->ioto_stride_B;
@@ -1426,9 +1449,22 @@ libagx_build_indirect_vdm_sublane_slice(
 
          for (uint32_t r = 0; r < desc->reloc_count; ++r) {
             const struct libagx_indirect_ioto_reloc rel = desc->relocs[r];
+            const uint32_t lo_off = rel.offset;
+            if (rel.short_mask & LIBAGX_INDIRECT_IOTO_RELOC_RAW32) {
+               if (quad_off + 16u > lo_off && quad_off < lo_off + 4u) {
+                  const uint64_t base =
+                     (rel.kind == 0 ? params_va : draw_id_va) + rel.delta;
+                  const uint32_t lo_imm = (uint32_t)base;
+                  for (uint32_t lane = 0; lane < 4u; ++lane) {
+                     const uint32_t byte_off = quad_off + lane * 4u;
+                     w[lane] = libagx_ioto_patch_raw32_dword(w[lane], byte_off,
+                                                             lo_off, lo_imm);
+                  }
+               }
+               continue;
+            }
             const bool low_short = (rel.short_mask & 1u) != 0;
             const bool hi_short = (rel.short_mask & 2u) != 0;
-            const uint32_t lo_off = rel.offset;
             const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
             const uint32_t hi_end = hi_off + (hi_short ? 2u : 8u);
 
@@ -1466,9 +1502,18 @@ libagx_build_indirect_vdm_sublane_slice(
 
          for (uint32_t r = 0; r < desc->reloc_count; ++r) {
             const struct libagx_indirect_ioto_reloc rel = desc->relocs[r];
+            const uint32_t lo_off = rel.offset;
+            if (rel.short_mask & LIBAGX_INDIRECT_IOTO_RELOC_RAW32) {
+               if (byte_off + 4u > lo_off && byte_off < lo_off + 4u) {
+                  const uint64_t base =
+                     (rel.kind == 0 ? params_va : draw_id_va) + rel.delta;
+                  w = libagx_ioto_patch_raw32_dword(w, byte_off, lo_off,
+                                                    (uint32_t)base);
+               }
+               continue;
+            }
             const bool low_short = (rel.short_mask & 1u) != 0;
             const bool hi_short = (rel.short_mask & 2u) != 0;
-            const uint32_t lo_off = rel.offset;
             const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
             const uint32_t hi_end = hi_off + (hi_short ? 2u : 8u);
 
@@ -1555,8 +1600,11 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
    if (desc->count_buffer) {
       uint32_t raw_count =
          *(const GLOBAL uint32_t *)(uintptr_t)desc->count_buffer;
-      if (raw_count < count)
-         count = raw_count;
+      uint32_t rem = raw_count > desc->draw_id_base
+                        ? raw_count - desc->draw_id_base
+                        : 0u;
+      if (rem < count)
+         count = rem;
    }
 
    libagx_build_indirect_vdm_sublane_slice(
@@ -1575,7 +1623,7 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
  * chunk).
  */
 #define LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE       256u
-#define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     65536u
+#define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     131072u
 #define LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS 32u
 
 #ifdef __OPENCL_VERSION__
@@ -1599,7 +1647,7 @@ struct libagx_indirect_vdm_coalesce_desc {
    /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 320,
+static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 328,
               "coalesced indirect VDM builder host/device ABI");
 
 struct libagx_indirect_cmd_u32 {
@@ -1672,8 +1720,11 @@ libagx_indirect_vdm_coalesce_count(
    if (desc->base.count_buffer) {
       uint32_t raw_count =
          *(const GLOBAL uint32_t *)(uintptr_t)desc->base.count_buffer;
-      if (raw_count < count)
-         count = raw_count;
+      uint32_t rem = raw_count > desc->base.draw_id_base
+                        ? raw_count - desc->base.draw_id_base
+                        : 0u;
+      if (rem < count)
+         count = rem;
    }
    return count;
 }
@@ -1811,6 +1862,62 @@ static_assert(sizeof(struct libagx_task_record) == 40,
               "task record host/device ABI");
 
 #define LIBAGX_TASK_ENTRY_PAYLOAD_B 16
+
+/* Parameters shared between the compute mesh conservative rasterization stage
+ * (HK_MESH_VARIANT_SW) and the pre-graphics prep/finish helpers. */
+struct libagx_mesh_conservative_params {
+   uint64_t output_buffer;    /* poly_vertex_params::output_buffer (3 verts/tri) */
+   uint64_t draw_cmd;         /* uint32_t[4] VkDrawIndirectCommand */
+   uint64_t staging_buffer;   /* optional global staging when > 32 KiB shared */
+   uint32_t max_triangles;    /* hard cap on emitted triangles */
+   uint32_t staging_stride_B; /* per-workgroup bytes in staging_buffer */
+};
+static_assert(sizeof(struct libagx_mesh_conservative_params) == 32,
+              "mesh conservative params host/device ABI");
+
+struct libagx_mesh_conservative_prep_info {
+   uint64_t task_rec;
+   uint64_t grid;
+   uint64_t draw_count;
+   uint64_t predicate;
+   uint32_t draw_index;
+   uint32_t inverted;
+   uint32_t max_primitives_out;
+   uint32_t vert_stride_B;
+   uint32_t staging_stride_B;
+   uint32_t local_x;
+   uint32_t local_y;
+   uint32_t local_z;
+   uint32_t verts_per_prim;
+   uint32_t pad;
+};
+static_assert(sizeof(struct libagx_mesh_conservative_prep_info) == 72,
+              "mesh conservative prep info host/device ABI");
+
+/* Batched conservative-mesh prep job (libagx_mesh_conservative_prep_batch). */
+struct libagx_mesh_conservative_prep_job {
+   uint64_t params;
+   uint64_t vp;
+   uint64_t out_dispatch;
+   uint64_t heap;
+   uint64_t info;
+};
+static_assert(sizeof(struct libagx_mesh_conservative_prep_job) == 40,
+              "mesh conservative prep job host/device ABI");
+
+/* Batched conservative-mesh finish job (libagx_mesh_conservative_finish_batch). */
+struct libagx_mesh_conservative_finish_job {
+   uint64_t draw_cmd;
+   uint64_t vp;
+   uint64_t p;
+   uint64_t heap;
+   uint32_t max_indices;
+   uint32_t shape_u32;
+   uint32_t prim_u32;
+   uint32_t pad;
+};
+static_assert(sizeof(struct libagx_mesh_conservative_finish_job) == 48,
+              "mesh conservative finish job host/device ABI");
 
 static inline unsigned
 libagx_remap_adj_count(unsigned count, enum mesa_prim prim)

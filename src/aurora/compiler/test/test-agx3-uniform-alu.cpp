@@ -18,6 +18,7 @@
 #include "agx3_native_stats.h"
 #include "agx3_pack.h"
 #include "agx_test.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
@@ -120,7 +121,7 @@ uniform_difference_zero_bits(bool relax)
          result = a;
       } else {
          volatile float c = read(I->src[1]);
-         assert(I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL);
+         CHECK(I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL);
          result = I->op == AGX_OPCODE_FADD ? a + c : a * c;
       }
       values[I->dest[0].value] = result;
@@ -895,6 +896,82 @@ TEST(AGX3FetchBanks, SplitSample3DAnd2DArraySharedRegisterDiscardsOnce)
          }
          EXPECT_TRUE(found);
       }
+   }
+}
+
+TEST(AGX3FetchBanks, OnlyStandaloneM5ArrayZeroIsLiteral)
+{
+   enum shape { FETCH, IMAGE, SAMPLE, GRAD, BIAS, OFFSET, MINIMUM, DYNAMIC,
+                REGISTER_LOD, NONZERO, MULTISAMPLE, SHARED,
+                SHARED_CS, G18G, AGX3B };
+   for (auto op : {FETCH, IMAGE, SAMPLE, GRAD, BIAS, OFFSET, MINIMUM, DYNAMIC,
+                   REGISTER_LOD, NONZERO, MULTISAMPLE, SHARED,
+                   SHARED_CS, G18G, AGX3B}) {
+      SCOPED_TRACE(op);
+      void *mem = ralloc_context(nullptr);
+      agx_shader_key key = {};
+      key.dev.encoding = op == AGX3B ? AGX_ISA_ENCODING_AGX3B
+                                     : AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = op == G18G ? AGX_CHIP_G18G :
+                     op == AGX3B ? AGX_CHIP_G17P : AGX_CHIP_G17C;
+      key.dev.emit_agx3d = op == G18G;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = op == SHARED_CS ? MESA_SHADER_COMPUTE
+                                         : MESA_SHADER_FRAGMENT;
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_index x = agx_mov_imm(b, 32, 1), y = agx_mov_imm(b, 32, 2);
+      agx_index layer = agx_mov_imm(b, 32, op == NONZERO ? 1 : 0);
+      auto *collect = agx_collect_to(b, coords, 3);
+      collect->src[0] = x;
+      collect->src[1] = y;
+      collect->src[2] = layer;
+      auto dest = [&]() { return agx_vec_temp(b->shader, AGX_SIZE_32, 4); };
+      if (op >= SAMPLE && op <= DYNAMIC) {
+         auto *I = split_test_sample(b, dest(), coords, agx_null());
+         I->dim = AGX_DIM_2D_ARRAY;
+         if (op == GRAD) {
+            I->lod_mode = AGX_LOD_MODE_LOD_GRAD;
+            I->src[1] = dest();
+         } else if (op == BIAS) {
+            I->lod_mode = AGX_LOD_MODE_AUTO_LOD_BIAS;
+            I->src[1] = agx_immediate(0x30);
+         } else if (op == MINIMUM) {
+            I->lod_mode = AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+            I->src[1] = agx_temp(b->shader, AGX_SIZE_32);
+         } else if (op == OFFSET || op == DYNAMIC) {
+            I->offset = true;
+            I->offset_xyz = op == OFFSET ? 0x21 : 0;
+         }
+      } else {
+         auto lod = op == REGISTER_LOD ? agx_temp(b->shader, AGX_SIZE_32)
+                                       : agx_zero();
+         auto *I = split_test_fetch(b, dest(), coords,
+            op == MULTISAMPLE ? AGX_DIM_2D_MS : AGX_DIM_2D_ARRAY, lod);
+         if (op == IMAGE)
+            I->op = AGX_OPCODE_IMAGE_LOAD;
+         if (op == SHARED || op == SHARED_CS)
+            split_test_fetch(b, dest(), coords, AGX_DIM_2D_ARRAY);
+      }
+
+      const bool folded = op <= OFFSET || op == SHARED_CS;
+      EXPECT_EQ(agx3_fold_m5_zero_layers(b->shader), folded);
+      if (op == FETCH || op == SHARED_CS)
+         agx_validate(b->shader, "split array fetch with zero layer");
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_IMAGE_LOAD)
+            continue;
+         ASSERT_EQ(I->agx3_split_coords, folded);
+         if (folded) {
+            EXPECT_EQ(I->dim, AGX_DIM_2D_ARRAY);
+            EXPECT_TRUE(agx_is_equiv(I->src[7], agx_zero()));
+            EXPECT_EQ(I->src[7].size, AGX_SIZE_16);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], x));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], y));
+         }
+      }
+      ralloc_free(mem);
    }
 }
 

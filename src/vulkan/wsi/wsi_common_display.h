@@ -29,6 +29,15 @@
 
 struct vk_sync;
 
+bool
+wsi_display_select_opaque_blend(const drmModePropertyRes *prop,
+                                bool black_background, uint64_t *value);
+
+uint32_t
+wsi_display_select_drm_format(VkSurfaceFormatKHR format,
+                              const uint32_t *formats, uint32_t count,
+                              bool allow_alpha, bool *use_alpha);
+
 /* VK_EXT_display_control */
 VkResult
 wsi_register_device_event(VkDevice                      device,

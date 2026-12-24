@@ -533,308 +533,6 @@ test_g17p_native_compute_join(void)
 }
 
 static bool
-test_g17s_minimal_program_join(void)
-{
-   struct agx3_cdm_direct_template_sources sources;
-   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false,
-                                                   &sources));
-   const struct agx3_g17s_minimal_compute_program_desc desc = {
-      .program_va = UINT64_C(0x100000040),
-      .shader_va = UINT64_C(0x100000006c0),
-      .root_uniform = {
-         .user_buffer_binding = 1,
-         .byte_offset = 0,
-         .uniform_data_destination = 4,
-         .uniform_data_count = 1,
-         .temporary_base = 0,
-      },
-      .launch_sources = sources,
-   };
-   uint8_t state[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE + 1];
-   memset(state, 0xa5, sizeof(state));
-   size_t written = 0;
-   struct agx3_compute_program program;
-   CHECK(agx3_g17s_minimal_compute_program_prepare(
-      &desc, state, sizeof(state), &written, &program));
-   CHECK(written == AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE);
-   CHECK(state[written] == 0xa5);
-   CHECK(program.chip == AGX_CHIP_G17S);
-   CHECK(program.program_va == desc.program_va);
-   CHECK(!program.g17s_minimal_live_admitted);
-
-   const struct agx3_compute_direct_grid grid = {
-      .source = AGX3_CDM_DIRECT_GRID_THREADGROUP_COUNTS,
-      .size = {2, 3, 4},
-      .local_size = {8, 4, 2},
-      .dimensions = 3,
-   };
-   uint8_t launch[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   CHECK(agx3_compute_program_pack_direct_launch(&program, &grid, launch));
-   struct agx3_cdm_direct_launch_info decoded;
-   CHECK(agx3_cdm_direct_launch_unpack(AGX_CHIP_G17S, launch, sizeof(launch),
-                                       &decoded));
-   CHECK(decoded.pipeline == desc.program_va);
-   CHECK(decoded.global_size[0] == 16 && decoded.global_size[1] == 12 &&
-         decoded.global_size[2] == 8);
-
-   _Alignas(AGX_IOTO_PROGRAM_ALIGNMENT)
-      uint8_t mapped[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE + 1];
-   memset(mapped, 0x3c, sizeof(mapped));
-   struct agx3_compute_program_upload upload = {
-      .cpu = mapped,
-      .capacity = sizeof(mapped),
-      .gpu_va = desc.program_va,
-   };
-   size_t mapped_written = SIZE_MAX;
-   struct agx3_compute_program mapped_program;
-   CHECK(agx3_g17s_minimal_compute_program_upload_prepare(
-      AGX_CHIP_G17S, &desc, &upload, &mapped_written, &mapped_program));
-   CHECK(mapped_written == written);
-   CHECK(memcmp(mapped, state, written) == 0);
-   CHECK(mapped[mapped_written] == 0x3c);
-   CHECK(mapped_program.chip == AGX_CHIP_G17S);
-   CHECK(mapped_program.program_va == upload.gpu_va);
-   CHECK(!mapped_program.g17s_minimal_live_admitted);
-
-   CHECK(agx3_compute_program_pack_direct_launch(&mapped_program, &grid,
-                                                  launch));
-   CHECK(agx3_cdm_direct_launch_unpack(AGX_CHIP_G17S, launch, sizeof(launch),
-                                       &decoded));
-   CHECK(decoded.pipeline == upload.gpu_va);
-
-   const struct agx_ioto_g17s_minimal_compute_resources resources = {
-      .gather_buffer_va = UINT64_C(0x100000e1ba0),
-      .user_compute_argument_gpu_va_1 = UINT64_C(0x10000030100),
-      .absolute_uniform_data_va =
-         AGX_IOTO_G17S_MINIMAL_COMPUTE_WITNESS_ABSOLUTE_VA,
-   };
-   _Alignas(AGX_IOTO_PROGRAM_ALIGNMENT)
-      uint8_t live_mapped[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE + 1];
-   memset(live_mapped, 0x6d, sizeof(live_mapped));
-   const struct agx3_compute_program_upload live_upload = {
-      .cpu = live_mapped,
-      .capacity = sizeof(live_mapped),
-      .gpu_va = desc.program_va,
-   };
-   size_t live_written = SIZE_MAX;
-   struct agx3_compute_program live_program;
-   CHECK(agx3_g17s_minimal_compute_program_live_upload_prepare(
-      AGX_CHIP_G17S, &desc, &resources, &live_upload, &live_written,
-      &live_program));
-   CHECK(live_written == AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE);
-   CHECK(live_mapped[live_written] == 0x6d);
-   CHECK(memcmp(live_mapped + 32, mapped + 32, live_written - 32) == 0);
-   CHECK(memcmp(live_mapped, mapped, 32) != 0);
-   CHECK(live_program.chip == AGX_CHIP_G17S &&
-         live_program.program_va == live_upload.gpu_va);
-   CHECK(live_program.g17s_minimal_live_admitted);
-   CHECK(agx3_compute_program_pack_direct_launch(&live_program, &grid,
-                                                  launch));
-   CHECK(agx3_cdm_direct_launch_unpack(AGX_CHIP_G17S, launch, sizeof(launch),
-                                       &decoded));
-   CHECK(decoded.pipeline == live_upload.gpu_va);
-
-   uint8_t live_before[sizeof(live_mapped)];
-   memcpy(live_before, live_mapped, sizeof(live_mapped));
-   const struct agx3_compute_program live_program_before = live_program;
-   struct agx_ioto_g17s_minimal_compute_resources invalid_resources =
-      resources;
-   invalid_resources.absolute_uniform_data_va = 0;
-   live_written = 47;
-   CHECK(!agx3_g17s_minimal_compute_program_live_upload_prepare(
-      AGX_CHIP_G17S, &desc, &invalid_resources, &live_upload, &live_written,
-      &live_program));
-   CHECK(memcmp(live_mapped, live_before, sizeof(live_mapped)) == 0 &&
-         live_written == 47);
-   CHECK(memcmp(&live_program, &live_program_before, sizeof(live_program)) ==
-         0);
-
-   uint8_t mapped_before[sizeof(mapped)];
-   memcpy(mapped_before, mapped, sizeof(mapped));
-   struct agx3_compute_program mapped_program_before = mapped_program;
-   static const enum agx_chip rejected_upload_targets[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G15D,
-      AGX_CHIP_G16G, AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G17P,
-      AGX_CHIP_G17G, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_UNKNOWN,
-   };
-   CHECK(agx3_g17s_minimal_compute_dispatch_ready(AGX_CHIP_G17S));
-   for (unsigned i = 0; i < ARRAY_SIZE(rejected_upload_targets); ++i)
-      CHECK(!agx3_g17s_minimal_compute_dispatch_ready(
-         rejected_upload_targets[i]));
-
-   uint8_t dispatch[AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE + 5];
-   memset(dispatch, 0xa7, sizeof(dispatch));
-   struct agx3_compute_dispatch_sink dispatch_sink = {
-      .data = dispatch,
-      .capacity = sizeof(dispatch),
-      .length = 3,
-   };
-   CHECK(agx3_g17s_minimal_compute_dispatch_append(
-      &live_program, &grid, &dispatch_sink));
-   CHECK(dispatch_sink.length ==
-         3 + AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE);
-   CHECK(dispatch[0] == 0xa7 && dispatch[1] == 0xa7 &&
-         dispatch[2] == 0xa7 && dispatch[dispatch_sink.length] == 0xa7);
-   CHECK(memcmp(dispatch + 3, launch, AGX3_CDM_DIRECT_LAUNCH_SIZE) == 0);
-   static const uint8_t strong_barrier[4] = {
-      0x60, 0x15, 0x00, 0x60,
-   };
-   CHECK(memcmp(dispatch + 3 + AGX3_CDM_DIRECT_LAUNCH_SIZE, strong_barrier,
-                sizeof(strong_barrier)) == 0);
-   CHECK(agx3_cdm_direct_launch_unpack(
-      AGX_CHIP_G17S, dispatch + 3, AGX3_CDM_DIRECT_LAUNCH_SIZE, &decoded));
-   CHECK(decoded.pipeline == live_upload.gpu_va);
-
-   uint8_t dispatch_before[sizeof(dispatch)];
-   memcpy(dispatch_before, dispatch, sizeof(dispatch));
-   struct agx3_compute_dispatch_sink failed_sink = {
-      .data = dispatch,
-      .capacity = sizeof(dispatch),
-      .length = 2,
-   };
-   CHECK(!agx3_g17s_minimal_compute_dispatch_append(
-      &program, &grid, &failed_sink));
-   CHECK(failed_sink.length == 2 &&
-         memcmp(dispatch, dispatch_before, sizeof(dispatch)) == 0);
-   CHECK(!agx3_g17s_minimal_compute_dispatch_append(
-      &mapped_program, &grid, &failed_sink));
-   CHECK(failed_sink.length == 2 &&
-         memcmp(dispatch, dispatch_before, sizeof(dispatch)) == 0);
-
-   struct agx3_compute_program sibling_program = live_program;
-   sibling_program.chip = AGX_CHIP_G17G;
-   CHECK(!agx3_g17s_minimal_compute_dispatch_append(
-      &sibling_program, &grid, &failed_sink));
-   CHECK(failed_sink.length == 2 &&
-         memcmp(dispatch, dispatch_before, sizeof(dispatch)) == 0);
-
-   failed_sink.length = 3;
-   failed_sink.capacity =
-      3 + AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE - 1;
-   CHECK(!agx3_g17s_minimal_compute_dispatch_append(
-      &live_program, &grid, &failed_sink));
-   CHECK(failed_sink.length == 3 &&
-         memcmp(dispatch, dispatch_before, sizeof(dispatch)) == 0);
-   failed_sink.length = 3;
-   failed_sink.capacity = 2;
-   CHECK(!agx3_g17s_minimal_compute_dispatch_append(
-      &live_program, &grid, &failed_sink));
-   CHECK(failed_sink.length == 3 &&
-         memcmp(dispatch, dispatch_before, sizeof(dispatch)) == 0);
-   failed_sink.data = NULL;
-   failed_sink.capacity = AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE;
-   failed_sink.length = 0;
-   CHECK(!agx3_g17s_minimal_compute_dispatch_append(
-      &live_program, &grid, &failed_sink));
-   CHECK(failed_sink.length == 0 &&
-         memcmp(dispatch, dispatch_before, sizeof(dispatch)) == 0);
-
-   for (unsigned i = 0; i < ARRAY_SIZE(rejected_upload_targets); ++i) {
-      mapped_written = 47;
-      CHECK(!agx3_g17s_minimal_compute_program_upload_prepare(
-         rejected_upload_targets[i], &desc, &upload, &mapped_written,
-         &mapped_program));
-      CHECK(memcmp(mapped, mapped_before, sizeof(mapped)) == 0 &&
-            mapped_written == 47);
-      CHECK(memcmp(&mapped_program, &mapped_program_before,
-                   sizeof(mapped_program)) == 0);
-      live_written = 47;
-      CHECK(!agx3_g17s_minimal_compute_program_live_upload_prepare(
-         rejected_upload_targets[i], &desc, &resources, &live_upload,
-         &live_written, &live_program));
-      CHECK(memcmp(live_mapped, live_before, sizeof(live_mapped)) == 0 &&
-            live_written == 47);
-      CHECK(memcmp(&live_program, &live_program_before,
-                   sizeof(live_program)) == 0);
-   }
-
-   struct agx3_compute_program_upload invalid_upload = upload;
-   invalid_upload.gpu_va += AGX_IOTO_PROGRAM_ALIGNMENT;
-   mapped_written = 47;
-   CHECK(!agx3_g17s_minimal_compute_program_upload_prepare(
-      AGX_CHIP_G17S, &desc, &invalid_upload, &mapped_written,
-      &mapped_program));
-   CHECK(memcmp(mapped, mapped_before, sizeof(mapped)) == 0 &&
-         mapped_written == 47);
-   CHECK(memcmp(&mapped_program, &mapped_program_before,
-                sizeof(mapped_program)) == 0);
-
-   invalid_upload = upload;
-   invalid_upload.cpu = mapped + 1;
-   mapped_written = 47;
-   CHECK(!agx3_g17s_minimal_compute_program_upload_prepare(
-      AGX_CHIP_G17S, &desc, &invalid_upload, &mapped_written,
-      &mapped_program));
-   CHECK(memcmp(mapped, mapped_before, sizeof(mapped)) == 0 &&
-         mapped_written == 47);
-   CHECK(memcmp(&mapped_program, &mapped_program_before,
-                sizeof(mapped_program)) == 0);
-
-   invalid_upload = upload;
-   invalid_upload.capacity = AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE - 1;
-   mapped_written = 47;
-   CHECK(!agx3_g17s_minimal_compute_program_upload_prepare(
-      AGX_CHIP_G17S, &desc, &invalid_upload, &mapped_written,
-      &mapped_program));
-   CHECK(memcmp(mapped, mapped_before, sizeof(mapped)) == 0 &&
-         mapped_written == 47);
-   CHECK(memcmp(&mapped_program, &mapped_program_before,
-                sizeof(mapped_program)) == 0);
-
-   mapped_written = 47;
-   CHECK(!agx3_g17s_minimal_compute_program_upload_prepare(
-      AGX_CHIP_G17S, &desc, NULL, &mapped_written, &mapped_program));
-   CHECK(memcmp(mapped, mapped_before, sizeof(mapped)) == 0 &&
-         mapped_written == 47);
-   CHECK(memcmp(&mapped_program, &mapped_program_before,
-                sizeof(mapped_program)) == 0);
-
-   uint8_t before[sizeof(state)];
-   memcpy(before, state, sizeof(state));
-   struct agx3_compute_program program_before = program;
-   written = 47;
-   struct agx3_g17s_minimal_compute_program_desc invalid = desc;
-   invalid.shader_va |= 1;
-   CHECK(!agx3_g17s_minimal_compute_program_prepare(
-      &invalid, state, sizeof(state), &written, &program));
-   CHECK(memcmp(state, before, sizeof(state)) == 0 && written == 47);
-   CHECK(memcmp(&program, &program_before, sizeof(program)) == 0);
-
-   static const struct {
-      uint32_t user_buffer_binding;
-      uint32_t byte_offset;
-      uint32_t uniform_data_destination;
-      uint32_t uniform_data_count;
-      uint32_t temporary_base;
-   } invalid_root_uniforms[] = {
-      {0, 0, 4, 1, 0},
-      {1, 4, 4, 1, 0},
-      {1, 0, 2, 1, 0},
-      {1, 0, 4, 2, 0},
-      {1, 0, 4, 1, 1},
-   };
-
-   for (unsigned i = 0; i < ARRAY_SIZE(invalid_root_uniforms); ++i) {
-      invalid = desc;
-      invalid.root_uniform.user_buffer_binding =
-         invalid_root_uniforms[i].user_buffer_binding;
-      invalid.root_uniform.byte_offset = invalid_root_uniforms[i].byte_offset;
-      invalid.root_uniform.uniform_data_destination =
-         invalid_root_uniforms[i].uniform_data_destination;
-      invalid.root_uniform.uniform_data_count =
-         invalid_root_uniforms[i].uniform_data_count;
-      invalid.root_uniform.temporary_base =
-         invalid_root_uniforms[i].temporary_base;
-      written = 47;
-      CHECK(!agx3_g17s_minimal_compute_program_prepare(
-         &invalid, state, sizeof(state), &written, &program));
-      CHECK(memcmp(state, before, sizeof(state)) == 0 && written == 47);
-      CHECK(memcmp(&program, &program_before, sizeof(program)) == 0);
-   }
-   return true;
-}
-
-static bool
 prepare_fails_unchanged(struct agx3_compute_program_desc *desc, size_t capacity)
 {
    uint8_t state[96], before[sizeof(state)];
@@ -1180,6 +878,20 @@ test_direct_launch_mode_bits_rejected(void)
    CHECK(ok_sink.length == sizeof(ok_buf));
    CHECK((load_le32(ok_buf) >> 27) == 0);
 
+   /* G18G memory-scoped strong flush packs 0x6000157c; plain flags=5 keeps 0x60001560. */
+   struct agx3_g17p_native_compute_program_desc g18_desc = desc;
+   g18_desc.chip = AGX_CHIP_G18G;
+   struct agx3_compute_program g18g;
+   CHECK(agx3_g17g_native_compute_program_bind(&g18_desc, &g18g));
+   ok_sink.length = 0;
+   CHECK(agx3_g17g_native_compute_dispatch_append_ex(&g18g, &grid, 5, false, &ok_sink));
+   CHECK(ok_sink.length == sizeof(ok_buf));
+   CHECK(load_le32(ok_buf + sizeof(ok_buf) - 4) == UINT32_C(0x60001560));
+   ok_sink.length = 0;
+   CHECK(agx3_g17g_native_compute_dispatch_append_ex(&g18g, &grid, 5, true, &ok_sink));
+   CHECK(ok_sink.length == sizeof(ok_buf));
+   CHECK(load_le32(ok_buf + sizeof(ok_buf) - 4) == UINT32_C(0x6000157c));
+
    ok_sink.length = 0;
    CHECK(agx3_m5_native_compute_dispatch_append(&m5, &grid, 0, &ok_sink));
    CHECK(ok_sink.length == sizeof(ok_buf));
@@ -1400,64 +1112,6 @@ test_prepare_aliasing_rejected(void)
                 sizeof(saved_written_bytes)) == 0);
    CHECK(memcmp(&program, &saved_program, sizeof(program)) == 0);
 
-   /* Negative control: G17S minimal prepare output aliases program. */
-   struct agx3_cdm_direct_template_sources sources;
-   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
-   const struct agx3_g17s_minimal_compute_program_desc g17s_desc = {
-      .program_va = UINT64_C(0x100000040),
-      .shader_va = UINT64_C(0x100000006c0),
-      .root_uniform = {
-         .user_buffer_binding = 1,
-         .byte_offset = 0,
-         .uniform_data_destination = 4,
-         .uniform_data_count = 1,
-         .temporary_base = 0,
-      },
-      .launch_sources = sources,
-   };
-   union {
-      struct agx3_compute_program program;
-      uint8_t bytes[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE];
-   } g17s_alias;
-   memset(&g17s_alias, 0x6b, sizeof(g17s_alias));
-   uint8_t g17s_saved[sizeof(g17s_alias.bytes)];
-   memcpy(g17s_saved, g17s_alias.bytes, sizeof(g17s_saved));
-   written = 89;
-   CHECK(!agx3_g17s_minimal_compute_program_prepare(
-      &g17s_desc, g17s_alias.bytes, sizeof(g17s_alias.bytes), &written,
-      &g17s_alias.program));
-   CHECK(memcmp(g17s_alias.bytes, g17s_saved, sizeof(g17s_saved)) == 0);
-   CHECK(written == 89);
-
-   /* Negative control: G17S live upload cpu buffer aliases resources. */
-   union {
-      _Alignas(AGX_IOTO_PROGRAM_ALIGNMENT)
-      struct agx_ioto_g17s_minimal_compute_resources resources;
-      _Alignas(AGX_IOTO_PROGRAM_ALIGNMENT)
-      uint8_t bytes[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE];
-   } live_alias;
-   memset(&live_alias, 0x6b, sizeof(live_alias));
-   live_alias.resources = (struct agx_ioto_g17s_minimal_compute_resources){
-      .gather_buffer_va = UINT64_C(0x100000e1ba0),
-      .user_compute_argument_gpu_va_1 = UINT64_C(0x10000030100),
-      .absolute_uniform_data_va =
-         AGX_IOTO_G17S_MINIMAL_COMPUTE_WITNESS_ABSOLUTE_VA,
-   };
-   uint8_t live_saved[sizeof(live_alias.bytes)];
-   memcpy(live_saved, live_alias.bytes, sizeof(live_saved));
-   const struct agx3_compute_program_upload bad_live_upload = {
-      .cpu = live_alias.bytes,
-      .capacity = sizeof(live_alias.bytes),
-      .gpu_va = g17s_desc.program_va,
-   };
-   written = 91;
-   CHECK(!agx3_g17s_minimal_compute_program_live_upload_prepare(
-      AGX_CHIP_G17S, &g17s_desc, &live_alias.resources, &bad_live_upload,
-      &written, &program));
-   CHECK(memcmp(live_alias.bytes, live_saved, sizeof(live_saved)) == 0);
-   CHECK(written == 91 &&
-         memcmp(&program, &saved_program, sizeof(program)) == 0);
-
    /* Positive control: adjacent (non-overlapping) output and program succeed. */
    struct {
       uint8_t output[96];
@@ -1471,21 +1125,6 @@ test_prepare_aliasing_rejected(void)
    CHECK(adjacent.written > 0 && adjacent.written < sizeof(adjacent.output));
    CHECK(adjacent.program.chip == AGX_CHIP_G17P &&
          adjacent.program.program_va == saved_desc.program_va);
-
-   /* Positive control: non-overlapping G17S live upload succeeds. */
-   _Alignas(AGX_IOTO_PROGRAM_ALIGNMENT)
-      uint8_t live_ok_buf[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE];
-   const struct agx3_compute_program_upload ok_live_upload = {
-      .cpu = live_ok_buf,
-      .capacity = sizeof(live_ok_buf),
-      .gpu_va = g17s_desc.program_va,
-   };
-   CHECK(agx3_g17s_minimal_compute_program_live_upload_prepare(
-      AGX_CHIP_G17S, &g17s_desc, &live_alias.resources, &ok_live_upload,
-      &adjacent.written, &adjacent.program));
-   CHECK(adjacent.written == AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE);
-   CHECK(adjacent.program.chip == AGX_CHIP_G17S &&
-         adjacent.program.g17s_minimal_live_admitted);
    return true;
 }
 
@@ -1498,7 +1137,7 @@ main(void)
        !test_g17p_prepared_indirect_template_matches_encoder() ||
        !test_g17g_native_compute_join() ||
        !test_g17p_usc_window_va_is_encoded_without_constants() ||
-       !test_g17s_minimal_program_join() || !test_fail_closed() ||
+       !test_fail_closed() ||
        !test_direct_launch_mode_bits_rejected() ||
        !test_indirect_grid_va_span_bounds() ||
        !test_indirect_helper_chip_mismatch() ||

@@ -42,6 +42,7 @@ struct epilog_shape {
    bool z, s, a2c;
    bool blend = false, sample_shading = false;
    enum pipe_format format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   unsigned colormask = 0xf;
 };
 
 static nir_shader *
@@ -64,7 +65,7 @@ build_epilog(const epilog_shape &shape)
    fs.remap[0] = 0;
    for (unsigned rt = 1; rt < ARRAY_SIZE(fs.remap); ++rt)
       fs.remap[rt] = -1;
-   fs.blend.rt[0].colormask = 0xf;
+   fs.blend.rt[0].colormask = shape.colormask;
    fs.blend.rt[0].mode =
       shape.blend
          ? agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
@@ -548,6 +549,49 @@ TEST_F(M5DepthExport, InlineBlendPublishesCompletePixelProtocol)
    }
 }
 
+/* AGX3B inline-blend programs: the class-12 entry gate, class-8 load and
+ * class-4 store, then the final release before END, for every tile format and
+ * partial write mask, as on M5 above. larp blends to all of these. */
+TEST_F(M5DepthExport, G17PInlineBlendPublishesCompletePixelProtocol)
+{
+   const struct {
+      enum pipe_format format;
+      unsigned colormask;
+   } cases[] = {
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 0xf},
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 0x7},
+      {PIPE_FORMAT_R16G16B16A16_FLOAT, 0xf},
+      {PIPE_FORMAT_R16G16B16A16_FLOAT, 0x7},
+      {PIPE_FORMAT_R8_UNORM, 0xf},
+      {PIPE_FORMAT_R32_FLOAT, 0xf},
+      {PIPE_FORMAT_R11G11B10_FLOAT, 0xf},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(util_format_short_name(c.format));
+      SCOPED_TRACE(c.colormask);
+      epilog_shape shape = {AGX_CHIP_G17P, 1, false, false, false};
+      shape.blend = true;
+      shape.format = c.format;
+      shape.colormask = c.colormask;
+      nir_shader *s = build_epilog(shape);
+      agx_preprocess_nir(s);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.fs.nr_samples = 1;
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.agx3_colour_link.entry_emitted);
+      EXPECT_EQ(part.info.agx3_colour_link.colour_classes, 1u);
+      EXPECT_TRUE(agx3_fragment_pixel_protocol_proven(&part));
+      free(part.binary);
+      ralloc_free(s);
+   }
+}
+
 TEST_F(M5DepthExport, InlineBlendKeepsVaryingInterpBeforeTileLoad)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -640,5 +684,80 @@ TEST_F(M5DepthExport, G18GMultisampleStencilAndDepthStencilExport)
 
       free(part.binary);
       ralloc_free(s);
+   }
+}
+
+/* Single-sample G18G epilogs with an exported late gl_SampleMask have already
+ * killed the lone sample via sample_mask_agx before depth/stencil and colour
+ * stores. Neither store_zs_agx nor store_local_pixel_agx may carry a dynamic
+ * sample mask or leave load_active_samples_agx for the G18G 1x backend. */
+TEST_F(M5DepthExport, G18GSingleSampleWriteSamplesAndDepth)
+{
+   for (bool write_z : {false, true}) {
+      for (bool write_s : {false, true}) {
+         SCOPED_TRACE(testing::Message()
+                      << "write_z=" << write_z << " write_s=" << write_s);
+         agx_fs_epilog_key fs = {};
+         fs.nr_samples = 1;
+         fs.max_sample_size_B = AGX_G17P_MAX_BYTES_PER_SAMPLE;
+         fs.link.loc_written = 1;
+         fs.link.size_32 = 1;
+         fs.link.colour_comps = BITFIELD_MASK(4);
+         fs.link.write_z = write_z;
+         fs.link.write_s = write_s;
+         fs.link.sample_mask_after_force_early = true;
+         agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &fs);
+         fs.rt_formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         fs.remap[0] = 0;
+         for (unsigned rt = 1; rt < ARRAY_SIZE(fs.remap); ++rt)
+            fs.remap[rt] = -1;
+         fs.blend.rt[0].colormask = 0xf;
+         fs.blend.rt[0].mode = agx_pack_blend_standard(
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options,
+            "G18G 1x write_samples epilog");
+         agx_nir_fs_epilog(&b, &fs);
+         agx_preprocess_nir(b.shader);
+
+         unsigned active_samples = 0;
+         unsigned tile_stores = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_active_samples_agx)
+                  active_samples++;
+               if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+                  tile_stores++;
+                  ASSERT_TRUE(nir_src_is_const(intr->src[1]));
+                  EXPECT_EQ(nir_src_as_uint(intr->src[1]), 0xffu);
+               }
+            }
+         }
+         EXPECT_EQ(active_samples, 0u);
+         EXPECT_EQ(tile_stores, 1u);
+
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = AGX_CHIP_G18G;
+         key.dev.emit_agx3d = true;
+         key.secondary = true;
+         key.no_preamble = true;
+         key.fs.nr_samples = 1;
+         BITSET_SET(key.g17p_tile_partitions, 0);
+
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_GT(part.info.binary_size, 0u);
+         EXPECT_TRUE(part.info.writes_sample_mask);
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
    }
 }

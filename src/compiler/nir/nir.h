@@ -2505,6 +2505,22 @@ nir_intrinsic_is_ray_query(nir_intrinsic_op intrinsic)
    }
 }
 
+static inline bool
+nir_intrinsic_is_load_barycentric(nir_intrinsic_op intrinsic)
+{
+   switch (intrinsic) {
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_load_barycentric_model:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /** Texture instruction source type */
 typedef enum nir_tex_src_type {
    /** Texture coordinate
@@ -7142,6 +7158,8 @@ bool nir_lower_ssa_defs_to_regs_block(nir_block *block);
 
 bool nir_rematerialize_deref_in_use_blocks(nir_deref_instr *instr);
 bool nir_rematerialize_derefs_in_use_blocks_impl(nir_function_impl *impl);
+bool nir_rematerialize_barycentric_in_use_blocks(nir_intrinsic_instr *instr);
+bool nir_rematerialize_barycentrics_in_use_blocks_impl(nir_function_impl *impl);
 
 bool nir_lower_samplers(nir_shader *shader);
 bool nir_lower_cl_images(nir_shader *shader, bool lower_image_derefs, bool lower_sampler_derefs);
@@ -7281,6 +7299,7 @@ MESA_DEFINE_CPP_ENUM_BITFIELD_OPERATORS(nir_opt_if_options)
 bool nir_opt_if(nir_shader *shader, nir_opt_if_options options);
 bool nir_opt_if_empty_then(nir_shader *shader);
 bool nir_opt_if_merge(nir_shader *shader);
+bool nir_opt_if_evaluate_condition(nir_shader *shader);
 
 bool nir_opt_intrinsics(nir_shader *shader);
 
@@ -7435,6 +7454,8 @@ bool nir_opt_remove_phis(nir_shader *shader);
 bool nir_remove_single_src_phis_block(nir_block *block);
 
 bool nir_opt_phi_precision(nir_shader *shader);
+
+bool nir_opt_select_to_phi(nir_shader *shader);
 
 bool nir_opt_phi_to_bool(nir_shader *shader);
 

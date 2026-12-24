@@ -542,9 +542,8 @@ static bool
 share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
             struct hash_table *ranges, void *mem_ctx)
 {
-   struct set *groups = _mesa_set_create(mem_ctx, group_hash, group_equal);
+   struct set *groups = NULL;
    struct util_dynarray order;
-   util_dynarray_init(&order, mem_ctx);
 
    nir_foreach_instr(instr, block) {
       if (instr->type != nir_instr_type_alu)
@@ -568,6 +567,11 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
                      &read.c, &read.n, &read.saturating))
          continue;
 
+      if (!groups) {
+         groups = _mesa_set_create(mem_ctx, group_hash, group_equal);
+         util_dynarray_init(&order, mem_ctx);
+      }
+
       struct bound_group key = {.x = x, .size = size};
       bool found = false;
       struct set_entry *e = _mesa_set_search_or_add(groups, &key, &found);
@@ -583,6 +587,9 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
       }
       util_dynarray_append(&g->reads, read);
    }
+
+   if (!groups)
+      return false;
 
    bool progress = false;
    util_dynarray_foreach(&order, struct bound_group *, g)
@@ -648,12 +655,34 @@ agx_nir_fold_field_offsets(nir_shader *s)
    return nir_shader_alu_pass(s, fold_field_offset, nir_metadata_control_flow, NULL);
 }
 
+static bool
+impl_has_bounds_alu(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         const nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op == nir_op_bounds_agx || alu->op == nir_op_bounds_lt_agx) &&
+             alu->def.bit_size == 32 && alu->def.num_components == 1)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
    if (!impl)
       return false;
+
+   if (!impl_has_bounds_alu(impl)) {
+      nir_foreach_function_impl(other, s)
+         nir_no_progress(other);
+      return false;
+   }
 
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table *ranges = _mesa_pointer_hash_table_create(mem_ctx);
@@ -1519,6 +1548,19 @@ dom_ubo_walk_cf_list(struct exec_list *cf_list, struct dom_ubo_ctx *ctx)
  * checks `C < desc.z` (with `C <= R`) in main to true so redundant
  * `ult + 2*bcsel + pack_64` sequences collapse to the shared base pointer.
  */
+static bool
+dom_ubo_cf_list_has_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if)
+         return true;
+      if (node->type == nir_cf_node_loop &&
+          dom_ubo_cf_list_has_if(&nir_cf_node_as_loop(node)->body))
+         return true;
+   }
+   return false;
+}
+
 bool
 agx_nir_subsume_dom_ubo_bounds(nir_shader *s, bool soft_fault)
 {
@@ -1529,6 +1571,12 @@ agx_nir_subsume_dom_ubo_bounds(nir_shader *s, bool soft_fault)
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
    if (!impl)
       return false;
+
+   if (!dom_ubo_cf_list_has_if(&impl->body)) {
+      nir_foreach_function_impl(other, s)
+         nir_no_progress(other);
+      return false;
+   }
 
    if (!(impl->valid_metadata & nir_metadata_divergence)) {
       nir_divergence_options opts =

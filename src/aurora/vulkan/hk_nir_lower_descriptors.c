@@ -66,6 +66,8 @@ struct lower_descriptors_ctx {
     * with clamp-to-0/clamp-to-1 and evaluating the sampler compare op against
     * the custom border directly in the shader. */
    bool gen5_shadow_gather_border;
+   bool gen10_alt_border;
+   bool defer_g17p_lod_bias;
    /* Hardware soft faults turn unmapped loads into zero, so uniform
     * EXT_descriptor_buffer buffer descriptors (without
     * UPDATE_UNUSED_WHILE_PENDING) can carry ACCESS_BUFFER_DESCRIPTOR_AGX for
@@ -81,6 +83,13 @@ storage_address_has_map(const struct lower_descriptors_ctx *ctx)
           ctx->ssbo_addr_format == nir_address_format_64bit_bounded_global_map;
 }
 
+static bool
+storage_address_is_64bit(const struct lower_descriptors_ctx *ctx)
+{
+   return ctx->ssbo_addr_format == nir_address_format_64bit_global_64bit_offset ||
+          ctx->ssbo_addr_format == nir_address_format_64bit_bounded_global_64bit_offset;
+}
+
 static nir_def *
 storage_address(nir_builder *b, nir_def *desc,
                 const struct lower_descriptors_ctx *ctx)
@@ -89,6 +98,18 @@ storage_address(nir_builder *b, nir_def *desc,
       nir_channel(b, desc, 2), nir_imm_int(b, 0),
       ctx->sparse_buffer_residency ? nir_channel(b, desc, 3) : nir_imm_int(b, 0)};
    return nir_vec(b, parts, 5);
+}
+
+static nir_def *
+storage_address_64bit(nir_builder *b, nir_def *desc, nir_def *size64,
+                      const struct lower_descriptors_ctx *ctx)
+{
+   nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, desc, 2));
+   nir_def *map_word =
+      ctx->sparse_buffer_residency
+         ? nir_u2u64(b, nir_channel(b, desc, 3))
+         : nir_imm_int64(b, 0);
+   return nir_vec4(b, base, size64, nir_imm_int64(b, 0), map_word);
 }
 
 static const struct hk_descriptor_set_binding_layout *
@@ -426,7 +447,14 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
        (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
         num_components == 5));
-   const unsigned load_components = map_address ? 4 : num_components;
+   const bool ssbo_64bit = storage_address_is_64bit(ctx) &&
+      (binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+       binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+       (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+        num_components == 4 && bit_size == 64));
+   const unsigned load_components =
+      (map_address || ssbo_64bit) ? 4 : num_components;
+   const unsigned load_bit_size = ssbo_64bit ? 32 : bit_size;
 
    if (ctx->clamp_desc_array_bounds)
       index = clamp_desc_array_index(b, index, binding_layout->array_size);
@@ -456,7 +484,23 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          b, nir_amul_imm(b, index, sizeof(struct hk_buffer_address)),
          hk_root_descriptor_offset(dynamic_buffers));
 
-      assert(num_components == (map_address ? 5 : 4) && bit_size == 32);
+      if (binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
+          ctx->ssbo_addr_format == nir_address_format_64bit_global) {
+         assert(num_components == 1 && bit_size == 64);
+         nir_def *desc = load_root(b, 1, 64, root_desc_offset, 16);
+         if (buffer_binding || always_valid) {
+            nir_intrinsic_instr *desc_intr = nir_def_as_intrinsic(desc);
+            nir_intrinsic_set_access(
+               desc_intr, nir_intrinsic_access(desc_intr) |
+                             (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
+                             (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+         }
+         return desc;
+      }
+
+      assert((ssbo_64bit ? num_components == 4 && bit_size == 64
+                         : num_components == (map_address ? 5 : 4) &&
+                              bit_size == 32));
       nir_def *desc = load_root(b, 4, 32, root_desc_offset, 16);
       if (buffer_binding || always_valid) {
          nir_intrinsic_instr *desc_intr = nir_def_as_intrinsic(desc);
@@ -464,6 +508,21 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
             desc_intr, nir_intrinsic_access(desc_intr) |
                           (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
                           (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+      }
+
+      if (ssbo_64bit) {
+         nir_def *root_size_offset = nir_iadd_imm(
+            b, nir_amul_imm(b, index, sizeof(uint64_t)),
+            hk_root_descriptor_offset(dynamic_buffer_sizes));
+         nir_def *size64 = load_root(b, 1, 64, root_size_offset, 8);
+         if (buffer_binding || always_valid) {
+            nir_intrinsic_instr *size_intr = nir_def_as_intrinsic(size64);
+            nir_intrinsic_set_access(
+               size_intr, nir_intrinsic_access(size_intr) |
+                             (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
+                             (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+         }
+         return storage_address_64bit(b, desc, size64, ctx);
       }
 
       if (map_address)
@@ -552,15 +611,47 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
       nir_def *desc;
       nir_def *set_addr = nir_load_descriptor_set_agx(b, set);
       desc = nir_load_global_constant_offset(
-         b, load_components, bit_size, set_addr, desc_ubo_offset,
+         b, load_components, load_bit_size, set_addr, desc_ubo_offset,
          .align_mul = desc_align_mul, .align_offset = desc_align_offset,
          .access = ACCESS_CAN_SPECULATE |
                    (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
                    (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
 
+      if (ssbo_64bit) {
+         assert(num_components == 4 && bit_size == 64);
+         nir_def *size64;
+         if (binding_layout->stride >= sizeof(struct hk_storage_buffer_address)) {
+            unsigned size_align_mul = MIN2(desc_align_mul, 8);
+            unsigned size_align_offset =
+               (desc_align_offset +
+                offsetof(struct hk_storage_buffer_address, size64)) %
+               size_align_mul;
+            size64 = nir_load_global_constant_offset(
+               b, 1, 64, set_addr,
+               nir_iadd_imm(b, desc_ubo_offset,
+                            offsetof(struct hk_storage_buffer_address, size64)),
+               .align_mul = size_align_mul,
+               .align_offset = size_align_offset,
+               .access = ACCESS_CAN_SPECULATE |
+                         (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
+                         (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+         } else {
+            size64 = nir_u2u64(b, nir_channel(b, desc, 2));
+         }
+         return storage_address_64bit(b, desc, size64, ctx);
+      }
+
       if (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
           map_address)
          return storage_address(b, desc, ctx);
+
+      if ((binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+           (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+            buffer_binding && num_components == 1 && bit_size == 64)) &&
+          ctx->ssbo_addr_format == nir_address_format_64bit_global) {
+         assert(num_components == 1 && bit_size == 64);
+         return desc;
+      }
 
       if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
@@ -620,6 +711,14 @@ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
     * hand the ray-query lowering the wrong-shaped value. */
    if (desc_type == nir_descriptor_type_acceleration_structure)
       return load_descriptor(b, 1, 64, set, binding, index, 0, false, ctx);
+
+   if (desc_type == nir_descriptor_type_storage_buffer &&
+       ctx->ssbo_addr_format == nir_address_format_64bit_global)
+      return load_descriptor(b, 1, 64, set, binding, index, 0, true, ctx);
+
+   if (desc_type == nir_descriptor_type_storage_buffer &&
+       storage_address_is_64bit(ctx))
+      return load_descriptor(b, 4, 64, set, binding, index, 0, true, ctx);
 
    const unsigned components =
       desc_type == nir_descriptor_type_storage_buffer &&
@@ -1408,6 +1507,14 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       return true;
    }
 
+   case nir_intrinsic_load_is_point_agx: {
+      unsigned offset = hk_root_descriptor_offset(draw.provoking);
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def *val = load_root(b, 1, 16, nir_imm_int(b, offset), 2);
+      nir_def_rewrite_uses(&intrin->def, nir_ieq_imm(b, val, 3));
+      return true;
+   }
+
    case nir_intrinsic_load_provoking_last: {
       unsigned offset = hk_root_descriptor_offset(draw.provoking);
       b->cursor = nir_instr_remove(&intrin->instr);
@@ -1852,8 +1959,8 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *index = load_resource_deref_desc(
       b, 1, 16, sampler, plane * native.stride + native.sampler_index, ctx);
-   nir_def *addr = sampler_heap_entry(
-      b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G15S));
+   nir_def *addr =
+      sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
    nir_def *word = load_speculatable(b, 1, 32, addr, 8);
    nir_def *min_lod =
       nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, word, 0x3ff)), 1.0 / 64.0);
@@ -2226,7 +2333,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
    if (sampler != NULL) {
       unsigned offs = native.sampler_index;
       bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
-      bool clamp_to_1_alt = tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+      const bool marked = tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+      const bool clamp_to_1_alt = marked && !ctx->gen10_alt_border;
 
       if (clamp_to_0) {
          offs = native.clamp_0_sampler_index;
@@ -2253,9 +2361,10 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
       if (clamp_to_0) {
-         const uint32_t mask = ctx->descriptor_generation == 9
-                                  ? HK_BORDER_INDEX_MASK
-                                  : HK_BORDER_IS_INT_BIT - 1;
+         const uint32_t mask =
+            (ctx->descriptor_generation == 9 || ctx->gen10_alt_border)
+               ? HK_BORDER_INDEX_MASK
+               : HK_BORDER_IS_INT_BIT - 1;
          index = nir_iand_imm(b, index, mask);
       }
 
@@ -2277,6 +2386,21 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
             b, nir_amul_imm(b, idx, binding_layout->stride),
             binding_layout->offset + plane_offset_B + native.sampler);
 
+         if (ctx->gen10_alt_border && marked &&
+             binding_layout->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            /* Combined descriptors already choose a sampler for their view.
+             * The flag is in the biased field even on explicit-LOD samples. */
+            nir_deref_instr *deref = nir_src_as_deref(nir_src_for_ssa(sampler));
+            nir_def *flags = load_resource_deref_desc(
+               b, 1, 16, deref, plane_offset_B + native.clamp_0_sampler_index, ctx);
+            const unsigned alt_off =
+               (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS)
+                  ? native.min_lod : native.lod_bias;
+            nir_def *white = load_resource_deref_desc(
+               b, 1, 16, deref, plane_offset_B + alt_off, ctx);
+            index = nir_hk_border_sampler_agx(b, index, flags, white);
+         }
+
          index =
             nir_bindless_sampler_agx(b, desc_offs_B, index, .desc_set = set);
       }
@@ -2285,9 +2409,13 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
    }
 
    /* The HK descriptor selection is complete; do not leak private flags
-    * into shared native texture-shape validation. */
-   tex->backend_flags &=
-      ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT);
+    * into shared native texture-shape validation. When AGX3 hardware-bias
+    * lowering is deferred to hk_lower_nir_post_tex(), keep both flags until
+    * post-desc bias lowering completes and clears them. */
+   if (!ctx->defer_g17p_lod_bias) {
+      tex->backend_flags &=
+         ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT);
+   }
    return true;
 }
 
@@ -2332,6 +2460,7 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
 
    nir_def *binding_addr;
    uint32_t binding_stride;
+   nir_def *dyn_size_base = nir_imm_int64(b, 0);
    switch (binding_layout->type) {
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
@@ -2361,6 +2490,12 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
       binding_addr =
          nir_iadd(b, root_desc_addr, nir_u2u64(b, dynamic_binding_offset));
       binding_stride = sizeof(struct hk_buffer_address);
+
+      nir_def *dynamic_size_offset =
+         nir_iadd_imm(b, nir_amul_imm(b, dynamic_buffer_start, sizeof(uint64_t)),
+                      hk_root_descriptor_offset(dynamic_buffer_sizes));
+      dyn_size_base =
+         nir_iadd(b, root_desc_addr, nir_u2u64(b, dynamic_size_offset));
       break;
    }
 
@@ -2376,14 +2511,20 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
       MIN2((uint64_t)binding_layout->array_size * binding_stride, UINT32_MAX);
    nir_def *offset_in_binding = nir_amul_imm(b, index, binding_stride);
 
-   nir_def *addr = nir_vec4(b, nir_unpack_64_2x32_split_x(b, binding_addr),
-                            nir_unpack_64_2x32_split_y(b, binding_addr),
-                            nir_imm_int(b, binding_size), offset_in_binding);
+   nir_def *addr;
+   if (storage_address_is_64bit(ctx)) {
+      addr = nir_vec4(b, binding_addr, nir_imm_int64(b, binding_size),
+                      nir_u2u64(b, offset_in_binding), dyn_size_base);
+   } else {
+      addr = nir_vec4(b, nir_unpack_64_2x32_split_x(b, binding_addr),
+                      nir_unpack_64_2x32_split_y(b, binding_addr),
+                      nir_imm_int(b, binding_size), offset_in_binding);
 
-   if (storage_address_has_map(ctx)) {
-      nir_def *parts[] = {nir_channel(b, addr, 0), nir_channel(b, addr, 1),
-         nir_channel(b, addr, 2), nir_channel(b, addr, 3), nir_imm_int(b, 0)};
-      addr = nir_vec(b, parts, 5);
+      if (storage_address_has_map(ctx)) {
+         nir_def *parts[] = {nir_channel(b, addr, 0), nir_channel(b, addr, 1),
+            nir_channel(b, addr, 2), nir_channel(b, addr, 3), nir_imm_int(b, 0)};
+         addr = nir_vec(b, parts, 5);
+      }
    }
    nir_def_rewrite_uses(&intrin->def, addr);
 
@@ -2403,9 +2544,15 @@ lower_ssbo_resource_reindex(nir_builder *b, nir_intrinsic_instr *intrin,
    nir_def *addr = intrin->src[0].ssa;
    nir_def *index = intrin->src[1].ssa;
 
-   nir_def *addr_high32 = nir_channel(b, addr, 1);
-   nir_def *stride = nir_ushr_imm(b, addr_high32, 24);
-   nir_def *offset = nir_imul(b, index, stride);
+   nir_def *offset;
+   if (storage_address_is_64bit(ctx)) {
+      nir_def *stride = nir_u2u64(b, nir_ushr_imm(b, nir_channel(b, addr, 0), 56));
+      offset = nir_imul(b, nir_u2u64(b, index), stride);
+   } else {
+      nir_def *addr_high32 = nir_channel(b, addr, 1);
+      nir_def *stride = nir_ushr_imm(b, addr_high32, 24);
+      offset = nir_imul(b, index, stride);
+   }
 
    addr = nir_build_addr_iadd(b, addr, ctx->ssbo_addr_format, nir_var_mem_ssbo,
                               offset);
@@ -2428,6 +2575,88 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
 
    nir_def *desc;
    switch (ctx->ssbo_addr_format) {
+   case nir_address_format_64bit_global: {
+      nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
+      nir_def *offset = nir_channel(b, addr, 3);
+      /* Mask off the binding stride */
+      base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
+      desc = nir_load_global_constant_offset(
+         b, 1, 64, base, offset, .align_mul = 16, .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+      nir_def_rewrite_uses(&intrin->def, desc);
+      return true;
+   }
+
+   case nir_address_format_64bit_global_64bit_offset: {
+      nir_def *base = nir_channel(b, addr, 0);
+      nir_def *offset = nir_channel(b, addr, 2);
+      nir_def *dyn_size_base = nir_channel(b, addr, 3);
+      nir_def *stride = nir_u2u32(b, nir_ushr_imm(b, base, 56));
+      /* Mask off the binding stride */
+      base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
+      desc = nir_load_global_constant_offset(
+         b, 4, 32, base, nir_u2u32(b, offset), .align_mul = 16, .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+
+      nir_def *is_dyn = nir_ine_imm(b, dyn_size_base, 0);
+      nir_def *size64_base = nir_bcsel(b, is_dyn, dyn_size_base, base);
+      nir_def *size64_offset = nir_bcsel(
+         b, is_dyn, nir_ushr_imm(b, offset, 1),
+         nir_iadd_imm(b, offset,
+                      offsetof(struct hk_storage_buffer_address, size64)));
+      nir_def *size64 = nir_load_global_constant_offset(
+         b, 1, 64, size64_base, nir_u2u32(b, size64_offset),
+         .align_mul = 8, .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+      nir_def *has_size64 = nir_ior(
+         b, is_dyn,
+         nir_ige_imm(b, stride, sizeof(struct hk_storage_buffer_address)));
+      size64 = nir_bcsel(b, has_size64, size64,
+                         nir_u2u64(b, nir_channel(b, desc, 2)));
+      desc = storage_address_64bit(b, desc, size64, ctx);
+      nir_def_rewrite_uses(&intrin->def, desc);
+      return true;
+   }
+
+   case nir_address_format_64bit_bounded_global_64bit_offset: {
+      nir_def *base = nir_channel(b, addr, 0);
+      nir_def *size = nir_channel(b, addr, 1);
+      nir_def *offset = nir_channel(b, addr, 2);
+      nir_def *dyn_size_base = nir_channel(b, addr, 3);
+      nir_def *stride = nir_u2u32(b, nir_ushr_imm(b, base, 56));
+      /* Mask off the binding stride */
+      base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
+      nir_def *bounded_off = nir_u2u32(b, nir_umin(b, offset, size));
+      nir_def *bounded_size = nir_u2u32(b, size);
+      desc = nir_load_global_constant_bounded(
+         b, 4, 32, base, bounded_off, bounded_size, .align_mul = 16,
+         .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+
+      nir_def *is_dyn = nir_ine_imm(b, dyn_size_base, 0);
+      nir_def *size64_base = nir_bcsel(b, is_dyn, dyn_size_base, base);
+      nir_def *size64_offset = nir_bcsel(
+         b, is_dyn, nir_ushr_imm(b, offset, 1),
+         nir_iadd_imm(b, offset,
+                      offsetof(struct hk_storage_buffer_address, size64)));
+      nir_def *size64_bound = nir_bcsel(b, is_dyn, nir_ushr_imm(b, size, 1), size);
+      nir_def *bounded_s64_off =
+         nir_u2u32(b, nir_umin(b, size64_offset, size64_bound));
+      nir_def *bounded_s64_size = nir_u2u32(b, size64_bound);
+      nir_def *size64 = nir_load_global_constant_bounded(
+         b, 1, 64, size64_base, bounded_s64_off, bounded_s64_size,
+         .align_mul = 8, .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+      nir_def *has_size64 = nir_ior(
+         b, is_dyn,
+         nir_ige_imm(b, stride, sizeof(struct hk_storage_buffer_address)));
+      size64 = nir_bcsel(b, has_size64, size64,
+                         nir_u2u64(b, nir_channel(b, desc, 2)));
+      desc = storage_address_64bit(b, desc, size64, ctx);
+      nir_def_rewrite_uses(&intrin->def, desc);
+      return true;
+   }
+
    case nir_address_format_64bit_global_32bit_offset:
    case nir_address_format_64bit_global_32bit_offset_map: {
       nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
@@ -2580,7 +2809,18 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
                   continue;
 
                nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-               if (!deref || !(deref->modes & nir_var_mem_ssbo))
+               if (!deref)
+                  continue;
+
+               /* A BDA load or atomic can alias any storage buffer in the
+                * shader, so every SSBO store must be guarded when the shader
+                * also reads through nir_var_mem_global. */
+               if (pass == 0 && load && (deref->modes & nir_var_mem_global)) {
+                  read_unknown = true;
+                  continue;
+               }
+
+               if (!(deref->modes & nir_var_mem_ssbo))
                   continue;
 
                const int64_t binding = ssbo_deref_binding(deref);
@@ -2659,9 +2899,12 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
    nir_deref_path path;
    nir_deref_path_init(&path, leaf, NULL);
    nir_deref_instr *root = path.path[0];
+   const unsigned expected_comps =
+      storage_address_is_64bit(ctx) ? 4 : (storage_address_has_map(ctx) ? 5 : 4);
+   const unsigned expected_bits = storage_address_is_64bit(ctx) ? 64 : 32;
    if (root->deref_type != nir_deref_type_cast ||
-       root->parent.ssa->num_components != (storage_address_has_map(ctx) ? 5 : 4) ||
-       root->parent.ssa->bit_size != 32) {
+       root->parent.ssa->num_components != expected_comps ||
+       root->parent.ssa->bit_size != expected_bits) {
       nir_deref_path_finish(&path);
       return false;
    }
@@ -2669,14 +2912,20 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
    b->cursor = nir_before_instr(&intr->instr);
 
    nir_def *addr = root->parent.ssa;
-   nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
+   nir_def *base =
+      storage_address_is_64bit(ctx)
+         ? nir_channel(b, addr, 0)
+         : nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
    nir_def *resident = NULL;
 
    if (is_load || is_buffer_deref_atomic(intr->intrinsic) ||
        (is_store && ctx->sparse_soft_unmapped)) {
       static_assert(AIL_PAGESIZE == (1u << 14), "update shader lookup");
 
-      nir_def *map_page = nir_channel(b, addr, storage_address_has_map(ctx) ? 4 : 3);
+      nir_def *map_page =
+         storage_address_is_64bit(ctx)
+            ? nir_u2u32(b, nir_channel(b, addr, 3))
+            : nir_channel(b, addr, storage_address_has_map(ctx) ? 4 : 3);
       nir_def *has_map = nir_ine_imm(b, map_page, 0);
 
       /* Ordinary buffers have no residency map. Keep their loads on the
@@ -2702,17 +2951,22 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
          .align_mul = alignof(uint32_t),
          .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
       nir_def *cur_addr =
-         storage_address_has_map(ctx)
-            ? addr
-            : nir_vector_insert_imm(b, addr, nir_imm_int(b, 0), 3);
+         storage_address_is_64bit(ctx)
+            ? nir_vector_insert_imm(b, addr, nir_imm_int64(b, 0), 3)
+            : (storage_address_has_map(ctx)
+                  ? addr
+                  : nir_vector_insert_imm(b, addr, nir_imm_int(b, 0), 3));
       for (unsigned k = 1; path.path[k]; ++k) {
          cur_addr = nir_explicit_io_address_from_deref(
             b, path.path[k], cur_addr, ctx->ssbo_addr_format);
       }
-      nir_def *byte_offset = nir_channel(b, cur_addr, 3);
+      nir_def *byte_offset =
+         nir_channel(b, cur_addr, storage_address_is_64bit(ctx) ? 2 : 3);
       nir_def *rw_base = nir_iand_imm(b, base, ~ctx->sparse_ro_offset);
       nir_def *access_addr =
-         nir_iadd(b, rw_base, nir_u2u64(b, byte_offset));
+         nir_iadd(b, rw_base,
+                  storage_address_is_64bit(ctx) ? byte_offset
+                                                : nir_u2u64(b, byte_offset));
       nir_def *resource_offset = nir_isub(b, access_addr, resource_base);
       nir_def *page = nir_ushr_imm(b, resource_offset, 14);
       nir_def *page_in_range = nir_ult(b, page, nir_u2u64(b, page_count));
@@ -2749,22 +3003,30 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *mapped_resident = resident;
       nir_push_else(b, map_if);
       nir_def *direct_base =
-         nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
+         storage_address_is_64bit(ctx)
+            ? nir_channel(b, addr, 0)
+            : nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
       nir_def *direct_resident = nir_imm_true(b);
       nir_pop_if(b, map_if);
       base = nir_if_phi(b, mapped_base, direct_base);
       resident = nir_if_phi(b, mapped_resident, direct_resident);
    }
 
-   nir_def *lowered_addr =
-      nir_vec4(b, nir_unpack_64_2x32_split_x(b, base),
-               nir_unpack_64_2x32_split_y(b, base), nir_channel(b, addr, 2),
-               nir_imm_int(b, 0));
-   if (storage_address_has_map(ctx)) {
-      nir_def *parts[] = {nir_channel(b, lowered_addr, 0),
-         nir_channel(b, lowered_addr, 1), nir_channel(b, lowered_addr, 2),
-         nir_channel(b, addr, 3), nir_imm_int(b, 0)};
-      lowered_addr = nir_vec(b, parts, 5);
+   nir_def *lowered_addr;
+   if (storage_address_is_64bit(ctx)) {
+      lowered_addr = nir_vec4(b, base, nir_channel(b, addr, 1),
+                              nir_channel(b, addr, 2), nir_imm_int64(b, 0));
+   } else {
+      lowered_addr =
+         nir_vec4(b, nir_unpack_64_2x32_split_x(b, base),
+                  nir_unpack_64_2x32_split_y(b, base), nir_channel(b, addr, 2),
+                  nir_imm_int(b, 0));
+      if (storage_address_has_map(ctx)) {
+         nir_def *parts[] = {nir_channel(b, lowered_addr, 0),
+            nir_channel(b, lowered_addr, 1), nir_channel(b, lowered_addr, 2),
+            nir_channel(b, addr, 3), nir_imm_int(b, 0)};
+         lowered_addr = nir_vec(b, parts, 5);
+      }
    }
    nir_deref_instr *lowered = nir_build_deref_cast_with_alignment(
       b, lowered_addr, root->modes, root->type, root->cast.ptr_stride,
@@ -2841,7 +3103,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
-                            bool soft_fault)
+                            bool soft_fault, bool gen10_alt_border,
+                            bool defer_g17p_lod_bias)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
@@ -2849,6 +3112,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .m5_store_window = m5_store_window,
       .lower_array_cube_lod_query = lower_array_cube_lod_query,
       .gen5_shadow_gather_border = gen5_shadow_gather_border,
+      .gen10_alt_border = gen10_alt_border,
+      .defer_g17p_lod_bias = defer_g17p_lod_bias,
       .soft_fault = soft_fault,
       .scaled_sampling = scaled_sampling,
       .sampler_has_lod_bias = sampler_has_lod_bias,
@@ -2859,7 +3124,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .clamp_desc_array_bounds = hk_desc_index_clamped(rs),
 
       .ssbo_addr_format = hk_buffer_addr_format(
-         rs->storage_buffers, rs->null_storage_buffer_descriptor, false),
+         rs->storage_buffers, rs->null_storage_buffer_descriptor, false,
+         rs->shader_64bit_indexing || nir->info.shader_64bit_indexing),
       .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
    };
 
@@ -2880,7 +3146,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
    ctx.ssbo_addr_format = hk_buffer_addr_format(
       rs->storage_buffers, rs->null_storage_buffer_descriptor,
       ssbo_addr_has_map ||
-      ctx.descriptor_generation == AGX_DESCRIPTOR_GENERATION_10);
+      ctx.descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
+      rs->shader_64bit_indexing || nir->info.shader_64bit_indexing);
 
    /* First lower everything but complex SSBOs, then lower complex SSBOs.
     *
@@ -2943,7 +3210,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
       sparse_soft_unmapped, false, false, sparse_ro_offset, scaled_sampling,
       sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
       m5_store_window, lower_array_cube_lod_query,
-      gen5_shadow_gather_border, false);
+      gen5_shadow_gather_border, false, false, false);
 }
 
 /* Insert the storage-buffer guards that hk_nir_lower_descriptors_ex() left

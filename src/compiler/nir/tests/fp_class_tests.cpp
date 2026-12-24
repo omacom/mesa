@@ -172,6 +172,69 @@ class fp_class_test : public ::testing::Test {
    nir_def *const_src[SRC_VAL_COUNT];
 };
 
+TEST_F(fp_class_test, rewrite_uses)
+{
+   nir_def *pos = nir_imm_float(&b, 1.0f);
+   nir_def *neg = nir_imm_float(&b, -1.0f);
+   nir_def *other = nir_fabs(&b, neg);
+   nir_def *left = nir_fneg(&b, pos);
+   nir_def *right = nir_fmul(&b, pos, other);
+   nir_def *sum = nir_fadd(&b, left, right);
+
+   nir_analyze_fp_class(&range_ht, sum);
+   nir_invalidate_fp_analysis_uses(&range_ht, pos);
+   nir_def_rewrite_uses(pos, neg);
+   EXPECT_TRUE(BITSET_TEST(range_ht.bitset, other->index));
+   EXPECT_FALSE(BITSET_TEST(range_ht.bitset, sum->index));
+   EXPECT_EQ(nir_analyze_fp_class(&range_ht, left), FP_CLASS_POS_ONE);
+   EXPECT_EQ(nir_analyze_fp_class(&range_ht, right), FP_CLASS_NEG_ONE);
+}
+
+TEST_F(fp_class_test, rewrite_negated_dot_source)
+{
+   nir_def *a = nir_vec2(&b, const_src[10], const_src[12]);
+   nir_def *other = nir_vec2(&b, const_src[11], const_src[13]);
+   nir_def *neg = nir_fneg(&b, other);
+   nir_def *dot = nir_fdot2(&b, a, neg);
+
+   EXPECT_TRUE(nir_analyze_fp_class(&range_ht, dot) & FP_CLASS_ANY_POS);
+   nir_invalidate_fp_analysis_uses(&range_ht, other);
+   nir_def_rewrite_uses(other, a);
+   EXPECT_FALSE(nir_analyze_fp_class(&range_ht, dot) & FP_CLASS_ANY_POS);
+}
+
+TEST_F(fp_class_test, rewrite_growing_ssa)
+{
+   nir_def *a = nir_imm_float(&b, 1.0f);
+   nir_def *user = nir_fneg(&b, a);
+   EXPECT_EQ(nir_analyze_fp_class(&range_ht, user), FP_CLASS_NEG_ONE);
+
+   /* Replacements can grow the SSA allocation beyond the original cache. */
+   b.cursor = nir_before_instr(nir_def_instr(user));
+   nir_def *replacement = nir_imm_float(&b, -1.0f);
+   while (b.impl->ssa_alloc <= range_ht.size)
+      replacement = nir_fmin(&b, replacement, const_src[12]);
+   nir_invalidate_fp_analysis_uses(&range_ht, a);
+   nir_def_rewrite_uses(a, replacement);
+   EXPECT_EQ(nir_analyze_fp_class(&range_ht, user), FP_CLASS_POS_ONE);
+}
+
+TEST_F(fp_class_test, rewrite_many_uses)
+{
+   nir_def *a = nir_imm_float(&b, 1.0f);
+   nir_def *replacement = nir_imm_float(&b, -1.0f);
+   nir_def *users[128];
+   for (auto &user : users)
+      user = nir_fneg(&b, a);
+   for (auto user : users)
+      EXPECT_EQ(nir_analyze_fp_class(&range_ht, user), FP_CLASS_NEG_ONE);
+
+   nir_invalidate_fp_analysis_uses(&range_ht, a);
+   nir_def_rewrite_uses(a, replacement);
+   for (auto user : users)
+      EXPECT_EQ(nir_analyze_fp_class(&range_ht, user), FP_CLASS_POS_ONE);
+}
+
 #define DEFINE_TEST(op, arity)          \
    TEST_F(fp_class_test, fp_class_##op) \
    {                                    \

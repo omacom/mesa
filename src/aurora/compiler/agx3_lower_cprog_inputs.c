@@ -213,6 +213,8 @@ cprog_canonical_inputs(const struct agx_shader_info *info,
 
 static_assert(AGX3_CPROG_FS_STATIC_SPILL_MAX_B <= AGX3_G17P_MAX_SPILL_B,
               "FS cprog static spill ceiling must fit G17P graphics scratch");
+static_assert(AGX3_CPROG_MESH_STATIC_SPILL_MAX_B <= AGX3_G17P_MAX_SPILL_B,
+              "Mesh cprog static spill ceiling must fit G17P graphics scratch");
 
 static unsigned
 cprog_static_spill_limit(mesa_shader_stage stage)
@@ -222,8 +224,27 @@ cprog_static_spill_limit(mesa_shader_stage stage)
       return AGX3_CPROG_STATIC_SPILL_MAX_B;
    case MESA_SHADER_FRAGMENT:
       return AGX3_CPROG_FS_STATIC_SPILL_MAX_B;
+   case MESA_SHADER_COMPUTE:
+      return AGX3_CPROG_CS_STATIC_SPILL_MAX_B;
+   case MESA_SHADER_MESH:
+      return AGX3_CPROG_MESH_STATIC_SPILL_MAX_B;
    default:
       return 0;
+   }
+}
+
+unsigned
+agx3_cprog_static_spill_version(mesa_shader_stage stage)
+{
+   switch (stage) {
+   case MESA_SHADER_FRAGMENT:
+      return AGX3_CPROG_FS_STATIC_SPILL_VERSION;
+   case MESA_SHADER_COMPUTE:
+      return AGX3_CPROG_CS_STATIC_SPILL_VERSION;
+   case MESA_SHADER_MESH:
+      return AGX3_CPROG_MESH_STATIC_SPILL_VERSION;
+   default:
+      return AGX3_CPROG_STATIC_SPILL_VERSION;
    }
 }
 
@@ -233,8 +254,7 @@ agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info)
    struct agx3_cprog_inputs canonical;
    if (!info || !cprog_static_spill_limit(info->stage))
       return false;
-   const unsigned version = info->stage == MESA_SHADER_FRAGMENT
-      ? AGX3_CPROG_FS_STATIC_SPILL_VERSION : AGX3_CPROG_STATIC_SPILL_VERSION;
+   const unsigned version = agx3_cprog_static_spill_version(info->stage);
    return info->agx3_preamble_static_spill_version == version &&
           cprog_canonical_inputs(info, &canonical) &&
           info->preamble_scratch_size > canonical.storage_bytes &&

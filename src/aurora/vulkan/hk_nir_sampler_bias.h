@@ -27,6 +27,9 @@ struct hk_sampler_bias_lookup {
    bool (*known)(const nir_tex_instr *tex, const void *state,
                  struct hk_known_sampler_bias *out);
    const void *state;
+   /* When true, only fold samplers resolved by `known` (immutable samplers)
+    * and leave dynamic samplers unlowered for lazy post-desc promotion. */
+   bool immutable_only;
 };
 
 static inline bool
@@ -67,6 +70,8 @@ hk_lower_g17p_sampler_bias(nir_builder *b, nir_tex_instr *tex, void *data)
       const bool noop = known.nearest_mip_adjustment_only &&
                         hk_tex_level_is_zero(tex);
       bias = nir_imm_float(b, noop ? 0.0f : known.bias);
+   } else if (lookup && lookup->immutable_only) {
+      return false;
    } else {
       bias = nir_build_texture_query(b, tex, nir_texop_lod_bias, 1,
                                      nir_type_float32, false, false);

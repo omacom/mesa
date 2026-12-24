@@ -22,10 +22,20 @@ export CC="ccache clang" CXX="ccache clang++"
 export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$PWD}"
 export CCACHE_COMPILERCHECK=content
 export CCACHE_NAMESPACE=mesa-asahi
+ccache --zero-stats
 
 meson setup build \
   -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
   -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
 meson compile -C build
-meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" --print-errorlogs
+# Per-test timeouts only catch hangs. The default ones (30 s for most tests) are
+# close to the compile-heavy unit tests' runtime on a loaded shared runner, where
+# several of them time out together and pass on re-run, so give them 3x.
+meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" \
+  --timeout-multiplier 3 --print-errorlogs
+ccache --show-stats
+# Hits refresh an object's timestamp, so this keeps what the current tree uses
+# and drops the rest. Otherwise the saved cache grows to its 5 GiB limit, and two
+# copies fill the repository's 10 GB.
+ccache --evict-older-than "$((SECONDS + 60))s"
 ccache --show-stats

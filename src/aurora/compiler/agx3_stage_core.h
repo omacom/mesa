@@ -7,7 +7,6 @@
  * Destination classes: f9=2 GPR (f2), f9=3 uniform (f3), f9=4 TPS spill (f4),
  * f9=5 staging register (f5, kill f13, scoreboard slot f12). Staging writes
  * are asynchronous and signal f12 for consuming writeout instructions.
- * Currently AGX3B only; other encodings fail closed.
  */
 
 #pragma once
@@ -106,6 +105,10 @@ bool agx3_stage_copy_uniform(enum agx_isa_encoding enc, uint16_t dest,
 bool agx3_stage_clr(enum agx_isa_encoding enc, uint16_t dest, bool kill,
                     uint8_t slot, uint16_t wait_mask,
                     uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
+
+/* AGX3C standalone 32-bit zero publication, no incoming dependencies. */
+bool agx3_stage_clr_m5(uint16_t dest, uint8_t slot,
+                       uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
 
 /* Stage an arbitrary 32-bit immediate directly into the staging file on AGX3B
  * (`ldimm.ep2` 10 bytes for dest 0..8190 even, slot 0..6, kill 0..1, and full

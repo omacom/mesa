@@ -17,9 +17,9 @@
 #define AGX_PBE_LAYOUT_LINEAR 0u
 #define AGX_PBE_LAYOUT_TWIDDLED 1u
 #define AGX_PBE_LAYOUT_GPU 2u
-/* G17P Interchange, Gen9 2D only: the Linear row-stride field, in macroblocks
- * per row (the HAL200 Gen9 PBE treats layouts 0 and 3 the same way; the
- * Interchange stride is counted in macroblocks). */
+/* Interchange (Gen9 and Gen10 2D): uses the Linear row-stride field, in
+ * macroblocks per row (both generations treat layouts 0 and 3 the same way;
+ * the Interchange stride is counted in macroblocks). */
 #define AGX_PBE_LAYOUT_INTERCHANGE 3u
 
 static bool
@@ -100,15 +100,15 @@ fields_valid(uint32_t generation,
    const bool compression_valid = fields->compressed
       ? (generation == AGX_PBE_AGX3_GENERATION_9 ||
          generation == AGX_PBE_AGX3_GENERATION_10) &&
-           (fields->layout == AGX_PBE_LAYOUT_GPU ||
-            (interchange && generation == AGX_PBE_AGX3_GENERATION_9)) &&
+           (fields->layout == AGX_PBE_LAYOUT_GPU || interchange) &&
            (generation != AGX_PBE_AGX3_GENERATION_10 ||
             (!(fields->buffer & 0x3f) && !fields->page_aligned_layers)) &&
            fields->acceleration_buffer &&
            !(fields->acceleration_buffer & 0xf) &&
            !(fields->acceleration_buffer >> 48)
       : !fields->acceleration_buffer;
-   return (!interchange || generation == AGX_PBE_AGX3_GENERATION_9) &&
+   return (!interchange || generation == AGX_PBE_AGX3_GENERATION_9 ||
+           generation == AGX_PBE_AGX3_GENERATION_10) &&
           (strided || fields->layout == AGX_PBE_LAYOUT_TWIDDLED ||
            fields->layout == AGX_PBE_LAYOUT_GPU) &&
           channel_is_uncompressed(fields->channels) && fields->type <= 5 &&
@@ -162,8 +162,9 @@ agx_pbe_agx3_2d_pack(uint32_t generation,
    uint64_t word1 = fields->buffer >> 4;
    /* The HAL300 PBE descriptor holds stride-in-16-byte-units minus one at
     * word1[59:44], the byte stride divided by 16. This shares the shifted-byte
-    * expression with Gen9, but retains four more address bits and one fewer
-    * stride bit. */
+    * expression with Gen9 while using one fewer stride bit; address_valid()
+    * deliberately keeps the 44-bit VA cap for all strided descriptors across
+    * both generations (M5 data heaps lie below 2^39). */
    if (fields->layout == AGX_PBE_LAYOUT_LINEAR ||
        fields->layout == AGX_PBE_LAYOUT_INTERCHANGE)
       word1 |= (uint64_t)(fields->stride_B - 16) << 40;

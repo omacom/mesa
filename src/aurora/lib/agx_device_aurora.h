@@ -66,6 +66,18 @@ agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
            ((flags & AGX_BO_GPU_CACHED) || (flags & code) == code));
 }
 
+static inline uint32_t
+agx_aurora_bind_cache_flags(const struct agx_device *dev,
+                            const struct agx_bo *bo)
+{
+   if (!dev->aurora_v2 || !bo)
+      return 0;
+
+   return agx_aurora_cache_mapping(dev->aurora_v2, bo->flags)
+             ? AGX_BIND_CACHED
+             : 0;
+}
+
 /* Aurora uses the fragment spans to order overlapping renders on M5.
  * Compute attachments remain a separate firmware facility. */
 static inline bool
@@ -78,12 +90,18 @@ agx_uses_fragment_attachments(const struct agx_device *dev)
 
 /* Only Aurora devices with multiple render pairs can skip a later render. */
 static inline bool
-agx_aurora_render_prior(const struct agx_device *dev)
+agx_aurora_v2_narrows_render_prior(uint64_t feat_compat)
 {
    const uint64_t required = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
                              DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   return (feat_compat & required) == required;
+}
+
+static inline bool
+agx_aurora_render_prior(const struct agx_device *dev)
+{
    return dev->aurora_v2 &&
-          (dev->aurora_v2->info.feat_compat & required) == required;
+          agx_aurora_v2_narrows_render_prior(dev->aurora_v2->info.feat_compat);
 }
 
 extern const agx_device_ops_t agx_aurora_v2_ops;

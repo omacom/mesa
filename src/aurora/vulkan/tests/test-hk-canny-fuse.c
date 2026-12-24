@@ -515,9 +515,9 @@ test_fused_shader_lifetime(void)
    ralloc_set_destructor(linked, count_linked_destroy);
    fused->only_linked = linked;
 
-   struct hk_cs cs = {.compute_pair = malloc(sizeof(*cs.compute_pair))};
+   struct hk_compute_pair_dispatch pair = {0};
+   struct hk_cs cs = {.compute_pair = &pair};
    struct hk_compute_pair_dispatch nms;
-   HK_EVAL_CHECK(cs.compute_pair);
    make_pair(cs.compute_pair, &nms);
    cs.compute_pair->producer = hk_compute_pair_producer_ref(producer);
 

@@ -344,9 +344,13 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
    }
 
    unsigned n = util_dynarray_num_elements(list, struct access);
+   if (n == 0) {
+      util_dynarray_fini(&segs);
+      return false;
+   }
    struct access *acc = list->data;
    unsigned *seg = segs.data;
-   bool *done = calloc(n ? n : 1, sizeof(bool));
+   bool *done = calloc(n, sizeof(bool));
 
    for (unsigned i = 0; i < n; ++i) {
       if (done[i])
@@ -485,15 +489,52 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
    return progress;
 }
 
+static bool
+impl_has_fold_candidate(nir_function_impl *impl, bool soft_fault,
+                        bool checked_offsets)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global &&
+             intr->intrinsic != nir_intrinsic_load_global_constant &&
+             intr->intrinsic != nir_intrinsic_store_global)
+            continue;
+         if (checked_offsets &&
+             !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+            continue;
+         const unsigned bit_size = access_bit_size(intr);
+         const unsigned num_components = access_num_components(intr);
+         if ((bit_size != 8 && bit_size != 16 && bit_size != 32) ||
+             num_components == 0 || num_components > 4)
+            continue;
+         if (intr->intrinsic == nir_intrinsic_store_global &&
+             nir_intrinsic_write_mask(intr) !=
+                nir_component_mask(num_components))
+            continue;
+         if (!soft_fault && (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            continue;
+         return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_fold_m5_offsets_checked(nir_shader *shader, bool soft_fault,
                                 bool full_u32_range, bool checked_offsets)
 {
    bool any = false;
-   struct util_dynarray list;
-   util_dynarray_init(&list, NULL);
+   struct util_dynarray list = UTIL_DYNARRAY_INIT;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!impl_has_fold_candidate(impl, soft_fault, checked_offsets)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_index_ssa_defs(impl);
       nir_builder b = nir_builder_create(impl);
       struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);

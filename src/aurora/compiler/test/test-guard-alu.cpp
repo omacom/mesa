@@ -378,3 +378,318 @@ TEST(GuardAlu, BackToBackUniformSelectsTubeThenFalloff)
 
    ralloc_free(b.shader);
 }
+
+/* fp16 fsqrt+frsq deduplication (both zero-guarded and bcsel-positive) plus
+ * else-branch and compound-boolean non-zero guards (no redundant feq+bcsel). */
+TEST(GuardAlu, DedupSqrtRsqHandlesFp16AndCompoundElseGuards)
+{
+   /* 1. fp16 fsqrt+frsq: zero-guarded when x may be 0, guard-free when bcsel
+    *    selects between two positive fp16 values. */
+   for (bool proven_pos : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "fp16_sq");
+      nir_def *px = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_def *xf = nir_f2f16(&b, nir_u2f32(&b, px));
+      nir_def *x = proven_pos
+                      ? nir_bcsel(&b, nir_ine_imm(&b, px, 0),
+                                  nir_fmax(&b, xf, nir_imm_float16(&b, 0.25f)),
+                                  nir_imm_float16(&b, 0.5f))
+                      : nir_fmax(&b, xf, nir_imm_float16(&b, 0.0f));
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, nir_fadd(&b, sq, rsq), address, .align_mul = 2);
+
+      EXPECT_TRUE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      nir_validate_shader(b.shader, "fp16 dedup");
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 0u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fmul), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_feq), proven_pos ? 0u : 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Enclosing else/compound/nonzero guards eliminate the zero-guard. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "guard_nz");
+      nir_def *px = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_def *x = nir_u2f32(&b, px);
+      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_def *cond = NULL;
+      bool in_else = false;
+      switch (mode) {
+      case 0: /* else of (0.0 >= x)  ->  x > 0.0 */
+         cond = nir_fge(&b, nir_imm_float(&b, 0.0f), x);
+         in_else = true;
+         break;
+      case 1: /* else of (x < 1e-4)  ->  x >= 1e-4 */
+         cond = nir_flt(&b, x, nir_imm_float(&b, 1e-4f));
+         in_else = true;
+         break;
+      case 2: /* else of (x == 0.0)  ->  x != 0.0 */
+         cond = nir_feq(&b, x, nir_imm_float(&b, 0.0f));
+         in_else = true;
+         break;
+      case 3: /* then of (x != 0.0) */
+         cond = nir_fneu(&b, x, nir_imm_float(&b, 0.0f));
+         in_else = false;
+         break;
+      case 4: /* then of (0.0 < x && x < 100.0) */
+         cond = nir_iand(&b, nir_flt(&b, nir_imm_float(&b, 0.0f), x),
+                         nir_flt(&b, x, nir_imm_float(&b, 100.0f)));
+         in_else = false;
+         break;
+      default: /* else of (0.0 >= x || 100.0 < x) */
+         cond = nir_ior(&b, nir_fge(&b, nir_imm_float(&b, 0.0f), x),
+                        nir_flt(&b, nir_imm_float(&b, 100.0f), x));
+         in_else = true;
+         break;
+      }
+
+      nir_if *nif = nir_push_if(&b, cond);
+      if (in_else)
+         nir_push_else(&b, nif);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_store_global(&b, nir_fadd(&b, sq, rsq), address, .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      EXPECT_TRUE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      nir_validate_shader(b.shader, "nonzero guard dedup");
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 0u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fmul), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_bcsel), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative IEEE-754 NaN test: in else of (a < 1.0) or (0.0 >= a), `a`
+    *    may be NaN, so fmax(a, 0.0) can evaluate to 0.0 (fmaxNum(NaN, 0.0)).
+    *    The pass must keep the (x == 0.0) ? 0.0 : x * frsq(x) zero-guard. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "nan_fmax");
+      nir_def *px = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_def *a = nir_u2f32(&b, px);
+      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond = mode == 0 ? nir_flt(&b, a, nir_imm_float(&b, 1.0f))
+                                : nir_fge(&b, nir_imm_float(&b, 0.0f), a);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_push_else(&b, nif);
+      nir_def *x = nir_fmax(&b, a, nir_imm_float(&b, 0.0f));
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_store_global(&b, nir_fadd(&b, sq, rsq), address, .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      EXPECT_TRUE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      nir_validate_shader(b.shader, "nan fmax zero guard");
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 0u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_feq), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_bcsel), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* End-to-end compile check: fragment shaders across AGX2, AGX3B, and AGX3C run
+ * agx_nir_opt_dedup_sqrt_rsq() during agx_compile_shader_nir(). */
+TEST(GuardAlu, DedupSqrtRsqRunsOnFragmentShadersAcrossGens)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      const char *name;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, "G13G"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, "G16G"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, "G17S"},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.name);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "fs_sq");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *px = nir_u2f32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+      nir_def *py = nir_u2f32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 1));
+      nir_def *dist2 = nir_ffma(&b, px, px, nir_fmul(&b, py, py));
+
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *cond = nir_iand(&b, nir_flt(&b, zero, dist2),
+                               nir_flt(&b, dist2, nir_imm_float(&b, 100.0f)));
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *len = nir_fsqrt(&b, dist2);
+      nir_def *inv = nir_frsq(&b, dist2);
+      nir_def *lit = nir_fmul(&b, px, nir_fadd(&b, len, inv));
+      nir_pop_if(&b, nif);
+
+      nir_def *out = nir_if_phi(&b, lit, zero);
+      nir_store_local_pixel_agx(&b, out, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 1,
+                                .format = PIPE_FORMAT_R32_UINT);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = t.chip;
+      key.dev.encoding = t.enc;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 0u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, NoOpSkipsDivergenceAndDominance)
+{
+   /* 1. Plain shader without bcsel/fsqrt/frsq must not compute divergence,
+    *    dominance, or block indices. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "noop");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr);
+      nir_store_global(&b, nir_fadd_imm(&b, x, 1.0f), addr, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_divergence | nir_metadata_dominance |
+                    nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "guard_alu noop");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Constant-arm bcsel and standalone frsq (no fsqrt) must also skip
+    *    divergence and dominance analysis. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "noop_bcsel_frsq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr);
+      nir_def *cond = nir_flt(&b, nir_imm_float(&b, 0.0f), x);
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 2.0f));
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_store_global(&b, nir_fadd(&b, sel, rsq), addr, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_divergence | nir_metadata_dominance |
+                    nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "guard_alu noop bcsel+frsq");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Standalone fsqrt without frsq skips dominance in dedup_sqrt_rsq. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "noop_fsqrt");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr);
+      nir_store_global(&b, nir_fsqrt(&b, x), addr, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_dominance | nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "dedup_sqrt_rsq noop fsqrt");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, FastOutsSkipMetadataWhenInapplicable)
+{
+   /* Shader with an if, a local-use load_global, and a standalone frsq (no
+    * fsqrt, no scalar32 bcsel, no cross-block sinkable load or ALU root, and
+    * no loop div/mod): all fast-out passes must skip metadata computation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_local_if");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *rsq = nir_frsq(&b, v);
+      nir_store_global(&b, rsq, addr, .align_mul = 4);
+
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *v2 = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_store_global(&b, nir_fadd_imm(&b, v2, 1.0f), addr, .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      nir_validate_shader(b.shader, "before wave8 fast-outs");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_iv_divmod(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_branch_alu(b.shader, false));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_uniform_idiv(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_lower_fp16_ftz(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Loop without any 32-bit scalar int div/mod: agx_nir_opt_iv_divmod must
+    * skip dominance analysis completely. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_loop_no_divmod");
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_if *nif = nir_push_if(&b, nir_ige_imm(&b, n, 10));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_iadd_imm(&b, n, 1), addr, .align_mul = 4);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before wave8 loop fast-out");
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_iv_divmod(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+}

@@ -40,6 +40,9 @@ nir_build_convert_address_format(nir_builder *b, nir_def *addr,
          return nir_vec4(b, nir_unpack_64_2x32_split_x(b, addr),
                          nir_unpack_64_2x32_split_y(b, addr), nir_imm_int(b, 0),
                          nir_imm_int(b, 0));
+      case nir_address_format_64bit_global_64bit_offset:
+         return nir_vec4(b, addr, nir_imm_int64(b, 0), nir_imm_int64(b, 0),
+                         nir_imm_int64(b, 0));
 
       default:
          UNREACHABLE("unsupported address format");
@@ -51,6 +54,15 @@ nir_build_convert_address_format(nir_builder *b, nir_def *addr,
       case nir_address_format_64bit_global:
          return nir_iadd(b, nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2)),
                          nir_u2u64(b, nir_channel(b, addr, 3)));
+
+      default:
+         UNREACHABLE("unsupported address format");
+      }
+
+   case nir_address_format_64bit_global_64bit_offset:
+      switch (to) {
+      case nir_address_format_64bit_global:
+         return nir_iadd(b, nir_channel(b, addr, 0), nir_channel(b, addr, 2));
 
       default:
          UNREACHABLE("unsupported address format");

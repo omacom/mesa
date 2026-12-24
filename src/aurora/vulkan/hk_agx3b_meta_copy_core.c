@@ -1036,3 +1036,133 @@ hk_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
    const uint64_t last_byte_off = (last_idx << 4) + 15u;
    return src_addr <= UINT64_MAX - last_byte_off;
 }
+
+bool
+hk_g17p_comp_src_copy_format(VkFormat src_format,
+                             enum hk_g17p_comp_src_copy_mode *mode_out,
+                             VkFormat *view_format_out,
+                             uint32_t *blocksize_B_out)
+{
+   enum hk_g17p_comp_src_copy_mode mode = HK_G17P_COMP_SRC_COPY_UNSUPPORTED;
+   VkFormat view = VK_FORMAT_UNDEFINED;
+   uint32_t block_B = 0;
+
+   switch (src_format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R8_SRGB:
+      mode = HK_G17P_COMP_SRC_COPY_R8;
+      view = VK_FORMAT_R8_UINT;
+      block_B = 1;
+      break;
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_R8G8_SNORM:
+   case VK_FORMAT_R8G8_UINT:
+   case VK_FORMAT_R8G8_SINT:
+   case VK_FORMAT_R8G8_SRGB:
+      mode = HK_G17P_COMP_SRC_COPY_R8G8;
+      view = VK_FORMAT_R8G8_UINT;
+      block_B = 2;
+      break;
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16_SNORM:
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT:
+   case VK_FORMAT_R16_SFLOAT:
+      mode = HK_G17P_COMP_SRC_COPY_R16;
+      view = VK_FORMAT_R16_UINT;
+      block_B = 2;
+      break;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SNORM:
+   case VK_FORMAT_B8G8R8A8_UINT:
+   case VK_FORMAT_B8G8R8A8_SINT:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      mode = HK_G17P_COMP_SRC_COPY_R8G8B8A8;
+      view = VK_FORMAT_R8G8B8A8_UINT;
+      block_B = 4;
+      break;
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT:
+   case VK_FORMAT_R16G16_SFLOAT:
+      mode = HK_G17P_COMP_SRC_COPY_R16G16;
+      view = VK_FORMAT_R16G16_UINT;
+      block_B = 4;
+      break;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32_SFLOAT:
+      mode = HK_G17P_COMP_SRC_COPY_R32;
+      view = VK_FORMAT_R32_UINT;
+      block_B = 4;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+      mode = HK_G17P_COMP_SRC_COPY_R10G10B10A2;
+      view = VK_FORMAT_A2B10G10R10_UINT_PACK32;
+      block_B = 4;
+      break;
+   case VK_FORMAT_R16G16B16A16_UNORM:
+   case VK_FORMAT_R16G16B16A16_SNORM:
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R16G16B16A16_SINT:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      mode = HK_G17P_COMP_SRC_COPY_R16G16B16A16;
+      view = VK_FORMAT_R16G16B16A16_UINT;
+      block_B = 8;
+      break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R32G32_SFLOAT:
+      mode = HK_G17P_COMP_SRC_COPY_R32G32;
+      view = VK_FORMAT_R32G32_UINT;
+      block_B = 8;
+      break;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      mode = HK_G17P_COMP_SRC_COPY_R32G32B32A32;
+      view = VK_FORMAT_R32G32B32A32_UINT;
+      block_B = 16;
+      break;
+   default:
+      break;
+   }
+
+   if (mode_out)
+      *mode_out = mode;
+   if (view_format_out)
+      *view_format_out = view;
+   if (blocksize_B_out)
+      *blocksize_B_out = block_B;
+   return mode != HK_G17P_COMP_SRC_COPY_UNSUPPORTED;
+}
+
+bool
+hk_g17p_va_ranges_overlap(uint64_t a_addr, uint64_t a_size,
+                          uint64_t b_addr, uint64_t b_size)
+{
+   if (!a_addr || !a_size || !b_addr || !b_size)
+      return true;
+   if (a_addr > UINT64_MAX - a_size || b_addr > UINT64_MAX - b_size)
+      return true;
+   const uint64_t a_end = a_addr + a_size;
+   const uint64_t b_end = b_addr + b_size;
+   return a_addr < b_end && b_addr < a_end;
+}

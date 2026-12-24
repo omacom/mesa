@@ -469,3 +469,51 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
  * for negative or out-of-range ones, and does not mask the offset: only a
  * well-defined field below bit 23 is rewritten, and nothing wraps.
  */
+
+TEST(BitfieldU2F, BoundedUnsignedLayer)
+{
+   for (bool unpack : {false, true}) {
+      for (bool swap : {false, true}) {
+         for (unsigned bits : {16u, 32u}) {
+            for (float limit : {65534.0f, 65535.0f}) {
+               nir_builder b = nir_builder_init_simple_shader(
+                  MESA_SHADER_COMPUTE, &agx_nir_options, "bounded unsigned layer");
+               nir_def *x = agx_test_load_preamble(&b, 1, bits, 0);
+               nir_def *f = nir_u2f32(&b, x);
+               nir_def *bound = nir_imm_float(&b, limit);
+               nir_def *clamp = swap ? nir_fmin_agx(&b, bound, f)
+                                     : nir_fmin_agx(&b, f, bound);
+               nir_def *u = nir_f2u32(&b, clamp);
+               nir_def *layer = unpack ? nir_unpack_32_2x16_split_x(&b, u)
+                                       : nir_u2u16(&b, u);
+               nir_def *keep = nir_mov(&b, layer);
+               agx_nir_fold_u16_layer(b.shader);
+               nir_validate_shader(b.shader, "bounded unsigned layer");
+               nir_scalar out = nir_scalar_chase_movs(nir_get_scalar(keep, 0));
+               EXPECT_EQ(out.def == x, bits == 16 && limit == 65535.0f);
+               ralloc_free(b.shader);
+            }
+         }
+      }
+   }
+}
+
+TEST(BitfieldU2F, NoOpAndHighShiftLazyRangeTable)
+{
+   /* Shaders without u2f32 or with shift >= 23 must cleanly no-op without
+    * needing range-table allocation. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "bitfield_u2f_noop");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *res = mode == 0 ? nir_iadd_imm(&b, x, 1)
+                               : nir_u2f32(&b, nir_ushr_imm(&b, x, 24));
+      nir_mov(&b, res);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_lower_bitfield_u2f(b.shader, false));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "bitfield_u2f noop");
+      ralloc_free(b.shader);
+   }
+}

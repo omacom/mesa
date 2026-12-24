@@ -381,25 +381,35 @@ hk_cmd_pool_alloc_bo_span(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
 }
 
 VkResult
+hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool, uint32_t size,
+                                 struct agx_ptr *ptr,
+                                 struct hk_vdm_allocation **allocation)
+{
+   list_for_each_entry(struct hk_vdm_allocation, span, &pool->free_ioto_spans,
+                       link) {
+      if (span->size == size) {
+         list_del(&span->link);
+         pool->num_free_ioto_spans--;
+         *ptr = (struct agx_ptr){
+            .gpu = span->addr,
+            .cpu = (uint8_t *)span->slab->map +
+                   (span->addr - span->slab->bo->va->addr),
+         };
+         *allocation = span;
+         return VK_SUCCESS;
+      }
+   }
+
+   return hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO, size, HK_CMD_SPAN_SIZE,
+                                 ptr, allocation);
+}
+
+VkResult
 hk_cmd_pool_alloc_ioto_span(struct hk_cmd_pool *pool, struct agx_ptr *ptr,
                             struct hk_vdm_allocation **allocation)
 {
-   if (!list_is_empty(&pool->free_ioto_spans)) {
-      struct hk_vdm_allocation *span = list_first_entry(
-         &pool->free_ioto_spans, struct hk_vdm_allocation, link);
-      list_del(&span->link);
-      pool->num_free_ioto_spans--;
-      *ptr = (struct agx_ptr){
-         .gpu = span->addr,
-         .cpu = (uint8_t *)span->slab->map +
-                (span->addr - span->slab->bo->va->addr),
-      };
-      *allocation = span;
-      return VK_SUCCESS;
-   }
-
-   return hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO, HK_CMD_SPAN_SIZE,
-                                 HK_CMD_SPAN_SIZE, ptr, allocation);
+   return hk_cmd_pool_alloc_ioto_span_size(pool, HK_CMD_SPAN_SIZE, ptr,
+                                           allocation);
 }
 
 void
@@ -411,7 +421,7 @@ hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
 
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_max(
+   const unsigned max_free = hk_cmd_pool_scaled_span_max(
       hk_cmd_pool_ioto_span_cache_max(&dev->dev), num_pools);
    if (pool->num_free_ioto_spans < max_free) {
       list_add(&allocation->link, &pool->free_ioto_spans);
@@ -466,7 +476,7 @@ hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
 
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_max(
+   const unsigned max_free = hk_cmd_pool_scaled_span_max(
       hk_cmd_pool_vdm_span_cache_max(&dev->dev), num_pools);
    if (allocation->slab->class == HK_CMD_SLAB_VDM &&
        allocation->size == HK_G17P_VDM_UPLOAD_CHUNK_SIZE &&
@@ -661,9 +671,67 @@ hk_CreateCommandPool(VkDevice _device,
 }
 
 static void
+hk_cmd_pool_trim_warm(struct hk_cmd_pool *pool)
+{
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+   const unsigned warm_bo_max = hk_cmd_pool_reset_warm_bo_max(&dev->dev);
+   const unsigned warm_small_span_max =
+      hk_cmd_pool_reset_warm_small_span_max(&dev->dev);
+   const unsigned warm_stream_span_max =
+      hk_cmd_pool_reset_warm_stream_span_max(&dev->dev);
+
+   for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
+      struct list_head overflow;
+      list_inithead(&overflow);
+      while (pool->num_free_bos[type] > warm_bo_max) {
+         struct hk_cmd_bo *old =
+            list_last_entry(&pool->free_bos[type], struct hk_cmd_bo, link);
+         list_del(&old->link);
+         pool->num_free_bos[type]--;
+         /* Remove coldest first; prepend so dev->cmd_bos admits the hottest
+          * trimmed BOs first when only partial capacity remains. */
+         list_add(&old->link, &overflow);
+      }
+      if (!list_is_empty(&overflow))
+         hk_device_put_cmd_bos(dev, type, &overflow);
+
+      for (unsigned bucket = 0; bucket < HK_CMD_SPAN_BUCKET_COUNT; ++bucket) {
+         const unsigned warm_spans =
+            bucket == HK_CMD_SPAN_BUCKET_STREAM ? warm_stream_span_max
+                                                : warm_small_span_max;
+         while (pool->num_free_spans[type][bucket] > warm_spans) {
+            struct hk_cmd_bo *old = list_last_entry(
+               &pool->free_spans[type][bucket], struct hk_cmd_bo, link);
+            list_del(&old->link);
+            pool->num_free_spans[type][bucket]--;
+            hk_cmd_bo_destroy(dev, &pool->vk.alloc, old);
+         }
+      }
+   }
+
+   while (pool->num_free_ioto_spans > warm_small_span_max) {
+      struct hk_vdm_allocation *old = list_last_entry(
+         &pool->free_ioto_spans, struct hk_vdm_allocation, link);
+      list_del(&old->link);
+      pool->num_free_ioto_spans--;
+      hk_device_free_span(dev, old);
+   }
+
+   while (pool->num_free_vdm_spans > warm_small_span_max) {
+      struct hk_vdm_allocation *old = list_last_entry(
+         &pool->free_vdm_spans, struct hk_vdm_allocation, link);
+      list_del(&old->link);
+      pool->num_free_vdm_spans--;
+      hk_device_free_span(dev, old);
+   }
+}
+
+static void
 hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
 {
    struct hk_device *dev = hk_cmd_pool_device(pool);
+   vk_free(&pool->vk.alloc, pool->mesh_bodies);
+   pool->mesh_bodies = NULL;
    for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
       list_for_each_entry_safe(struct hk_cmd_bo, bo, &pool->free_bos[type],
                                link)
@@ -744,7 +812,7 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
    const unsigned max_free = hk_cmd_pool_scaled_max(
       hk_cmd_pool_bo_cache_max(&dev->dev, type), num_pools);
-   const unsigned max_free_spans = hk_cmd_pool_scaled_max(
+   const unsigned max_free_spans = hk_cmd_pool_scaled_span_max(
       hk_cmd_pool_span_cache_max(&dev->dev, type), num_pools);
 
    struct list_head overflow;
@@ -841,6 +909,7 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
          hk_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
       }
       assert(list_is_empty(&pool->dirty_cmds));
+      hk_cmd_pool_trim_warm(pool);
       return VK_SUCCESS;
    }
 
@@ -1384,6 +1453,10 @@ hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
    if (cmd->ioto.span) {
       list_addtail(&cmd->ioto.span->link, &dev->cmd_lost_spans);
       cmd->ioto.span = NULL;
+   }
+   if (cmd->ioto.retired_spans.next) {
+      list_splicetail(&cmd->ioto.retired_spans, &dev->cmd_lost_spans);
+      list_inithead(&cmd->ioto.retired_spans);
    }
 
    util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, entry) {

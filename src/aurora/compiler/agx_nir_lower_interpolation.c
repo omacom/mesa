@@ -23,34 +23,17 @@
  * the coefficient vectors.
  */
 
-/* XXX: It's not clear what this is for, but seems necessary */
-static nir_def *
-cf_valid(nir_builder *b, nir_def *cf)
-{
-   nir_def *bit = nir_ieq_imm(b, nir_iand_imm(b, nir_channel(b, cf, 0), 1), 0);
-
-   /* XXX: Apple's compiler actually checks that the significand is nonzero and
-    * the exponent is 0 or 1. This is probably a typo -- it doesn't make any
-    * logical sense.  Presumably they just meant to check for denorms, so let's
-    * do that. Either way the tests pass.
-    */
-   nir_def *cf01 = nir_trim_vector(b, cf, 2);
-
-   /* Reduce the per-channel check to one boolean: interpolate_at_offset
-    * selects a scalar with it. A vec2 condition made bcsel produce a vec2,
-    * which nir_vec hid for wider loads but a single-component
-    * interpolateAtSample/Offset result stored it as-is and failed NIR
-    * validation (pipeline.*.misc.interpolate_at_sample_no_sample_shading).
-    */
-   return nir_ior(b, bit, nir_ball(b, nir_fisnormal(b, cf01)));
-}
-
+/*
+ * Apple GPU hardware encodes constant interpolation planes by storing the
+ * unscaled constant in C (channel 2) with a marker in A (channel 0): nonzero
+ * significand and biased exponent 0 or 1. Test that marker directly on both
+ * AGX2 and AGX3 so an ordinary plane with an axis-aligned zero derivative
+ * (e.g. horizontal/vertical lines where B == 0.0) and an odd-ULP A is never
+ * misclassified as constant.
+ */
 static nir_def *
 cf_constant_marker(nir_builder *b, nir_def *cf)
 {
-   /* Native HAL200 constant planes store unscaled C, with a nonzero
-    * significand and exponent 0 or 1 in A. Test the native marker directly
-    * so an ordinary coefficient with its low bit set remains a plane. */
    nir_def *a = nir_channel(b, cf, 0);
    nir_def *exponent_small =
       nir_ult_imm(b, nir_iand_imm(b, a, 0x7f800000), 0x01000000);
@@ -60,7 +43,7 @@ cf_constant_marker(nir_builder *b, nir_def *cf)
 
 static nir_def *
 interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
-                      bool perspective, bool native)
+                      bool perspective)
 {
    /* Get the coordinate of the pixel within the tile */
    nir_def *pixel_coords = nir_load_pixel_coord(b);
@@ -95,12 +78,8 @@ interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
       interp = nir_fdiv(b, interp, rhw);
    }
 
-   if (native)
-      return nir_bcsel(b, cf_constant_marker(b, cf), nir_channel(b, cf, 2),
-                       interp);
-
-   /* Replace invalid interpolations with the constant channel */
-   return nir_bcsel(b, cf_valid(b, cf), interp, nir_channel(b, cf, 2));
+   return nir_bcsel(b, cf_constant_marker(b, cf), nir_channel(b, cf, 2),
+                    interp);
 }
 
 static nir_def *
@@ -120,29 +99,33 @@ static nir_def *
 interpolate_flat_explicit(nir_builder *b, nir_def *coefficients,
                           unsigned vertex)
 {
-   /* Logical vertex `vertex` maps to hardware vertex `(provoking + vertex) % 3`
-    * in agx_link_varyings_vs_fs(). AGX_SHADE_MODEL_FLAT_VERTEX_1 stores the
-    * flat value in coefficient B (channel 1), while FLAT_VERTEX_0 and
-    * FLAT_VERTEX_2 store it in C (channel 2).
+   /* Logical vertex `vertex` maps to hardware vertex `(vertex + 1) % 3` for
+    * first-provoking triangle fans (provoking == 1) and `vertex` otherwise in
+    * agx_link_varyings_vs_fs(). AGX_SHADE_MODEL_FLAT_VERTEX_1 stores
+    * (v0, v1, v2) in (A, B, C) for triangles, (v0, v1, 0) for lines and
+    * (v0, 0, 0) for points, while FLAT_VERTEX_0 and FLAT_VERTEX_2 store the
+    * flat value in C (channel 2).
     */
    assert(vertex < 3);
 
-   nir_def *use_b;
+   if (vertex == 2)
+      return nir_channel(b, coefficients, 2);
+
+   nir_def *first_fan = nir_load_is_first_fan_agx(b);
    if (vertex == 0) {
-      /* (provoking + 0) % 3 == 1  <=>  provoking == 1 */
-      use_b = nir_load_is_first_fan_agx(b);
-   } else if (vertex == 1) {
-      /* (provoking + 1) % 3 == 1  <=>  provoking == 0 */
-      nir_def *is_fan = nir_load_is_first_fan_agx(b);
-      nir_def *is_last = nir_ine_imm(b, nir_load_provoking_last(b), 0);
-      use_b = nir_inot(b, nir_ior(b, is_fan, is_last));
-   } else {
-      /* (provoking + 2) % 3 == 1  <=>  provoking == 2 */
-      use_b = nir_ine_imm(b, nir_load_provoking_last(b), 0);
+      return nir_bcsel(b, first_fan, nir_channel(b, coefficients, 1),
+                       nir_channel(b, coefficients, 2));
    }
 
-   return nir_bcsel(b, use_b, nir_channel(b, coefficients, 1),
-                    nir_channel(b, coefficients, 2));
+   /* vertex == 1: hw vertex 2 (channel C) for first-provoking triangle fans,
+    * hw vertex 1 otherwise — channel A for points (where FLAT_VERTEX_1 places
+    * the point's sole vertex in A and zeroes B/C), channel B for lines and
+    * triangles.
+    */
+   nir_def *non_fan = nir_bcsel(b, nir_load_is_point_agx(b),
+                                nir_channel(b, coefficients, 0),
+                                nir_channel(b, coefficients, 1));
+   return nir_bcsel(b, first_fan, nir_channel(b, coefficients, 2), non_fan);
 }
 
 static bool
@@ -304,32 +287,20 @@ lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *bary = barycentric_at(
       b, intr, perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
 
-   /* Without agx_chip_clipped_barycentrics(), the rasterizer's planes. */
-   if (!clipped_barycentrics) {
-      nir_def *uv = nir_load_interpolated_input(
-         b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = perspective
-                                         ? AGX_BARYCENTRIC_PERSP_SLOT
-                                         : AGX_BARYCENTRIC_LINEAR_SLOT,
-                          .num_slots = 1});
-      nir_def *u = nir_channel(b, uv, 0);
-      nir_def *v = nir_channel(b, uv, 1);
-      nir_def *w = nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1.0f), u), v);
-      return nir_f2fN(b, nir_vec3(b, u, v, w), intr->def.bit_size);
-   }
-
    /* Hardware AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD provides 2 components
-    * (u, v); reconstruct the third weight as (1 - u - v). For at_offset, the
-    * emitted load_interpolated_input is lowered immediately on the next
-    * iteration of nir_shader_lower_instructions().
+    * (u, v); reconstruct the third weight as (1 - u - v). Without
+    * agx_chip_clipped_barycentrics(), read the rasterizer's linear/perspective
+    * planes directly. For at_offset, the emitted load_interpolated_input is
+    * lowered immediately on the next iteration of nir_shader_lower_instructions().
     */
    nir_def *uv =
-      perspective
+      (perspective || !clipped_barycentrics)
          ? nir_load_interpolated_input(
               b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
               .dest_type = nir_type_float32,
-              .io_semantics = {.location = AGX_BARYCENTRIC_PERSP_SLOT,
+              .io_semantics = {.location = perspective
+                                              ? AGX_BARYCENTRIC_PERSP_SLOT
+                                              : AGX_BARYCENTRIC_LINEAR_SLOT,
                                .num_slots = 1})
          : linear_hw_weights(b, intr, bary);
 
@@ -393,13 +364,425 @@ lower_per_vertex_channel(nir_builder *b, nir_intrinsic_instr *load,
    return val;
 }
 
+static nir_def *
+unwrap_bary_copy(nir_def *def)
+{
+   for (unsigned hop = 0; hop < 16 && def; ++hop) {
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_alu)
+         break;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov && def->num_components == 2 &&
+          alu->src[0].src.ssa->num_components == 2 &&
+          alu->src[0].swizzle[0] == 0 && alu->src[0].swizzle[1] == 1) {
+         def = alu->src[0].src.ssa;
+         continue;
+      }
+
+      if (alu->op == nir_op_vec2 &&
+          alu->src[0].src.ssa == alu->src[1].src.ssa &&
+          alu->src[0].src.ssa->num_components == 2 &&
+          alu->src[0].swizzle[0] == 0 && alu->src[1].swizzle[0] == 1) {
+         def = alu->src[0].src.ssa;
+         continue;
+      }
+
+      break;
+   }
+
+   return def;
+}
+
+static nir_def *
+clone_load_interpolated(nir_builder *b, nir_intrinsic_instr *orig,
+                        nir_def *bary, nir_def *offset)
+{
+   nir_intrinsic_instr *clone =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &orig->instr));
+   clone->src[0] = nir_src_for_ssa(bary);
+   clone->src[1] = nir_src_for_ssa(offset);
+   nir_builder_instr_insert(b, &clone->instr);
+   return &clone->def;
+}
+
+static nir_def *
+emit_bary_intrinsic(nir_builder *b, nir_intrinsic_op op,
+                    enum glsl_interp_mode mode, nir_def *arg)
+{
+   if (op == nir_intrinsic_load_barycentric_at_offset)
+      return nir_load_barycentric_at_offset(b, 32, arg, .interp_mode = mode);
+   if (op == nir_intrinsic_load_barycentric_at_sample)
+      return nir_load_barycentric_at_sample(b, 32, arg, .interp_mode = mode);
+   return nir_load_barycentric(b, op, mode);
+}
+
+static bool
+resolve_bary_phi(nir_builder *b, nir_intrinsic_instr *load,
+                 nir_phi_instr *phi, bool *need_repeat)
+{
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   struct util_dynarray worklist;
+   util_dynarray_init(&worklist, NULL);
+
+   _mesa_set_add(visited, phi);
+   util_dynarray_append(&worklist, phi);
+
+   unsigned num_leaves = 0;
+   bool all_same_bary = true;
+   bool same_arg = true;
+   nir_intrinsic_op common_op = nir_num_intrinsics;
+   enum glsl_interp_mode common_mode = INTERP_MODE_NONE;
+   nir_def *common_arg = NULL;
+
+   while (util_dynarray_num_elements(&worklist, nir_phi_instr *) > 0) {
+      nir_phi_instr *cur = util_dynarray_pop(&worklist, nir_phi_instr *);
+      nir_foreach_phi_src(phi_src, cur) {
+         nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
+         nir_instr *si = nir_def_instr(s);
+
+         if (si->type == nir_instr_type_undef)
+            continue;
+
+         if (si->type == nir_instr_type_phi) {
+            nir_phi_instr *sp = nir_instr_as_phi(si);
+            if (!_mesa_set_search(visited, sp)) {
+               _mesa_set_add(visited, sp);
+               util_dynarray_append(&worklist, sp);
+            }
+            continue;
+         }
+
+         num_leaves++;
+         nir_intrinsic_instr *bary =
+            si->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(si)
+                                                 : NULL;
+         if (!bary || !nir_intrinsic_is_load_barycentric(bary->intrinsic)) {
+            all_same_bary = false;
+            continue;
+         }
+
+         enum glsl_interp_mode mode = nir_intrinsic_has_interp_mode(bary)
+                                         ? nir_intrinsic_interp_mode(bary)
+                                         : INTERP_MODE_NONE;
+         nir_def *arg = nir_intrinsic_infos[bary->intrinsic].num_srcs > 0
+                           ? bary->src[0].ssa
+                           : NULL;
+
+         if (common_op == nir_num_intrinsics) {
+            common_op = bary->intrinsic;
+            common_mode = mode;
+            common_arg = arg;
+         } else {
+            if (bary->intrinsic != common_op || mode != common_mode)
+               all_same_bary = false;
+            if (arg != common_arg)
+               same_arg = false;
+         }
+      }
+   }
+
+   util_dynarray_fini(&worklist);
+   _mesa_set_destroy(visited, NULL);
+
+   /* All reachable phi edges were undef (or self-cycles). */
+   if (num_leaves == 0) {
+      b->cursor = nir_before_instr(&load->instr);
+      nir_def_replace(&load->def,
+                      nir_undef(b, load->def.num_components, load->def.bit_size));
+      return true;
+   }
+
+   if (all_same_bary && common_op != nir_num_intrinsics) {
+      unsigned num_srcs = nir_intrinsic_infos[common_op].num_srcs;
+      if (num_srcs == 0) {
+         b->cursor = nir_before_instr(&load->instr);
+         nir_def *fresh = emit_bary_intrinsic(b, common_op, common_mode, NULL);
+         nir_src_rewrite(&load->src[0], fresh);
+         return true;
+      }
+
+      if (same_arg && common_arg &&
+          nir_block_dominates(nir_def_block(common_arg), load->instr.block)) {
+         b->cursor = nir_before_instr(&load->instr);
+         nir_def *fresh =
+            emit_bary_intrinsic(b, common_op, common_mode, common_arg);
+         nir_src_rewrite(&load->src[0], fresh);
+         return true;
+      }
+
+      /* Direct phi of at_offset / at_sample with the same interp_mode: phi
+       * their ordinary offset/sample operand and rematerialize the token. */
+      bool direct_args_ok = true;
+      unsigned arg_comps = 0, arg_bits = 0;
+      nir_foreach_phi_src(phi_src, phi) {
+         nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
+         if (nir_def_is_undef(s))
+            continue;
+         nir_intrinsic_instr *bi = nir_def_as_intrinsic_or_null(s);
+         if (!bi || bi->intrinsic != common_op ||
+             nir_intrinsic_interp_mode(bi) != common_mode) {
+            direct_args_ok = false;
+            break;
+         }
+         nir_def *arg = bi->src[0].ssa;
+         if (!arg_comps) {
+            arg_comps = arg->num_components;
+            arg_bits = arg->bit_size;
+         } else if (arg->num_components != arg_comps ||
+                    arg->bit_size != arg_bits) {
+            direct_args_ok = false;
+            break;
+         }
+      }
+
+      if (direct_args_ok && arg_comps) {
+         nir_phi_instr *arg_phi = nir_phi_instr_create(b->shader);
+         nir_def_init(&arg_phi->instr, &arg_phi->def, arg_comps, arg_bits);
+         nir_foreach_phi_src(phi_src, phi) {
+            nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
+            nir_def *arg;
+            if (nir_def_is_undef(s)) {
+               b->cursor = nir_before_impl(b->impl);
+               arg = nir_undef(b, arg_comps, arg_bits);
+            } else {
+               arg = nir_def_as_intrinsic(s)->src[0].ssa;
+            }
+            nir_phi_instr_add_src(arg_phi, phi_src->pred, arg);
+         }
+         nir_instr_insert_before_block(phi->instr.block, &arg_phi->instr);
+
+         b->cursor = nir_before_instr(&load->instr);
+         nir_def *fresh =
+            emit_bary_intrinsic(b, common_op, common_mode, &arg_phi->def);
+         nir_src_rewrite(&load->src[0], fresh);
+         return true;
+      }
+   }
+
+   /* Heterogeneous barycentric phi: evaluate the load in each predecessor and
+    * phi the interpolated values instead of the opaque barycentric tokens. */
+   bool has_self_edge = false;
+   bool offset_const = nir_src_is_const(load->src[1]);
+   bool offset_dominates_preds = offset_const;
+   if (!offset_const) {
+      offset_dominates_preds = true;
+      nir_block *off_blk = nir_def_block(load->src[1].ssa);
+      nir_foreach_phi_src(phi_src, phi) {
+         if (!nir_block_dominates(off_blk, phi_src->pred)) {
+            offset_dominates_preds = false;
+            break;
+         }
+      }
+   }
+   nir_foreach_phi_src(phi_src, phi) {
+      if (unwrap_bary_copy(phi_src->src.ssa) == &phi->def)
+         has_self_edge = true;
+   }
+
+   if (!has_self_edge && offset_dominates_preds) {
+      nir_phi_instr *val_phi = nir_phi_instr_create(b->shader);
+      nir_def_init(&val_phi->instr, &val_phi->def, load->def.num_components,
+                   load->def.bit_size);
+      nir_foreach_phi_src(phi_src, phi) {
+         b->cursor = nir_after_block_before_jump(phi_src->pred);
+         nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
+         nir_def *val;
+         if (nir_def_is_undef(s)) {
+            val = nir_undef(b, load->def.num_components, load->def.bit_size);
+         } else {
+            nir_def *off =
+               offset_const
+                  ? nir_imm_intN_t(b, nir_src_as_uint(load->src[1]),
+                                   nir_src_bit_size(load->src[1]))
+                  : load->src[1].ssa;
+            val = clone_load_interpolated(b, load, s, off);
+         }
+         nir_phi_instr_add_src(val_phi, phi_src->pred, val);
+      }
+      nir_instr_insert_before_block(phi->instr.block, &val_phi->instr);
+      nir_def_replace(&load->def, &val_phi->def);
+      *need_repeat = true;
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+resolve_bary_scalarized_vec2(nir_builder *b, nir_intrinsic_instr *load,
+                             nir_alu_instr *vec, bool *need_repeat)
+{
+   if (vec->op != nir_op_vec2)
+      return false;
+
+   nir_instr *i0 = nir_def_instr(vec->src[0].src.ssa);
+   nir_instr *i1 = nir_def_instr(vec->src[1].src.ssa);
+   if (i0->type != nir_instr_type_phi || i1->type != nir_instr_type_phi ||
+       i0->block != i1->block)
+      return false;
+
+   nir_phi_instr *p0 = nir_instr_as_phi(i0);
+   nir_phi_instr *p1 = nir_instr_as_phi(i1);
+
+   nir_phi_instr *vec_phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&vec_phi->instr, &vec_phi->def, 2, 32);
+
+   bool ok = true;
+   nir_foreach_phi_src(s0, p0) {
+      nir_phi_src *s1 = nir_phi_get_src_from_block(p1, s0->pred);
+      if (!s1) {
+         ok = false;
+         break;
+      }
+
+      nir_scalar c0 = nir_scalar_resolved(s0->src.ssa, 0);
+      nir_scalar c1 = nir_scalar_resolved(s1->src.ssa, 0);
+      if (nir_def_is_undef(c0.def) && nir_def_is_undef(c1.def)) {
+         b->cursor = nir_before_impl(b->impl);
+         nir_phi_instr_add_src(vec_phi, s0->pred, nir_undef(b, 2, 32));
+      } else if (c0.def == c1.def && c0.comp == 0 && c1.comp == 1 &&
+                 c0.def->num_components == 2 && c0.def->bit_size == 32) {
+         nir_phi_instr_add_src(vec_phi, s0->pred, c0.def);
+      } else {
+         ok = false;
+         break;
+      }
+   }
+
+   if (!ok) {
+      ralloc_free(vec_phi);
+      return false;
+   }
+
+   nir_instr_insert_before_block(p0->instr.block, &vec_phi->instr);
+   bool resolved = resolve_bary_phi(b, load, vec_phi, need_repeat);
+   if (nir_def_is_unused(&vec_phi->def))
+      nir_instr_remove(&vec_phi->instr);
+   return resolved;
+}
+
+static bool
+canonicalize_barycentric_src(nir_builder *b, nir_intrinsic_instr *load,
+                             bool *need_repeat)
+{
+   nir_def *src = unwrap_bary_copy(load->src[0].ssa);
+   if (src != load->src[0].ssa) {
+      nir_src_rewrite(&load->src[0], src);
+      nir_intrinsic_instr *bi = nir_def_as_intrinsic_or_null(src);
+      if (bi && nir_intrinsic_is_load_barycentric(bi->intrinsic))
+         return true;
+   }
+
+   nir_instr *si = nir_def_instr(src);
+   if (si->type == nir_instr_type_intrinsic &&
+       nir_intrinsic_is_load_barycentric(nir_instr_as_intrinsic(si)->intrinsic))
+      return false;
+
+   if (si->type == nir_instr_type_undef) {
+      b->cursor = nir_before_instr(&load->instr);
+      nir_def_replace(&load->def,
+                      nir_undef(b, load->def.num_components, load->def.bit_size));
+      return true;
+   }
+
+   if (si->type == nir_instr_type_phi)
+      return resolve_bary_phi(b, load, nir_instr_as_phi(si), need_repeat);
+
+   if (si->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(si);
+      if (alu->op == nir_op_vec2)
+         return resolve_bary_scalarized_vec2(b, load, alu, need_repeat);
+
+      if (alu->op == nir_op_bcsel &&
+          alu->src[1].src.ssa->num_components == 2 &&
+          alu->src[2].src.ssa->num_components == 2 &&
+          alu->src[1].swizzle[0] == 0 && alu->src[1].swizzle[1] == 1 &&
+          alu->src[2].swizzle[0] == 0 && alu->src[2].swizzle[1] == 1) {
+         nir_def *arm_t = unwrap_bary_copy(alu->src[1].src.ssa);
+         nir_def *arm_e = unwrap_bary_copy(alu->src[2].src.ssa);
+
+         if (nir_def_is_undef(arm_t)) {
+            nir_src_rewrite(&load->src[0], arm_e);
+            *need_repeat = true;
+            return true;
+         }
+         if (nir_def_is_undef(arm_e) || arm_t == arm_e) {
+            nir_src_rewrite(&load->src[0], arm_t);
+            *need_repeat = true;
+            return true;
+         }
+
+         b->cursor = nir_before_instr(&load->instr);
+         nir_def *cond =
+            nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+         nir_def *val_t =
+            clone_load_interpolated(b, load, arm_t, load->src[1].ssa);
+         nir_def *val_e =
+            clone_load_interpolated(b, load, arm_e, load->src[1].ssa);
+         nir_def_replace(&load->def, nir_bcsel(b, cond, val_t, val_e));
+         *need_repeat = true;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+canonicalize_barycentric_srcs(nir_shader *s)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, s) {
+      bool impl_progress = false;
+      bool dominance_ready = false;
+      bool need_repeat = true;
+      nir_builder b = nir_builder_create(impl);
+
+      for (unsigned iter = 0; need_repeat && iter < 16; ++iter) {
+         need_repeat = false;
+
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+               if (load->intrinsic != nir_intrinsic_load_interpolated_input)
+                  continue;
+
+               nir_intrinsic_instr *direct = nir_src_as_intrinsic(load->src[0]);
+               if (direct && nir_intrinsic_is_load_barycentric(direct->intrinsic))
+                  continue;
+
+               if (!dominance_ready) {
+                  nir_metadata_require(impl, nir_metadata_dominance);
+                  dominance_ready = true;
+               }
+
+               impl_progress |=
+                  canonicalize_barycentric_src(&b, load, &need_repeat);
+            }
+         }
+      }
+
+      progress |=
+         nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
 static enum glsl_interp_mode
 interp_mode_for_load(nir_intrinsic_instr *load)
 {
    if (load->intrinsic == nir_intrinsic_load_input)
       return INTERP_MODE_FLAT;
-   else
-      return nir_intrinsic_interp_mode(nir_src_as_intrinsic(load->src[0]));
+
+   nir_intrinsic_instr *bary = nir_src_as_intrinsic(load->src[0]);
+   assert(bary && nir_intrinsic_has_interp_mode(bary));
+   return nir_intrinsic_interp_mode(bary);
 }
 
 static bool
@@ -416,8 +799,9 @@ needs_lower(const nir_instr *instr, UNUSED const void *_)
 
    /* at_offset barycentrics need to be lowered */
    if (load->intrinsic == nir_intrinsic_load_interpolated_input) {
-      return (nir_src_as_intrinsic(load->src[0])->intrinsic ==
-              nir_intrinsic_load_barycentric_at_offset);
+      const nir_intrinsic_instr *bary = nir_src_as_intrinsic(load->src[0]);
+      return bary &&
+             bary->intrinsic == nir_intrinsic_load_barycentric_at_offset;
    }
 
    /* Flat shading always lowered */
@@ -460,11 +844,11 @@ interpolate_channel(nir_builder *b, nir_intrinsic_instr *load,
       return flat;
    } else {
       nir_intrinsic_instr *bary = nir_src_as_intrinsic(load->src[0]);
+      assert(bary && bary->intrinsic == nir_intrinsic_load_barycentric_at_offset);
 
       nir_def *interp = interpolate_at_offset(
          b, coefficients, bary->src[0].ssa,
-         nir_intrinsic_interp_mode(bary) != INTERP_MODE_NOPERSPECTIVE,
-         layer_as_varying);
+         nir_intrinsic_interp_mode(bary) != INTERP_MODE_NOPERSPECTIVE);
 
       return nir_f2fN(b, interp, load->def.bit_size);
    }
@@ -502,8 +886,10 @@ agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
 {
    assert(s->info.stage == MESA_SHADER_FRAGMENT);
 
+   bool progress = canonicalize_barycentric_srcs(s);
    struct lower_options opts = {layer_as_varying, clipped_barycentrics};
-   return nir_shader_lower_instructions(s, needs_lower, lower, &opts);
+   progress |= nir_shader_lower_instructions(s, needs_lower, lower, &opts);
+   return progress;
 }
 
 /* The slots of the PerVertexKHR inputs. */

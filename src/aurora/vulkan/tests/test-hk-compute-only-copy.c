@@ -9,9 +9,13 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "aurora/compiler/agx_nir_texture.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
+#include "aurora/lib/agx_device_aurora.h"
+#include "agx_pack.h"
 #include "hk_buffer.h"
+#include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
@@ -26,6 +30,7 @@
 
 static unsigned precomp_dispatches;
 static unsigned agx2_compute_dispatches;
+static unsigned pbe_buffer_view_calls;
 static unsigned agx2_bind_gfx_calls;
 static unsigned vk_meta_copy_image_gfx_calls;
 static struct vk_meta_copy_image_properties last_copy_image_dst_props;
@@ -39,6 +44,8 @@ static struct agx_grid last_copy_image_grid;
 static struct libagx_copy_image_args last_copy_image_args;
 static unsigned copy_image_dispatches;
 static enum agx_barrier last_copy_uint4_barrier;
+static struct agx_grid last_copy_uint4_grid;
+static struct libagx_copy_uint4_args last_copy_uint4_args;
 static unsigned copy_uint4_dispatches;
 static uint32_t last_dispatch_groups[3];
 static bool last_dispatch_meta_overlap;
@@ -107,7 +114,8 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, unsigned idx,
                            void *data, size_t data_size)
 {
-   (void)cmd;
+   if (idx == LIBAGX_AGX3_DECOMPRESS(0, 0))
+      assert(!cmd->tiled_upload_pending.count);
    precomp_dispatches++;
    if (data && data_size == sizeof(struct libagx_copy_image_args)) {
       const struct libagx_copy_image_args *args = data;
@@ -117,8 +125,11 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       last_copy_image_grid = grid;
       last_copy_image_args = *args;
       copy_image_dispatches++;
-   } else if (idx == LIBAGX_COPY_UINT4) {
+   } else if (idx == LIBAGX_COPY_UINT4 && data &&
+              data_size == sizeof(struct libagx_copy_uint4_args)) {
       last_copy_uint4_barrier = barrier;
+      last_copy_uint4_grid = grid;
+      memcpy(&last_copy_uint4_args, data, data_size);
       copy_uint4_dispatches++;
    } else if (idx == LIBAGX_FILL_UINT4 && data &&
               data_size == sizeof(struct libagx_fill_uint4_args)) {
@@ -317,11 +328,60 @@ stub_cmd_dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z)
    agx2_compute_dispatches++;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL
+stub_create_buffer_view(VkDevice _device,
+                        const VkBufferViewCreateInfo *info,
+                        const VkAllocationCallbacks *alloc,
+                        VkBufferView *view_out)
+{
+   (void)alloc;
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
+   struct hk_buffer_view *view = calloc(1, sizeof(*view));
+   assert(view != NULL);
+   vk_object_base_init(&dev->vk, &view->vk.base, VK_OBJECT_TYPE_BUFFER_VIEW);
+   assert(info->format == VK_FORMAT_R32G32B32A32_UINT);
+   struct AGX_PBE semantic = {AGX_PBE_header};
+   semantic.dimension = AGX_TEXTURE_DIMENSION_2D;
+   semantic.layout = AGX_LAYOUT_LINEAR;
+   semantic.channels = AGX_CHANNELS_R32G32B32A32;
+   semantic.type = AGX_TEXTURE_TYPE_UINT;
+   semantic.swizzle_r = 0;
+   semantic.swizzle_g = 1;
+   semantic.swizzle_b = 2;
+   semantic.swizzle_a = 3;
+   semantic.buffer = buf->vk.device_address + info->offset;
+   semantic.width = AGX_TEXTURE_BUFFER_WIDTH;
+   semantic.height = DIV_ROUND_UP(info->range / 16, AGX_TEXTURE_BUFFER_WIDTH);
+   semantic.stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4;
+   semantic.layers = 1;
+   semantic.levels = 1;
+   const unsigned gen = agx_chip_descriptor_generation(dev->dev.chip);
+   assert(hk_pack_native_pbe(gen, &view->pbe, &semantic));
+   pbe_buffer_view_calls++;
+   *view_out = hk_buffer_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_destroy_buffer_view(VkDevice _device, VkBufferView _view,
+                         const VkAllocationCallbacks *alloc)
+{
+   (void)_device;
+   (void)alloc;
+   VK_FROM_HANDLE(hk_buffer_view, view, _view);
+   if (view) {
+      vk_object_base_finish(&view->vk.base);
+      free(view);
+   }
+}
+
 static void
 reset_counters(void)
 {
    precomp_dispatches = 0;
    agx2_compute_dispatches = 0;
+   pbe_buffer_view_calls = 0;
    agx2_bind_gfx_calls = 0;
    vk_meta_copy_image_gfx_calls = 0;
    vk_meta_copy_buf2img_gfx_calls = 0;
@@ -574,8 +634,12 @@ test_chip(enum agx_chip chip)
       assert(agx2_bind_gfx_calls == 0);
       if (agx_chip_agx3_path(chip)) {
          assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
-         if (copy_uint4_dispatches > 0)
+         if (copy_uint4_dispatches > 0) {
             assert(last_copy_uint4_barrier == AGX_BARRIER_OVERLAP);
+            assert(last_copy_uint4_args.count_uint4 > 0);
+            assert(last_copy_uint4_grid.count[0] ==
+                   agx_copy_uint4_threads_x(last_copy_uint4_args.count_uint4));
+         }
       } else {
          assert(agx2_compute_dispatches >= 1);
       }
@@ -1607,6 +1671,8 @@ test_copy_image_3d_dispatch(enum agx_chip chip)
    hk_DestroyImage(device, dst3d_h, NULL);
    hk_DestroyImage(device, src3d_h, NULL);
    hk_DestroyImage(device, bc_handle, NULL);
+   free(cmd->tiled_upload_regions);
+   free(cmd->tiled_upload_attach);
    vk_object_base_finish(&buf.vk.base);
    vk_object_base_finish(&cmd->vk.base);
    vk_object_base_finish(&pool->vk.base);
@@ -1823,7 +1889,8 @@ verify_tiled_upload_bit_exact(const struct test_tiled_upload_key *key,
                      origin_y | (test_compact_even16(run >> 1) << 3) | lane_y;
                   const uint32_t rx = x - push->x0;
                   const uint32_t ry = y - push->y0;
-                  if (rx < push->width && ry < push->height) {
+                  if (m < (1u << area_log2) &&
+                      rx < push->width && ry < push->height) {
                      const uint32_t src_off =
                         ry * push->src_pitch_B + rx * key->block_B;
                      const uint32_t dst_off = (tile_el + m) * key->block_B;
@@ -1858,6 +1925,144 @@ verify_tiled_upload_bit_exact(const struct test_tiled_upload_key *key,
    free(dst_ref);
    free(dst_tiled);
    free(src);
+}
+
+/* A barrier can itself dispatch a shader that rewrites compressed storage.
+ * The transfer in its first scope must already have read the staging bytes. */
+static void
+test_tiled_upload_before_decompress(struct hk_cmd_buffer *cmd,
+                                    struct hk_cmd_pool *pool,
+                                    struct hk_device *dev, struct hk_buffer *buf)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_BC7_SRGB_BLOCK,
+      .extent = {256, 256, 1},
+      .mipLevels = 9,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage texture, storage;
+   assert(hk_CreateImage(device, &ci, NULL, &texture) == VK_SUCCESS);
+   struct agx_bo bo = {0};
+   struct hk_device_memory mem = {.bo = &bo};
+   struct hk_image *tex = hk_image_from_handle(texture);
+   tex->planes[0].addr = 0x20000000;
+   tex->planes[0].mem = &mem;
+   buf->storage_backing_handle = 1;
+
+   ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+   ci.mipLevels = 1;
+   ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   assert(hk_CreateImage(device, &ci, NULL, &storage) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(storage);
+   assert(img->g17p_storage_decomp);
+   struct hk_device_memory mixed = {.has_buffer_binding = 1};
+   img->planes[0].mem = &mixed;
+   img->planes[0].addr = buf->vk.device_address;
+   hk_g17p_storage_note_storage_view(dev, img);
+   struct agx_va va = {.addr = 0x50000000};
+   struct agx_bo samplers = {.va = &va};
+   dev->samplers.table.bo = &samplers;
+
+   const VkBufferImageCopy2 regions[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {256, 256, 1},
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .bufferOffset = 65536,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 1},
+         .imageExtent = {16, 16, 1},
+      },
+   };
+   const VkCopyBufferToImageInfo2 copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(buf),
+      .dstImage = texture,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = ARRAY_SIZE(regions),
+      .pRegions = regions,
+   };
+   const VkImageMemoryBarrier2 image = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = storage,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   const VkMemoryBarrier2 memory = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+   };
+   const VkBufferMemoryBarrier2 buffer = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = memory.srcStageMask,
+      .srcAccessMask = memory.srcAccessMask,
+      .dstStageMask = memory.dstStageMask,
+      .dstAccessMask = memory.dstAccessMask,
+      .buffer = copy.srcBuffer,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkDependencyInfo deps[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &image,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &memory,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &buffer,
+      },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(deps); ++i) {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      hk_g17p_storage_cmd_mark_dirty(cmd, img, 0, 1, 0, 1);
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      hk_CmdCopyBufferToImage2(cb, &copy);
+      assert(cmd->tiled_upload_pending.count == 2);
+      assert(cmd->tiled_upload_pending.single_address_ok);
+      assert(agx2_compute_dispatches == 0);
+      hk_CmdPipelineBarrier2(cb, &deps[i]);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(precomp_dispatches == 1);
+      assert(cmd->g17p_storage.decompresses.size);
+      assert(agx2_compute_dispatches == 1);
+      assert(!cmd->tiled_upload_pending.count);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+   cmd->tiled_upload_regions = NULL;
+   cmd->tiled_upload_attach = NULL;
+   dev->samplers.table.bo = NULL;
+   buf->storage_backing_handle = 0;
+   hk_DestroyImage(device, storage, NULL);
+   hk_DestroyImage(device, texture, NULL);
 }
 
 static void
@@ -1900,6 +2105,11 @@ test_compressed_tiled_upload(enum agx_chip chip)
    buf.vk.size = 4 * 1024 * 1024;
    buf.vk.device_address = 0x10000000ull;
 
+   hk_g17p_storage_decomp_device_init(dev, chip);
+   if (dev->g17p_storage_decomp.enabled)
+      test_tiled_upload_before_decompress(cmd, pool, dev, &buf);
+   hk_g17p_storage_decomp_device_finish(dev);
+
    const struct {
       VkFormat format;
       uint32_t block_B;
@@ -1923,10 +2133,10 @@ test_compressed_tiled_upload(enum agx_chip chip)
       { 256, 256, 9, 1,  0,  0, 128, 128,   0,   0, true  },
       { 256, 256, 9, 2,  0,  0,  64,  64,   0,   0, true  },
       { 256, 256, 9, 3,  0,  0,  32,  32,   0,   0, true  },
-      /* Small tail mips (< 8x8 blocks -> area_log2 < 6) fall back cleanly. */
-      { 256, 256, 9, 4,  0,  0,  16,  16,   0,   0, false },
-      { 256, 256, 9, 5,  0,  0,   8,   8,   0,   0, false },
-      { 256, 256, 9, 6,  0,  0,   4,   4,   0,   0, false },
+      /* Small tail mips (< 8x8 blocks -> area_log2 < 6) use tiled upload. */
+      { 256, 256, 9, 4,  0,  0,  16,  16,   0,   0, true  },
+      { 256, 256, 9, 5,  0,  0,   8,   8,   0,   0, true  },
+      { 256, 256, 9, 6,  0,  0,   4,   4,   0,   0, true  },
       /* Non-zero block-aligned offsets, custom row length, non-zero buf offset. */
       { 256, 256, 1, 0, 16, 12,  80,  68,  64,  96, true  },
       {  96,  96, 1, 0,  8,  4,  40,  44,  32,  48, true  },
@@ -1973,8 +2183,11 @@ test_compressed_tiled_upload(enum agx_chip chip)
          };
 
          reset_counters();
+         free(cmd->tiled_upload_regions);
+         free(cmd->tiled_upload_attach);
          init_cmd(cmd, pool, dev);
          hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+         hk_tiled_upload_pending_drain(cmd);
          assert(cmd->vk.record_result == VK_SUCCESS);
          assert(!cmd->state.meta_overlap);
 
@@ -2038,8 +2251,11 @@ test_compressed_tiled_upload(enum agx_chip chip)
          .pRegions = &reg,
       };
       reset_counters();
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
       init_cmd(cmd, pool, dev);
       hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+      hk_tiled_upload_pending_drain(cmd);
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(agx2_compute_dispatches == 0);
       assert(copy_image_dispatches == 1);
@@ -2112,6 +2328,14 @@ test_fill_uint4_vectorized_64b_tails(void)
           (UINT32_C(1) << 30) - 1u);
    assert(agx_fill_uint4_threads_x(UINT32_MAX - 2u) == (UINT32_C(1) << 30));
    assert(agx_fill_uint4_threads_x(UINT32_MAX) == (UINT32_C(1) << 30));
+   assert(agx_copy_uint4_threads_x(0) == 0);
+   assert(agx_copy_uint4_threads_x(1) == 1);
+   assert(agx_copy_uint4_threads_x(4) == 1);
+   assert(agx_copy_uint4_threads_x(5) == 2);
+   assert(agx_copy_uint4_threads_x(UINT32_MAX - 3u) ==
+          (UINT32_C(1) << 30) - 1u);
+   assert(agx_copy_uint4_threads_x(UINT32_MAX - 2u) == (UINT32_C(1) << 30));
+   assert(agx_copy_uint4_threads_x(UINT32_MAX) == (UINT32_C(1) << 30));
 
    /* Dispatch grid/args verification on hk_CmdFillBuffer (1D) and
     * hk_clear_image (1D/2D) across all 4x tail boundaries. */
@@ -2139,6 +2363,13 @@ test_fill_uint4_vectorized_64b_tails(void)
 
    struct hk_buffer buf = {0};
    vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   struct hk_device_memory fill_mem = {
+      .vk.size = 4 * 1024 * 1024, .cover_notes = true,
+   };
+   simple_mtx_init(&fill_mem.shader_reach.lock, mtx_plain);
+   buf.va_bind_mem = &fill_mem;
+   buf.va_bind_lo = 4096;
+   buf.vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
    buf.vk.size = 2 * 1024 * 1024;
    buf.vk.device_address = UINT64_C(0x40000000);
 
@@ -2153,6 +2384,9 @@ test_fill_uint4_vectorized_64b_tails(void)
       reset_counters();
       hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf),
                        0, (VkDeviceSize)n * 16, fill_val[0]);
+      assert(!strcmp(hk_cover_range_miss(&fill_mem, 4095, 2), "gpu_written(fill)"));
+      assert(!hk_cover_range_miss(&fill_mem, 0, 4096));
+      assert(!hk_cover_range_miss(&fill_mem, 4096 + n * 16, 1));
       assert(fill_dispatch_count == 1);
       assert(fill_dispatches[0].grid.count[0] == agx_fill_uint4_threads_x(n));
       assert(fill_dispatches[0].grid.count[1] == 1);
@@ -2187,6 +2421,23 @@ test_fill_uint4_vectorized_64b_tails(void)
             assert(memcmp(mem[k], sentinel, 16) == 0);
       }
    }
+
+   util_dynarray_fini(&fill_mem.cover_writes);
+   simple_mtx_destroy(&fill_mem.shader_reach.lock);
+   buf.va_bind_lo = 0;
+
+   /* Small updates take the immediate-write path on an existing stream. */
+   struct hk_device_memory update_mem = {.cover_notes = true};
+   buf.va_bind_mem = &update_mem;
+   struct hk_cs update_cs = {.cmd = cmd, .type = HK_CS_CDM, .sync.kind = HK_SYNC_XFER};
+   cmd->current_cs.cs = &update_cs;
+   hk_CmdUpdateBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf),
+                      0, sizeof(uint32_t), fill_val);
+   assert(update_mem.cover_gpu_written && update_cs.imm_writes.size);
+   assert(!strcmp(hk_cover_range_miss(&update_mem, 0, 4), "gpu_written(update)"));
+   util_dynarray_fini(&update_cs.imm_writes);
+   cmd->current_cs.cs = NULL;
+   buf.va_bind_mem = NULL;
 
    /* Also verify count_uint4 == 0 writes nothing. */
    uint32_t zero_mem[8][4];
@@ -2242,6 +2493,71 @@ test_fill_uint4_vectorized_64b_tails(void)
       assert(fill_dispatches[0].grid.count[1] == 2);
       assert(fill_dispatches[0].args.count_uint4 == n);
       assert(fill_dispatches[0].args.layer_stride_uint4 == n + 3);
+   }
+
+   /* Verify hk_clear_image preserves both 32-bit halves of 64-bit integer
+    * clears (R64_UINT and R64_SINT) for both uncompressed fills and compressed
+    * fast clears. */
+   const enum pipe_format r64_fmts[] = {
+      PIPE_FORMAT_R64_UINT,
+      PIPE_FORMAT_R64_SINT,
+   };
+   const VkFormat r64_vk_fmts[] = {
+      VK_FORMAT_R64_UINT,
+      VK_FORMAT_R64_SINT,
+   };
+   const uint32_t r64_val[4] = {0x7fffffffu, 0xffffffffu, 0x11111111u, 0x22222222u};
+   for (unsigned fi = 0; fi < ARRAY_SIZE(r64_fmts); ++fi) {
+      for (unsigned comp = 0; comp < 2; ++comp) {
+         struct hk_image r64_img = {0};
+         r64_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         r64_img.vk.format = r64_vk_fmts[fi];
+         r64_img.vk.image_type = VK_IMAGE_TYPE_2D;
+         r64_img.vk.extent = (VkExtent3D){32, 32, 1};
+         r64_img.vk.mip_levels = 1;
+         r64_img.vk.array_layers = 1;
+         r64_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         r64_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+         r64_img.plane_count = 1;
+         r64_img.planes[0].addr = UINT64_C(0x90000000);
+         r64_img.planes[0].layout = (struct ail_layout){
+            .width_px = 32,
+            .height_px = 32,
+            .depth_px = 1,
+            .levels = 1,
+            .sample_count_sa = 1,
+            .tiling = AIL_TILING_GPU,
+            .compressed = comp != 0,
+            .format = r64_fmts[fi],
+         };
+         ail_make_miptree(&r64_img.planes[0].layout);
+         VkImageSubresourceRange r64_range = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         };
+         reset_counters();
+         hk_clear_image(cmd, &r64_img, PIPE_FORMAT_NONE, r64_val, &r64_range, true);
+         if (ail_is_level_logically_compressed(&r64_img.planes[0].layout, 0)) {
+            assert(fast_clear_dispatch_count == 1);
+            assert(fill_dispatch_count == 0);
+            assert(fast_clear_dispatches[0].args.a == r64_val[0]);
+            assert(fast_clear_dispatches[0].args.b == r64_val[1]);
+            assert(fast_clear_dispatches[0].args.c == r64_val[0]);
+            assert(fast_clear_dispatches[0].args.d == r64_val[1]);
+            assert(fast_clear_dispatches[0].args.solid_mode ==
+                   (uint32_t)ail_tile_mode_solid(r64_fmts[fi]));
+         } else {
+            assert(fill_dispatch_count == 1);
+            assert(fast_clear_dispatch_count == 0);
+            assert(fill_dispatches[0].args.a == r64_val[0]);
+            assert(fill_dispatches[0].args.b == r64_val[1]);
+            assert(fill_dispatches[0].args.c == r64_val[0]);
+            assert(fill_dispatches[0].args.d == r64_val[1]);
+         }
+      }
    }
 
    vk_object_base_finish(&buf.vk.base);
@@ -2402,7 +2718,8 @@ main(void)
                                            true);
    test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,
                                            false);
-   test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_ALL, false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_OVERLAP,
+                                           false);
    test_fill_uint4_vectorized_64b_tails();
    test_zero_init_compressed_transition(AGX_CHIP_G14G);
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
@@ -2414,6 +2731,164 @@ main(void)
    test_compressed_tiled_upload(AGX_CHIP_G17S);
 
    test_m5_compressed_copy_avoids_raw_cdm();
+
+   /* Verify <8-core G17P (e.g. 5-core A18 Pro / J700) takes PBE write-bypass
+    * for >= 32 MiB copies onto GPU-cached drm/aurora destinations while
+    * preserving the compute-store path for uncached, drm/asahi, sparse, small,
+    * unaligned, or overlapping copies, and >=8-core chips stay unchanged. */
+   {
+      struct hk_instance instance = {0};
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      assert(pdev && dev && pool && cmd);
+
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      pdev->vk.instance = &instance.vk;
+      pdev->dev.chip = AGX_CHIP_G17P;
+      pdev->vk.properties.maxTexelBufferElements =
+         AGX_TEXTURE_BUFFER_MAX_SIZE - AGX_TEXTURE_BUFFER_WIDTH;
+      pdev->vk.properties.maxComputeWorkGroupCount[0] = 0x7fffffff;
+      pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+      dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushDescriptorSetKHR = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+      dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+      dev->vk.dispatch_table.CreateBufferView = stub_create_buffer_view;
+      dev->vk.dispatch_table.DestroyBufferView = stub_destroy_buffer_view;
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+      assert(hk_device_init_meta(dev) == VK_SUCCESS);
+
+      struct agx_aurora_v2_state v2 = { .private_cached = true };
+      struct agx_va dummy_va = { .addr = 0x50000000ull };
+      const uint64_t copy_64m = 64ull << 20;
+      const uint64_t copy_16m = 16ull << 20;
+
+      const struct {
+         uint32_t core_mask;
+         bool aurora_v2;
+         bool dst_gpu_cached;
+         bool dst_sparse;
+         uint64_t src_addr;
+         uint64_t dst_addr;
+         uint64_t dst_offset;
+         uint64_t size;
+         bool expect_pbe;
+      } cases[] = {
+         /* 5-core G17P + drm/aurora + GPU-cached dst -> PBE bypass. */
+         { 0x1f, true,  true,  false, 0x40000000ull, 0x50000000ull, 0, copy_64m, true  },
+         /* 5-core G17P + drm/aurora + uncached dst -> compute store. */
+         { 0x1f, true,  false, false, 0x40000000ull, 0x50000000ull, 0, copy_64m, false },
+         /* 5-core G17P + drm/asahi (no aurora_v2) -> compute store. */
+         { 0x1f, false, true,  false, 0x40000000ull, 0x50000000ull, 0, copy_64m, false },
+         /* 5-core G17P + sparse dst (va != NULL) -> compute store. */
+         { 0x1f, true,  true,  true,  0x40000000ull, 0x50000000ull, 0, copy_64m, false },
+         /* 5-core G17P + <32 MiB copy -> compute store. */
+         { 0x1f, true,  true,  false, 0x40000000ull, 0x50000000ull, 0, copy_16m, false },
+         /* 5-core G17P + unaligned dst offset -> compute store. */
+         { 0x1f, true,  true,  false, 0x40000000ull, 0x50000000ull, 4, copy_64m, false },
+         /* 5-core G17P + overlapping src/dst -> compute store. */
+         { 0x1f, true,  true,  false, 0x50000000ull, 0x52000000ull, 0, copy_64m, false },
+         /* 10-core G17P + drm/asahi + uncached dst -> PBE bypass unchanged. */
+         { 0x3ff, false, false, false, 0x40000000ull, 0x50000000ull, 0, copy_64m, true },
+      };
+
+      unsigned pbe_seen = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         dev->dev.params.num_clusters_total = 1;
+         dev->dev.params.core_masks[0] = cases[i].core_mask;
+         dev->dev.aurora_v2 = cases[i].aurora_v2 ? &v2 : NULL;
+
+         struct hk_buffer src = {0}, dst = {0};
+         vk_object_base_init(&dev->vk, &src.vk.base, VK_OBJECT_TYPE_BUFFER);
+         vk_object_base_init(&dev->vk, &dst.vk.base, VK_OBJECT_TYPE_BUFFER);
+         src.vk.size = cases[i].size + 16;
+         src.vk.device_address = cases[i].src_addr;
+         dst.vk.size = cases[i].size + cases[i].dst_offset + 16;
+         dst.vk.device_address = cases[i].dst_addr;
+         struct hk_device_memory slab = {
+            .vk.size = 512ull << 20, .cover_notes = true,
+         };
+         simple_mtx_init(&slab.shader_reach.lock, mtx_plain);
+         src.va_bind_mem = dst.va_bind_mem = &slab;
+         dst.va_bind_lo = cases[i].dst_addr - cases[i].src_addr;
+         dst.gpu_cached = cases[i].dst_gpu_cached;
+         if (cases[i].dst_sparse)
+            dst.va = &dummy_va;
+
+         VkBufferCopy2 region = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+            .srcOffset = 0,
+            .dstOffset = cases[i].dst_offset,
+            .size = cases[i].size,
+         };
+         VkCopyBufferInfo2 copy_info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = hk_buffer_to_handle(&src),
+            .dstBuffer = hk_buffer_to_handle(&dst),
+            .regionCount = 1,
+            .pRegions = &region,
+         };
+
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         vk_meta_object_list_init(&cmd->vk.meta_objects);
+         hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+         uint64_t lo = dst.va_bind_lo + region.dstOffset;
+         assert(!hk_cover_range_miss(&slab, 0, lo));
+         assert(!strcmp(hk_cover_range_miss(&slab, lo - 1, 2), "gpu_written(copy)"));
+         assert(hk_cover_range_miss(&slab, lo + region.size - 1, 2));
+         assert(!hk_cover_range_miss(&slab, lo + region.size, 16));
+         util_dynarray_fini(&slab.cover_writes);
+         simple_mtx_destroy(&slab.shader_reach.lock);
+         assert(cmd->vk.record_result == VK_SUCCESS);
+
+         if (cases[i].expect_pbe) {
+            assert(pbe_buffer_view_calls == 1);
+            assert(agx2_compute_dispatches == 1);
+            assert(precomp_dispatches == 0);
+            assert(last_dispatch_groups[0] ==
+                   DIV_ROUND_UP((uint32_t)(cases[i].size / 16), 256u));
+            assert(last_push_size == 16);
+            uint32_t reverse = 0;
+            memcpy(&reverse, last_push_bytes + 12, sizeof(reverse));
+            assert(reverse == ((pbe_seen + 1u) & 1u));
+            pbe_seen++;
+         } else {
+            assert(pbe_buffer_view_calls == 0);
+            assert(agx2_compute_dispatches == 0);
+            assert(precomp_dispatches == 1);
+         }
+
+         vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+         free(cmd->copy_regions);
+         vk_object_base_finish(&src.vk.base);
+         vk_object_base_finish(&dst.vk.base);
+         vk_object_base_finish(&cmd->vk.base);
+      }
+
+      vk_meta_device_finish(&dev->vk, &dev->meta);
+      vk_object_base_finish(&pool->vk.base);
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      free(cmd);
+      free(pool);
+      free(dev);
+      free(pdev);
+   }
 
    return 0;
 }

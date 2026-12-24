@@ -9,6 +9,7 @@
  */
 #include "agx3_decode.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -120,13 +121,26 @@ pred_holds(const struct dec *d, const agx3_pred *p, uint64_t v)
    }
 }
 
+static struct dec_field *
+touch(struct dec *d, uint8_t *touched, unsigned field)
+{
+   struct dec_field *f = &d->f[field];
+   if (!touched[field]) {
+      touched[field] = 1;
+      f->known_mask = f->known_value = 0;
+      f->nluts = f->npreds = 0;
+   }
+   return f;
+}
+
 /* Field values that satisfy the deposits and predicates of d->nodes. */
 static bool
 solve(struct dec *d)
 {
    const agx3_table *t = d->t;
+   /* d->f[i] holds what this path says of field i once touched[i] is set:
+    * clearing only those keeps a path's cost to the fields it names. */
    uint8_t touched[AGX3_MAX_FIELDS] = {0};
-   memset(d->f, 0, sizeof(d->f));
 
    for (unsigned i = 0; i < d->nnodes; ++i) {
       const agx3_node *n = &t->nodes[d->nodes[i]];
@@ -135,11 +149,10 @@ solve(struct dec *d)
          if (!dec_pred_at(t, n->pred_off + k, &p) ||
              p.field >= AGX3_MAX_FIELDS)
             return false;
-         struct dec_field *f = &d->f[p.field];
+         struct dec_field *f = touch(d, touched, p.field);
          if (f->npreds == DEC_MAX_PREDS)
             return false;
          f->preds[f->npreds++] = n->pred_off + k;
-         touched[p.field] = 1;
       }
       if (n->cmd_n && !t->cmds)
          return false;
@@ -150,9 +163,8 @@ solve(struct dec *d)
              c->dst_shift >= 16 || c->width > 16u - c->dst_shift ||
              c->src_shift >= 64 || !word_at(d, c->word, &w))
             return false;
-         struct dec_field *f = &d->f[c->field];
+         struct dec_field *f = touch(d, touched, c->field);
          const uint64_t bits = ((uint64_t)w >> c->dst_shift) & wmask(c->width);
-         touched[c->field] = 1;
          if (c->lut_n) {
             if (!t->lutpool || f->nluts == DEC_MAX_LUTS)
                return false;
@@ -283,6 +295,18 @@ expand(struct dec *d)
    return false;
 }
 
+/* A decoder state with everything before its fields zeroed: solve() writes
+ * d->fields and the d->f entries a path touches before it reads them, so the
+ * ~40 KiB behind them need no clearing. */
+static struct dec *
+new_dec(void)
+{
+   struct dec *d = malloc(sizeof(*d));
+   if (d)
+      memset(d, 0, offsetof(struct dec, fields));
+   return d;
+}
+
 int32_t
 agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
             enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS])
@@ -292,7 +316,7 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
        (unsigned)mnemonic >= AGX3_MN_COUNT)
       return -1;
 
-   struct dec *d = calloc(1, sizeof(*d));
+   struct dec *d = new_dec();
    if (!d)
       return -1;
    d->t = t;

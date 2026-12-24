@@ -3,7 +3,69 @@
  */
 #include "hk_nir_root_size.h"
 
-/* Follow only constant pointer additions to ordinary root loads. Descriptor
+/* load_root() widens a byte offset to 64 bits. At footprint collection
+ * time the index, stride and base added by descriptor lowering need not
+ * have been constant-folded. Evaluate just that 32-bit arithmetic, without
+ * modifying NIR or running another shader-wide pass.
+ */
+static bool
+root_offset_u32(const nir_alu_src *src, unsigned lane, unsigned depth,
+                uint64_t *value)
+{
+   const unsigned comp = src->swizzle[lane];
+   if (nir_src_bit_size(src->src) != 32 ||
+       comp >= nir_src_num_components(src->src))
+      return false;
+
+   if (nir_src_is_const(src->src)) {
+      *value = nir_src_comp_as_uint(src->src, comp);
+      return true;
+   }
+
+   const nir_alu_instr *alu = nir_src_as_alu(src->src);
+   if (!depth || !alu ||
+       (alu->op != nir_op_iadd && alu->op != nir_op_imul &&
+        alu->op != nir_op_amul && alu->op != nir_op_ishl))
+      return false;
+
+   uint64_t a, b;
+   if (!root_offset_u32(&alu->src[0], comp, depth - 1, &a) ||
+       !root_offset_u32(&alu->src[1], comp, depth - 1, &b))
+      return false;
+
+   /* Use wide intermediates and leave wrapping offsets untrimmed. */
+   if (alu->op == nir_op_iadd)
+      *value = a + b;
+   else if (alu->op == nir_op_ishl) {
+      if (b >= 32)
+         return false;
+      *value = a << b;
+   } else {
+      *value = a * b;
+   }
+   return *value <= UINT32_MAX;
+}
+
+static bool
+root_constant_offset(const nir_alu_src *src, uint64_t *value)
+{
+   const unsigned comp = src->swizzle[0];
+   if (comp >= nir_src_num_components(src->src))
+      return false;
+
+   if (nir_src_is_const(src->src)) {
+      *value = nir_src_comp_as_uint(src->src, comp);
+      return true;
+   }
+
+   /* Four levels cover base + stride * (index + (set start + binding)).
+    * Bound both recursion and work for shared expression trees. */
+   const nir_alu_instr *alu = nir_src_as_alu(src->src);
+   return alu && alu->op == nir_op_u2u64 &&
+          root_offset_u32(&alu->src[0], comp, 4, value);
+}
+
+/* Follow only constant pointer additions to ordinary root loads. Dynamic
  * indexing, reflection, casts, stores and any unrecognized use keep the whole
  * table. This is a footprint proof, not an assumption about a shader's stage
  * or API descriptor layout. Bound recursion even for adversarial NIR. */
@@ -25,12 +87,9 @@ root_extent(nir_def *def, uint64_t offset, unsigned full_size, unsigned depth)
              alu->def.num_components != 1)
             return full_size;
          const unsigned other_idx = alu->src[0].src.ssa == def ? 1 : 0;
-         nir_src other = alu->src[other_idx].src;
-         const unsigned comp = alu->src[other_idx].swizzle[0];
-         if (!nir_src_is_const(other) || comp >= nir_src_num_components(other))
-            return full_size;
-         const uint64_t add = nir_src_comp_as_uint(other, comp);
-         if (add >= full_size || offset + add >= full_size)
+         uint64_t add;
+         if (!root_constant_offset(&alu->src[other_idx], &add) ||
+             add >= full_size || offset + add >= full_size)
             return full_size;
          size = root_extent(&alu->def, offset + add, full_size, depth + 1);
       } else if (use->type == nir_instr_type_intrinsic) {
@@ -95,12 +154,9 @@ root_may_read_range(nir_def *def, uint64_t offset, uint64_t start_B,
              alu->def.num_components != 1)
             return true;
          const unsigned other_idx = alu->src[0].src.ssa == def ? 1 : 0;
-         nir_src other = alu->src[other_idx].src;
-         const unsigned comp = alu->src[other_idx].swizzle[0];
-         if (!nir_src_is_const(other) || comp >= nir_src_num_components(other))
-            return true;
-         const uint64_t add = nir_src_comp_as_uint(other, comp);
-         if (add >= full_size || offset + add >= full_size)
+         uint64_t add;
+         if (!root_constant_offset(&alu->src[other_idx], &add) ||
+             add >= full_size || offset + add >= full_size)
             return true;
          if (root_may_read_range(&alu->def, offset + add, start_B, end_B,
                                  full_size, depth + 1))

@@ -9,6 +9,10 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "vk_alloc.h"
 #include "wsi_common_private.h"
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+#include "wsi_common_wayland.h"
+#include "util/u_endian.h"
+#endif
 
 #define MOD_UNSUPPORTED  0x0600000000000001ull
 #define MOD_TILED_COMP   0x0600000000000002ull
@@ -128,6 +132,57 @@ feedback_triggers_suboptimal(const struct wsi_image_info *info,
       info, num_candidates, candidates,
       info->drm_mod_list.drmFormatModifierCount,
       info->drm_mod_list.pDrmFormatModifiers);
+}
+
+static void
+test_xwayland_importable_modifiers(void)
+{
+   const uint64_t window[] = { MOD_UNSUPPORTED, MOD_TILED_COMP, MOD_TILED };
+   const uint64_t screen[] = { MOD_TILED, MOD_TILED_COMP, DRM_FORMAT_MOD_LINEAR };
+   const uint64_t gpu[] = { MOD_UNSUPPORTED, MOD_TILED, MOD_TILED_COMP,
+                            DRM_FORMAT_MOD_LINEAR };
+   const uint64_t *lists[] = { window, screen };
+   uint32_t counts[] = { ARRAY_SIZE(window), ARRAY_SIZE(screen) };
+   const struct wsi_drm_image_params params = {
+      .base.image_type = WSI_IMAGE_TYPE_DRM,
+      .same_gpu = true,
+      .num_modifier_lists = 2,
+      .num_modifiers = counts,
+      .modifiers = lists,
+      .linear_scanout_fallback = true,
+      .xwayland = true,
+   };
+   struct wsi_swapchain chain;
+   struct wsi_device wsi;
+   const VkImageDrmFormatModifierListCreateInfoEXT *list =
+      &chain.image_info.drm_mod_list;
+
+   configure_native_swapchain(gpu, ARRAY_SIZE(gpu), &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 2 &&
+           list->pDrmFormatModifiers[0] == MOD_TILED_COMP &&
+           list->pDrmFormatModifiers[1] == MOD_TILED,
+           "keep the window order among importable modifiers");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+
+   counts[0] = 1;
+   configure_native_swapchain(gpu, ARRAY_SIZE(gpu), &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 1 &&
+           list->pDrmFormatModifiers[0] == DRM_FORMAT_MOD_LINEAR,
+           "prefer screen LINEAR for a scanout-only window layout");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+
+   configure_native_swapchain(gpu, 3, &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 2 &&
+           list->pDrmFormatModifiers[0] == MOD_TILED &&
+           list->pDrmFormatModifiers[1] == MOD_TILED_COMP,
+           "try screen layouts when the device cannot use LINEAR");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+
+   configure_native_swapchain(gpu, 1, &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 1 &&
+           list->pDrmFormatModifiers[0] == MOD_UNSUPPORTED,
+           "keep the window layout when no screen layout is usable");
+   wsi_destroy_image_info(&chain, &chain.image_info);
 }
 
 static void
@@ -368,13 +423,66 @@ test_linear_in_third_list_and_mixed_scanout(void)
    wsi_destroy_image_info(&chain, &chain.image_info);
 }
 
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+static void
+test_wayland_fourcc_modifiers(void)
+{
+   struct wsi_device wsi = {0};
+   const struct {
+      VkFormat format;
+      uint32_t opaque, alpha;
+   } cases[] = {
+      { VK_FORMAT_B8G8R8A8_SRGB, DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888 },
+#if UTIL_ARCH_LITTLE_ENDIAN
+      { VK_FORMAT_A2R10G10B10_UNORM_PACK32, DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010 },
+      { VK_FORMAT_A2B10G10R10_UNORM_PACK32, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010 },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_ABGR16161616F },
+#endif
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct wsi_wl_format f = { .vk_format = cases[i].format };
+      wsi_wl_format_add_modifier(&f, WSI_WL_FMT_ALPHA, MOD_TILED);
+      require(!wsi_wl_format_modifiers(&f, false),
+              "alpha-only tranche must be skipped for opaque swapchains");
+      wsi_wl_format_add_modifier(&f, WSI_WL_FMT_OPAQUE, DRM_FORMAT_MOD_INVALID);
+      struct u_vector *opaque = wsi_wl_format_modifiers(&f, false);
+      require(opaque && !u_vector_length(opaque),
+              "implicit fourcc must not inherit explicit modifiers");
+      wsi_wl_format_add_modifier(&f, WSI_WL_FMT_OPAQUE, DRM_FORMAT_MOD_LINEAR);
+      wsi_wl_format_add_modifier(&f, WSI_WL_FMT_ALPHA, MOD_TILED);
+      struct u_vector *alpha = wsi_wl_format_modifiers(&f, true);
+      require(wsi_wl_drm_format_for_vk_format(&wsi, f.vk_format, false) == cases[i].opaque &&
+              u_vector_length(opaque) == 1 &&
+              *(uint64_t *)u_vector_tail(opaque) == DRM_FORMAT_MOD_LINEAR,
+              "opaque fourcc must use only its linear modifier");
+      require(wsi_wl_drm_format_for_vk_format(&wsi, f.vk_format, true) == cases[i].alpha &&
+              alpha && u_vector_length(alpha) == 1 &&
+              *(uint64_t *)u_vector_tail(alpha) == MOD_TILED,
+              "alpha fourcc must use only its deduplicated tiled modifier");
+      wsi_wl_format_finish(&f);
+   }
+
+   struct wsi_wl_format rgb = { .vk_format = VK_FORMAT_R8G8B8_UNORM };
+   wsi_wl_format_add_modifier(&rgb, WSI_WL_FMT_ALPHA | WSI_WL_FMT_OPAQUE, MOD_TILED);
+   require(u_vector_length(wsi_wl_format_modifiers(&rgb, true)) == 1 &&
+           u_vector_length(wsi_wl_format_modifiers(&rgb, false)) == 1,
+           "RGB without alpha shares one fourcc across both modes");
+   wsi_wl_format_finish(&rgb);
+}
+#endif
+
 int
 main(void)
 {
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+   test_wayland_fourcc_modifiers();
+#endif
    test_scanout_fallback_lifecycle();
    test_supported_scanout_modifier_unaffected();
    test_non_scanout_tranche_does_not_force_linear();
    test_linear_unavailable_falls_through();
    test_linear_in_third_list_and_mixed_scanout();
+   test_xwayland_importable_modifiers();
    return 0;
 }

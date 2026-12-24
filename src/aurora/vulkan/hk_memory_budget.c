@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/sysinfo.h>
+#endif
 
 /* mountinfo escapes whitespace and backslashes with octal sequences. */
 static bool
@@ -250,4 +253,66 @@ hk_get_cgroup_memory_available(const char *proc_cgroup,
    if (limited)
       *available = remaining;
    return limited;
+}
+
+bool
+hk_get_free_swap_memory(uint64_t *swap_free)
+{
+   if (!swap_free)
+      return false;
+
+#ifdef __linux__
+   struct sysinfo info;
+   if (sysinfo(&info) != 0)
+      return false;
+
+   const uint64_t unit = info.mem_unit ? (uint64_t)info.mem_unit : 1u;
+   const uint64_t free_swap = (uint64_t)info.freeswap;
+   *swap_free = free_swap > UINT64_MAX / unit ? UINT64_MAX : free_swap * unit;
+   return true;
+#else
+   return false;
+#endif
+}
+
+uint64_t
+hk_memory_reserve_for_total(uint64_t total_ram)
+{
+   const uint64_t pct = total_ram / 50;
+   return pct > HK_MEMORY_RESERVE_MIN ? pct : HK_MEMORY_RESERVE_MIN;
+}
+
+uint64_t
+hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
+                              uint64_t total_ram)
+{
+   const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
+   const uint64_t floor = reserve / HK_MEMORY_PHYSICAL_FLOOR_DIV;
+   if (swap_free == 0 || avail_ram < floor)
+      return avail_ram;
+
+   uint64_t swap_credit = swap_free / 2;
+   if (total_ram > 0) {
+      const uint64_t occupied =
+         total_ram > avail_ram ? total_ram - avail_ram : 0;
+      const uint64_t max_credit = occupied / 2;
+      if (swap_credit > max_credit)
+         swap_credit = max_credit;
+   }
+
+   return avail_ram > UINT64_MAX - swap_credit ? UINT64_MAX
+                                               : avail_ram + swap_credit;
+}
+
+bool
+hk_system_memory_budget_allows(uint64_t alloc_size, uint64_t avail_ram,
+                               uint64_t swap_free, uint64_t total_ram)
+{
+   if (alloc_size < HK_MEMORY_CHECK_MIN)
+      return true;
+
+   const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
+   const uint64_t effective =
+      hk_effective_available_memory(avail_ram, swap_free, total_ram);
+   return effective >= reserve && alloc_size <= effective - reserve;
 }

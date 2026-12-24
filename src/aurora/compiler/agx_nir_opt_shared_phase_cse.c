@@ -11,9 +11,9 @@
  * Divergence is an additional refusal; correctness uses the barrier's
  * workgroup execution scope on a valid shader. */
 static bool
-shared_phase_boundary(nir_block *block, bool entry)
+shared_phase_barrier_instr(nir_block *block, bool entry)
 {
-   if (!block || block->divergent)
+   if (!block)
       return false;
 
    nir_instr *instr = entry ? nir_block_last_instr(block)
@@ -30,11 +30,49 @@ shared_phase_boundary(nir_block *block, bool entry)
 }
 
 static bool
+shared_phase_boundary(nir_block *block, bool entry)
+{
+   return block && !block->divergent && shared_phase_barrier_instr(block, entry);
+}
+
+static bool
 shared_phase_load(const nir_intrinsic_instr *intrin, UNUSED const void *data)
 {
    return intrin->intrinsic == nir_intrinsic_load_shared &&
           nir_intrinsic_access(intrin) == 0 && intrin->def.bit_size == 32 &&
           intrin->def.num_components == 1;
+}
+
+static bool
+block_has_two_shared_phase_loads(nir_block *block)
+{
+   unsigned count = 0;
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          shared_phase_load(nir_instr_as_intrinsic(instr), NULL)) {
+         if (++count >= 2)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+impl_has_shared_phase_candidate(nir_function_impl *impl)
+{
+   nir_foreach_block(pre, impl) {
+      nir_loop *loop = nir_block_get_following_loop(pre);
+      if (!loop)
+         continue;
+      if (!shared_phase_barrier_instr(nir_loop_predecessor_block(loop), true) ||
+          !shared_phase_barrier_instr(nir_loop_successor_block(loop), false))
+         continue;
+      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+         if (block_has_two_shared_phase_loads(block))
+            return true;
+      }
+   }
+   return false;
 }
 
 /* Check the entire structured phase for writes, not just the candidate
@@ -81,13 +119,18 @@ bool
 agx_nir_opt_shared_phase_cse(nir_shader *nir)
 {
    bool any = false;
+   const nir_divergence_options div_opts =
+      nir->options ? nir->options->divergence_analysis_options : 0;
 
-   nir_divergence_analysis(nir);
    nir_foreach_function_impl(impl, nir) {
-      if (impl->function->is_preamble) {
+      if (impl->function->is_preamble ||
+          !impl_has_shared_phase_candidate(impl)) {
          nir_no_progress(impl);
          continue;
       }
+
+      if (!(impl->valid_metadata & nir_metadata_divergence))
+         nir_divergence_analysis_impl(impl, div_opts);
 
       bool progress = false;
       nir_foreach_block(pre, impl) {
@@ -96,12 +139,14 @@ agx_nir_opt_shared_phase_cse(nir_shader *nir)
             continue;
 
          nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+            if (!block_has_two_shared_phase_loads(block))
+               continue;
+
             struct set loads = {0};
+            nir_instr_set_init(&loads, NULL);
             nir_foreach_instr_safe(instr, block) {
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
-               if (!loads.table)
-                  nir_instr_set_init(&loads, NULL);
 
                /* Keep the first read in place. Do not mark it globally
                 * reorderable or reuse it across a dynamic iteration. */
@@ -112,8 +157,7 @@ agx_nir_opt_shared_phase_cse(nir_shader *nir)
                   progress = true;
                }
             }
-            if (loads.table)
-               nir_instr_set_fini(&loads);
+            nir_instr_set_fini(&loads);
          }
       }
       any |= nir_progress(progress, impl, nir_metadata_control_flow);

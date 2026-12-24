@@ -120,8 +120,9 @@ fetch_ok(enum agx_isa_encoding enc, const struct agx3_tex_fetch_desc *d)
       return false;
 
    /* Sparse reads use AGX3b ep4 or the 22-byte AGX3c ep3 form.
-    * Sparse multisample is admitted on AGX3b; AGX3c stays fail-closed. */
-   if (d->sparse && d->multisample && enc != AGX_ISA_ENCODING_AGX3B)
+    * Sparse multisample is admitted on AGX3b and M5 AGX3c; G18G stays
+    * fail-closed (no AGX3D sparse texture_load encoding). */
+   if (d->sparse && d->multisample && d->g18g_ms)
       return false;
 
    const unsigned slots = enc == AGX_ISA_ENCODING_AGX3C ? 8 : 6;
@@ -1897,21 +1898,22 @@ agx3_tex_stage_array_layer(enum agx_isa_encoding enc, uint16_t src,
  * two PACK_SMPIR vectors differ in f5 alone (the source half follows
  * register allocation). */
 bool
-agx3_tex_stage_array_layer_g18g(uint16_t src, uint8_t slot,
-                                uint16_t wait_mask, bool src_cache,
-                                bool src_discard,
-                                uint8_t out[AGX3_TEX_MAX_LENGTH], uint8_t *len)
+agx3_tex_stage_array_layer_g18g_at(uint16_t bank, uint16_t src, uint8_t slot,
+                                   uint16_t wait_mask, bool src_cache,
+                                   bool src_discard,
+                                   uint8_t out[AGX3_TEX_MAX_LENGTH],
+                                   uint8_t *len)
 {
    if (!out || !len)
       return false;
    memset(out, 0, AGX3_TEX_MAX_LENGTH);
    *len = 0;
-   if (src >= 128 || slot < 1 || slot > 8 || (wait_mask & ~0xffu) ||
-       (src_cache && src_discard))
+   if (bank > 120 || (bank & 7) || src >= 128 || slot < 1 || slot > 8 ||
+       (wait_mask & ~0xffu) || (src_cache && src_discard))
       return false;
 
    const struct agx3_field_kv base[] = {
-      KV(5, AGX3_TEX_G18G_ARRAY_LAYER), KV(9, 5), KV(10, 2), KV(23, 2),
+      KV(5, bank + AGX3_TEX_G18G_ARRAY_LAYER), KV(9, 5), KV(10, 2), KV(23, 2),
       KV(24, 1), KV(38, 1), KV(51, 1), KV(52, 2), KV(74, 4), KV(56, 1),
       KV(57, 119),
    };
@@ -1928,6 +1930,16 @@ agx3_tex_stage_array_layer_g18g(uint16_t src, uint8_t slot,
                             11, ov, n, out, len);
 }
 
+bool
+agx3_tex_stage_array_layer_g18g(uint16_t src, uint8_t slot,
+                                uint16_t wait_mask, bool src_cache,
+                                bool src_discard,
+                                uint8_t out[AGX3_TEX_MAX_LENGTH], uint8_t *len)
+{
+   return agx3_tex_stage_array_layer_g18g_at(0, src, slot, wait_mask,
+                                             src_cache, src_discard, out, len);
+}
+
 /* metal-nt applegpu_g17g / applegpu_g18g, texture2d_array
  * sample(s, v.xy, uint(v.z), level(v.x)) and bias(v.x), layer and level
  * per-lane (m6-fetch-array-varying-layer):
@@ -1935,7 +1947,19 @@ agx3_tex_stage_array_layer_g18g(uint16_t src, uint8_t slot,
  *   G17G  pack_smpir f5 6 f16 layer f30 lod f37 2 f76 2 f77 16   smp f19 0
  *   G18G  pack_smpir f5 2 f16 layer f30 lod f37 2 f76 2 f77 16   smp f19 4
  *
- * agx3_tex_stage_array_typed_lod()'s G17G vector with f5 = 2. */
+ * agx3_tex_stage_array_typed_lod()'s G17G vector with f5 = bank + 2. */
+bool
+agx3_tex_stage_array_lod_g18g_at(uint16_t bank, uint16_t layer, uint16_t lod,
+                                 uint8_t slot, uint16_t wait_mask,
+                                 bool layer_cache, bool layer_discard,
+                                 bool lod_cache, bool lod_discard,
+                                 uint8_t out[AGX3_TEX_MAX_LENGTH], uint8_t *len)
+{
+   return agx3_tex_stage_array_typed_lod_g18g_at(
+      bank, layer, lod, AGX3_TEX_LEVEL_FLOAT, slot, wait_mask, layer_cache,
+      layer_discard, lod_cache, lod_discard, out, len);
+}
+
 bool
 agx3_tex_stage_array_lod_g18g(uint16_t layer, uint16_t lod, uint8_t slot,
                               uint16_t wait_mask, bool layer_cache,
@@ -1943,32 +1967,33 @@ agx3_tex_stage_array_lod_g18g(uint16_t layer, uint16_t lod, uint8_t slot,
                               bool lod_discard,
                               uint8_t out[AGX3_TEX_MAX_LENGTH], uint8_t *len)
 {
-   return agx3_tex_stage_array_typed_lod_g18g(
-      layer, lod, AGX3_TEX_LEVEL_FLOAT, slot, wait_mask, layer_cache,
+   return agx3_tex_stage_array_typed_lod_g18g_at(
+      0, layer, lod, AGX3_TEX_LEVEL_FLOAT, slot, wait_mask, layer_cache,
       layer_discard, lod_cache, lod_discard, out, len);
 }
 
 bool
-agx3_tex_stage_array_typed_lod_g18g(uint16_t layer, uint16_t lod,
-                                    enum agx3_tex_level_kind kind,
-                                    uint8_t slot, uint16_t wait_mask,
-                                    bool layer_cache, bool layer_discard,
-                                    bool lod_cache, bool lod_discard,
-                                    uint8_t out[AGX3_TEX_MAX_LENGTH],
-                                    uint8_t *len)
+agx3_tex_stage_array_typed_lod_g18g_at(uint16_t bank, uint16_t layer,
+                                       uint16_t lod,
+                                       enum agx3_tex_level_kind kind,
+                                       uint8_t slot, uint16_t wait_mask,
+                                       bool layer_cache, bool layer_discard,
+                                       bool lod_cache, bool lod_discard,
+                                       uint8_t out[AGX3_TEX_MAX_LENGTH],
+                                       uint8_t *len)
 {
    if (!out || !len)
       return false;
    memset(out, 0, AGX3_TEX_MAX_LENGTH);
    *len = 0;
-   if (layer >= 128 || (layer & 1) || lod >= 128 || slot < 1 || slot > 8 ||
-       (wait_mask & ~0xffu) || (layer_cache && layer_discard) ||
-       (lod_cache && lod_discard) ||
+   if (bank > 120 || (bank & 7) || layer >= 128 || (layer & 1) || lod >= 128 ||
+       slot < 1 || slot > 8 || (wait_mask & ~0xffu) ||
+       (layer_cache && layer_discard) || (lod_cache && lod_discard) ||
        (kind != AGX3_TEX_LEVEL_FLOAT && kind != AGX3_TEX_LEVEL_INTEGER))
       return false;
 
    const struct agx3_field_kv base[] = {
-      KV(5, AGX3_TEX_G18G_ARRAY_LAYER), KV(9, 5), KV(10, 2), KV(23, 2),
+      KV(5, bank + AGX3_TEX_G18G_ARRAY_LAYER), KV(9, 5), KV(10, 2), KV(23, 2),
       KV(24, 1), KV(37, 2), KV(38, 1), KV(51, 1), KV(52, 2), KV(74, 4),
       KV(76, (unsigned)kind), KV(77, 16), KV(56, 1),
       KV(57, 119),
@@ -1987,6 +2012,20 @@ agx3_tex_stage_array_typed_lod_g18g(uint16_t layer, uint16_t lod,
          ov[n++] = (struct agx3_field_kv)KV(58 + i, 1);
    return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_pack_smpir, 0, base,
                             14, ov, n, out, len);
+}
+
+bool
+agx3_tex_stage_array_typed_lod_g18g(uint16_t layer, uint16_t lod,
+                                    enum agx3_tex_level_kind kind,
+                                    uint8_t slot, uint16_t wait_mask,
+                                    bool layer_cache, bool layer_discard,
+                                    bool lod_cache, bool lod_discard,
+                                    uint8_t out[AGX3_TEX_MAX_LENGTH],
+                                    uint8_t *len)
+{
+   return agx3_tex_stage_array_typed_lod_g18g_at(
+      0, layer, lod, kind, slot, wait_mask, layer_cache, layer_discard,
+      lod_cache, lod_discard, out, len);
 }
 
 /* metal-nt -arch applegpu_g17p (AIR-NT 32023.917) stages a texture2d_array

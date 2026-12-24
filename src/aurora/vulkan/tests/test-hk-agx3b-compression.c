@@ -667,13 +667,19 @@ check_m5_depth(void)
    for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
       VkImageCreateInfo i = image(formats[f], 2976, 1872, 1, ds);
       i.flags = VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
-      for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
+      for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
+         const bool expect =
+            agx_chip_hal300_path((enum agx_chip)chip) &&
+            !(agx_chip_is_agx3d((enum agx_chip)chip) &&
+              formats[f] == VK_FORMAT_D16_UNORM);
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &i) ==
-               agx_chip_hal300_path((enum agx_chip)chip));
+               expect);
+      }
       /* Of the second planes, only the single-sample stencil plane of
-       * D32_SFLOAT_S8_UINT is admitted. */
+       * D32_SFLOAT_S8_UINT is admitted on M5; G18G keeps stencil plain. */
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 1, &i) ==
             (formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
+      CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 1, &i));
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, NULL));
       /* Neither policy admits a depth image as colour, nor colour as depth. */
       CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &i));
@@ -693,24 +699,34 @@ check_m5_depth(void)
       c = i;
       c.mipLevels = 2;
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
-      /* Layered depth compresses on every HAL300/Gen10 part (M5 and G18G). */
+      /* Layered depth compresses on every HAL300/Gen10 part (M5 for all three
+       * formats; G18G for D32_SFLOAT and plane 0 of D32_SFLOAT_S8_UINT). */
       c = i;
       c.arrayLayers = 2;
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17C, 0, &c));
-      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 0, &c));
+      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 0, &c) ==
+            (formats[f] != VK_FORMAT_D16_UNORM));
+      CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 1, &c));
       /* So do cube-compatible depth arrays (vkd3d-proton's square six-layer
-       * placed depth, both planes), but only in a cube's shape. */
+       * placed depth, both planes on M5; depth plane only for D32 on G18G),
+       * but only in a cube's shape. */
       c = image(formats[f], 1024, 1024, 1, ds);
       c.arrayLayers = 6;
       c.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
+         const bool expect_p0 =
+            agx_chip_hal300_path((enum agx_chip)chip) &&
+            !(agx_chip_is_agx3d((enum agx_chip)chip) &&
+              formats[f] == VK_FORMAT_D16_UNORM);
+         const bool expect_p1 =
+            agx_chip_g17_m5((enum agx_chip)chip) &&
+            formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT;
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &c) ==
-               agx_chip_hal300_path((enum agx_chip)chip));
+               expect_p0);
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 1, &c) ==
-               (agx_chip_hal300_path((enum agx_chip)chip) &&
-                formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
+               expect_p1);
       }
       c.arrayLayers = 12;
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
@@ -725,15 +741,22 @@ check_m5_depth(void)
       c = i;
       c.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
-      /* Placed aliases of identical parameters, both planes. */
+      /* Placed aliases of identical parameters, both planes on M5; D32 plane 0
+       * only on G18G. */
       c = i;
       c.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
+         const bool expect_p0 =
+            agx_chip_hal300_path((enum agx_chip)chip) &&
+            !(agx_chip_is_agx3d((enum agx_chip)chip) &&
+              formats[f] == VK_FORMAT_D16_UNORM);
+         const bool expect_p1 =
+            agx_chip_g17_m5((enum agx_chip)chip) &&
+            formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT;
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &c) ==
-               agx_chip_hal300_path((enum agx_chip)chip));
+               expect_p0);
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 1, &c) ==
-               (agx_chip_hal300_path((enum agx_chip)chip) &&
-                formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
+               expect_p1);
       }
       c = i;
       c.extent.width = 15;

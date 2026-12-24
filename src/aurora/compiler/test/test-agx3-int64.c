@@ -439,17 +439,147 @@ check_mul_extended_64bit(void)
    return true;
 }
 
+static bool
+check_widened_imul64_folding(void)
+{
+   static const uint8_t end[] = {0x0e, 0x00, 0x00, 0x00};
+   static const struct {
+      enum agx_isa_encoding encoding;
+      const char *name;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, "AGX3B"},
+      {AGX_ISA_ENCODING_AGX3C, "AGX3C"},
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+      /* Signed widened multiply `imul(i2i64(x), 12)` and `amul(i2i64(x), 12)`
+       * must compile via native imul_2x32_64 in fewer instructions than an
+       * arbitrary 64x64 multiply. */
+      unsigned full_instrs = 0;
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "full 64x64 multiply");
+         b.shader->info.workgroup_size[0] = 1;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *input = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *output = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *x = nir_load_global(&b, 1, 64, input, .align_mul = 8);
+         nir_def *y = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, input, 8),
+                                      .align_mul = 8);
+         nir_store_global(&b, nir_imul(&b, x, y), output, .align_mul = 8);
+         agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {
+            .dev.encoding = targets[t].encoding,
+            .reserved_preamble = 8,
+            .no_preamble = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool ok = agx_compile_shader_nir(b.shader, &key, &part) &&
+                         part.binary && part.info.binary_size > sizeof(end);
+         full_instrs = part.info.stats.instrs;
+         free(part.binary);
+         ralloc_free(b.shader);
+         if (!ok)
+            return false;
+      }
+
+      /* Signed i2i64 * const, unsigned u2u64 * const, signed i2i64 * negative
+       * const, BDA amul(i2i64, 12) (no source imul64), and mixed 64-bit *
+       * u32-const must all compile cleanly and beat the full 64x64 path. */
+      for (unsigned kind = 0; kind < 6; ++kind) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "widened imul64 folding");
+         b.shader->info.workgroup_size[0] = 1;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *input = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *output = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *x32 = nir_load_global(&b, 1, 32, input, .align_mul = 4);
+         nir_def *y32 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, input, 4),
+                                        .align_mul = 4);
+         nir_def *x64 = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, input, 8),
+                                        .align_mul = 8);
+         nir_def *res = NULL;
+         switch (kind) {
+         case 0: /* imul(i2i64(x), 12) */
+            res = nir_imul_imm(&b, nir_i2i64(&b, x32), 12);
+            break;
+         case 1: /* imul(i2i64(x), -12) */
+            res = nir_imul_imm(&b, nir_i2i64(&b, x32), -12);
+            break;
+         case 2: /* imul(u2u64(x), 12) */
+            res = nir_imul_imm(&b, nir_u2u64(&b, x32), 12);
+            break;
+         case 3: /* imul(i2i64(x), i2i64(y)) */
+            res = nir_imul(&b, nir_i2i64(&b, x32), nir_i2i64(&b, y32));
+            break;
+         case 4: /* amul(i2i64(x), 12) BDA address without source imul64 */
+            res = nir_load_global(
+               &b, 1, 64,
+               nir_iadd(&b, input, nir_amul(&b, nir_i2i64(&b, x32),
+                                            nir_imm_int64(&b, 12))),
+               .align_mul = 4);
+            break;
+         case 5: /* mixed 64-bit * u32 const (0x80000000 doesn't fit int32_t) */
+            res = nir_imul_imm(&b, x64, UINT64_C(0x80000001));
+            break;
+         default:
+            UNREACHABLE("invalid kind");
+         }
+         nir_store_global(&b, res, output, .align_mul = 8);
+         agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {
+            .dev.encoding = targets[t].encoding,
+            .reserved_preamble = 8,
+            .no_preamble = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+         const bool valid =
+            compiled && part.binary && part.info.binary_size > sizeof(end) &&
+            part.info.scratch_size == 0 &&
+            !memcmp((uint8_t *)part.binary + part.info.binary_size -
+                       sizeof(end),
+                    end, sizeof(end));
+         const unsigned instrs = part.info.stats.instrs;
+         free(part.binary);
+         ralloc_free(b.shader);
+
+         if (!valid) {
+            fprintf(stderr, "%s failed widened imul64 kind %u\n",
+                    targets[t].name, kind);
+            return false;
+         }
+         /* Single-instruction widened 32x32->64 products (kinds 0..3) must
+          * emit fewer instructions than the general 64x64 multiply. */
+         if (kind <= 3 && instrs >= full_instrs) {
+            fprintf(stderr,
+                    "%s widened imul64 kind %u did not fold (%u >= %u instrs)\n",
+                    targets[t].name, kind, instrs, full_instrs);
+            return false;
+         }
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
    if (!check_host_oracle() || !check_g17p_compile() ||
        !check_g17p_strength_reduced_mul() || !check_g17g_add64() ||
        !check_g17p_widened_mul() || !check_m5_wide_product() ||
-       !check_mul_extended_64bit())
+       !check_mul_extended_64bit() || !check_widened_imul64_folding())
       return 1;
 
    puts("agx3_int64: arithmetic, dynamic shifts and strength-reduced "
-        "multiplies compile for G17P; full-width addition and 32x32->64 "
-        "products compile for M5; 64-bit mul_extended compiles across AGX2/AGX3");
+        "multiplies compile for G17P; full-width addition, 32x32->64 "
+        "products, and widened imul64 folding compile for AGX3; "
+        "64-bit mul_extended compiles across AGX2/AGX3");
    return 0;
 }

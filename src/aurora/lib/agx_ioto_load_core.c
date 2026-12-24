@@ -99,6 +99,7 @@ agx_ioto_load_core_init(struct agx_ioto_load_core *core, enum agx_chip chip,
       return false;
 
    memset(core, 0, sizeof(*core));
+   core->first_copy_offset = SIZE_MAX;
    core->chip = chip;
    core->encoding = encoding;
    core->sink = sink;
@@ -506,6 +507,7 @@ agx_ioto_load_finish_round(struct agx_ioto_load_core *core, bool complete_round,
 
    const size_t old_length = core->sink.length;
    const size_t old_copy_suffix_offset = core->copy_suffix_offset;
+   const size_t old_first_copy_offset = core->first_copy_offset;
    if (core->load_count != 0) {
       memcpy(workspace.loads, core->loads,
              core->load_count * sizeof(workspace.loads[0]));
@@ -562,6 +564,9 @@ agx_ioto_load_finish_round(struct agx_ioto_load_core *core, bool complete_round,
             const uint8_t lane_code = mask & 3;
             if (lane_code == 0)
                continue;
+
+            if (core->first_copy_offset == SIZE_MAX)
+               core->first_copy_offset = core->sink.length;
 
             struct agx_ioto_load_raw_record raw;
             memset(&raw, 0, sizeof(raw));
@@ -636,6 +641,7 @@ agx_ioto_load_finish_round(struct agx_ioto_load_core *core, bool complete_round,
 fail:
    core->sink.length = old_length;
    core->copy_suffix_offset = old_copy_suffix_offset;
+   core->first_copy_offset = old_first_copy_offset;
    return false;
 }
 

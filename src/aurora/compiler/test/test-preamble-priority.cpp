@@ -487,3 +487,69 @@ TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
    EXPECT_GT(main_loads(b.shader, 1), 0u);
    ralloc_free(b.shader);
 }
+
+/* Verify the clone-skipping fast-path in surviving_branches() preserves exact
+ * branch survival semantics for:
+ *  1. Divergent-ALU-limit cold branches (exceeding flatten.limit),
+ *  2. Nested collapsible ifs (nir_opt_collapse_if collapses outer into inner
+ *     so the collapsible pair keeps /8 weight and beats a non-collapsible
+ *     2-level nested branch at /64 weight). */
+TEST_F(PreamblePriority, SurvivingBranchFastPathMatchesExactFlattenSemantics)
+{
+   /* 1. Single-block if with > flatten.limit (64) divergent ALU ops stays cold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "div_alu");
+      nir_def *div = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_push_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 0), 0));
+      nir_def *acc = div;
+      for (unsigned i = 0; i < 260; ++i)
+         acc = nir_fadd(&b, acc, ubo_load(&b, 1, 4096 + 4 * i));
+      nir_pop_if(&b, NULL);
+      consume(&b, nir_if_phi(&b, acc, zero));
+
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, ubo_load(&b, 4, 16 * (i + 1)));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 1), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Collapsible nested if (`if (c1) { if (c2) { ... } }`, /8 after collapse)
+    *    beats non-collapsible 2-level nested if (`if (c1) { store; if (c2) ... }`,
+    *    /64) under saturated AGX3B preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "collapse");
+      nir_def *c1 = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+      nir_def *c2 = nir_ine_imm(&b, ubo_load(&b, 1, 4), 0);
+
+      /* Non-collapsible 2-level branch (store in outer then block): /64 weight. */
+      nir_push_if(&b, c1);
+      consume(&b, nir_imm_int(&b, 1));
+      nir_push_if(&b, c2);
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      /* Collapsible 2-level branch (empty outer then/else): collapses to 1 level (/8). */
+      nir_push_if(&b, c1);
+      nir_push_if(&b, c2);
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, ubo_load(&b, 4, 16 * (i + 1)));
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 1), 0u);
+      ralloc_free(b.shader);
+   }
+}

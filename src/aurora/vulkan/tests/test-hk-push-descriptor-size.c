@@ -311,7 +311,7 @@ check_desc_offset_wraparound(enum agx_chip chip)
    struct hk_descriptor_set_layout *layout =
       create_layout(dev, bindings, ARRAY_SIZE(bindings));
    const uint32_t stride = layout->binding[0].stride;
-   assert(stride == sizeof(struct hk_buffer_address));
+   assert(stride == sizeof(struct hk_storage_buffer_address));
    assert((UINT64_C(1) << 32) % stride == 0);
 
    struct hk_buffer buf0 = {0}, buf_oob = {0};
@@ -340,7 +340,7 @@ check_desc_offset_wraparound(enum agx_chip chip)
       .pBufferInfo = &info0,
    };
    assert(hk_push_descriptor_set_update(&push->set, layout, 1, &w0));
-   uint8_t saved[sizeof(struct hk_buffer_address)];
+   uint8_t saved[sizeof(struct hk_storage_buffer_address)];
    memcpy(saved, push->set.data + layout->binding[0].offset, sizeof(saved));
 
    /* An element index whose 32-bit product with stride wraps to 0 must be
@@ -393,6 +393,8 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
    simple_mtx_init(&dev->dev.vma_lock, mtx_plain);
    simple_mtx_init(&dev->dev.usc_vma_lock, mtx_plain);
    list_inithead(&dev->dev.bo_cache.lru);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->dev.bo_cache.buckets); ++i)
+      list_inithead(&dev->dev.bo_cache.buckets[i]);
    dev->dev.ops.bo_alloc = mock_bo_alloc_fail;
    vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    dev->vk.physical = &pdev->vk;
@@ -403,7 +405,7 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
     * allocation and return VK_ERROR_OUT_OF_DEVICE_MEMORY rather than
     * succeeding with bo_size == 0. */
    const uint32_t ssbo_wrap_count =
-      (uint32_t)((UINT64_C(1) << 32) / sizeof(struct hk_buffer_address));
+      (uint32_t)((UINT64_C(1) << 32) / sizeof(struct hk_storage_buffer_address));
    const VkDescriptorPoolSize pool_size_wrap = {
       .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
       .descriptorCount = ssbo_wrap_count,
@@ -450,6 +452,118 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
 #else
    assert(mock_bo_alloc_calls == 0);
 #endif
+
+   /* 2b. Per-type descriptor pool sizing avoids inflating small-descriptor slots
+    * to the pool-wide max_align while still covering worst-case alternating
+    * inter-binding alignment padding. */
+   {
+      const VkDescriptorPoolSize mixed_sizes[] = {
+         { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 10000 },
+         { .type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+           .descriptorCount = 10000 },
+         { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 16 },
+      };
+      const VkDescriptorPoolCreateInfo mixed_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 64,
+         .poolSizeCount = ARRAY_SIZE(mixed_sizes),
+         .pPoolSizes = mixed_sizes,
+      };
+      mock_bo_alloc_calls = 0;
+      mock_bo_alloc_last_size = 0;
+      assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &mixed_ci,
+                                     NULL, &pool) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(mock_bo_alloc_calls >= 1);
+      /* Old global max_align (32 B on AGX3, 16 B on AGX2) bloated 10k UBO +
+       * 10k AS to >= 640 KiB on AGX3; per-type sizing stays near ~320 KiB
+       * (UBO 160 KB + AS 80 KB + SI 1.5 KB + worst-case padding + sets). */
+      const uint64_t agx3_old_size =
+         (uint64_t)32 * 10000 + (uint64_t)32 * 10000 + (uint64_t)96 * 16 +
+         (uint64_t)HK_MIN_UBO_ALIGNMENT * 64;
+      if (agx_chip_agx3_path(chip))
+         assert(mock_bo_alloc_last_size < agx3_old_size * 2 / 3);
+
+      /* Inline uniform block pool with 64 KiB of inline bytes across 8 bindings
+       * must NOT multiply every byte by HK_MIN_UBO_ALIGNMENT (64x = 4 MiB). */
+      const VkDescriptorPoolInlineUniformBlockCreateInfo iub_ci = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO,
+         .maxInlineUniformBlockBindings = 8,
+      };
+      const VkDescriptorPoolSize iub_sizes[] = {
+         { .type = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+           .descriptorCount = 65536 },
+         { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1024 },
+      };
+      const VkDescriptorPoolCreateInfo iub_pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .pNext = &iub_ci,
+         .maxSets = 8,
+         .poolSizeCount = ARRAY_SIZE(iub_sizes),
+         .pPoolSizes = iub_sizes,
+      };
+      mock_bo_alloc_calls = 0;
+      mock_bo_alloc_last_size = 0;
+      assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &iub_pool_ci,
+                                     NULL, &pool) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(mock_bo_alloc_calls >= 1);
+      assert(mock_bo_alloc_last_size <= 128 * 1024);
+
+      /* Adversarial alternating layout: 64 AS (8 B) interleaved with 64
+       * STORAGE_IMAGE (96 B / 32 B align on AGX3) must fit inside the computed
+       * pool BO size with zero underallocation. */
+      VkDescriptorSetLayoutBinding alt_bindings[128];
+      for (unsigned b = 0; b < 64; ++b) {
+         alt_bindings[2 * b] = (VkDescriptorSetLayoutBinding){
+            .binding = 2 * b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         };
+         alt_bindings[2 * b + 1] = (VkDescriptorSetLayoutBinding){
+            .binding = 2 * b + 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         };
+      }
+      const VkDescriptorSetLayoutCreateInfo alt_layout_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(alt_bindings),
+         .pBindings = alt_bindings,
+      };
+      VkDescriptorSetLayout alt_layout_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev),
+                                          &alt_layout_ci, NULL,
+                                          &alt_layout_h) == VK_SUCCESS);
+      struct hk_descriptor_set_layout *alt_layout =
+         hk_descriptor_set_layout_from_handle(alt_layout_h);
+      const uint64_t actual_set_size =
+         align64(alt_layout->non_variable_descriptor_buffer_size,
+                 HK_MIN_UBO_ALIGNMENT);
+
+      const VkDescriptorPoolSize alt_pool_sizes[] = {
+         { .type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+           .descriptorCount = 64 },
+         { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 64 },
+      };
+      const VkDescriptorPoolCreateInfo alt_pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = ARRAY_SIZE(alt_pool_sizes),
+         .pPoolSizes = alt_pool_sizes,
+      };
+      mock_bo_alloc_calls = 0;
+      mock_bo_alloc_last_size = 0;
+      assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &alt_pool_ci,
+                                     NULL, &pool) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(mock_bo_alloc_calls >= 1);
+      assert(mock_bo_alloc_last_size >= actual_set_size);
+      vk_descriptor_set_layout_unref(&dev->vk, &alt_layout->vk);
+   }
 
    /* 3. Variable-count descriptor set allocation where stride * (count + 1)
     * wraps 32 bits to 0 (both count == UINT32_MAX and count == 2^28 - 1) must
@@ -1006,8 +1120,8 @@ check_storage_backing_cross_binding_invalidation(enum agx_chip chip)
    struct hk_descriptor_set_layout *layout =
       hk_descriptor_set_layout_from_handle(layout_h);
    assert(layout->binding[0].offset == 0);
-   assert(layout->binding[0].stride == sizeof(struct hk_buffer_address));
-   assert(layout->binding[1].offset == sizeof(struct hk_buffer_address));
+   assert(layout->binding[0].stride == sizeof(struct hk_storage_buffer_address));
+   assert(layout->binding[1].offset == sizeof(struct hk_storage_buffer_address));
 
    uint8_t set_mem[64] = {0};
    struct hk_descriptor_set set = {0};

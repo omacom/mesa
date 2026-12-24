@@ -11,6 +11,12 @@
 
 #include "util/u_dynarray.h"
 
+/* Progressive slab sizing: start at 32 KiB and double up to 256 KiB
+ * (32 -> 64 -> 128 -> 256 KiB) so small per-device pools like agx_bg_eot do
+ * not immediately burn 256 KiB when they only consume 8-32 KiB. */
+#define AGX_POOL_INITIAL_SLAB_SIZE (32u * 1024u)
+#define AGX_POOL_MAX_SLAB_SIZE     (256u * 1024u)
+
 /* Represents a pool of memory that can only grow, used to allocate objects
  * with the same lifetime as the pool itself. In OpenGL, a pool is owned by the
  * batch for transient structures. In Vulkan, it may be owned by e.g. the
@@ -28,6 +34,9 @@ struct agx_pool {
 
    /* Within the topmost transient BO, how much has been used? */
    size_t transient_offset;
+
+   /* Size of the next regular slab to allocate (32 -> 64 -> 128 -> 256 KiB) */
+   size_t next_slab_size;
 
    /* BO flags to use in the pool */
    unsigned create_flags;

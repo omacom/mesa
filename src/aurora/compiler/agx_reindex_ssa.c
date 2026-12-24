@@ -11,7 +11,15 @@
 void
 agx_reindex_ssa(agx_context *ctx)
 {
-   unsigned *remap = calloc(ctx->alloc, sizeof(*remap));
+   if (!ctx->alloc)
+      return;
+
+   unsigned stack_remap[2048];
+   unsigned *remap = ctx->alloc <= ARRAY_SIZE(stack_remap)
+                        ? stack_remap
+                        : calloc(ctx->alloc, sizeof(*remap));
+   if (remap == stack_remap)
+      memset(stack_remap, 0, ctx->alloc * sizeof(*remap));
 
    ctx->alloc = 0;
 
@@ -29,5 +37,6 @@ agx_reindex_ssa(agx_context *ctx)
       }
    }
 
-   free(remap);
+   if (remap != stack_remap)
+      free(remap);
 }

@@ -95,4 +95,8 @@ struct hk_mesh_info {
     *   ((grid_record ? AGX_M5_TASK_RECORD_PAYLOAD_BYTES : 0) +
     *    task_payload_size), passed to agx_vdm_m5_mesh_set_task_payload(). */
    uint32_t payload_size_B;
+
+   /* Per-workgroup global staging stride in bytes for HK_MESH_VARIANT_SW when
+    * outputs + API shared memory exceed 32 KiB threadgroup memory, else 0. */
+   uint32_t sw_staging_stride_B;
 };

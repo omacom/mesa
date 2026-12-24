@@ -73,6 +73,12 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    return (uint8_t *)current + AGX_CDM_STREAM_LINK_LENGTH;
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+}
+
 /* The streams here record no sparse sites (hk_cs::sparse_sites stays zero),
  * so the merge never moves any. */
 void
@@ -105,6 +111,24 @@ put(struct hk_cs *cs, uint32_t word)
 {
    *(uint32_t *)cs->current = word;
    cs->current = (uint8_t *)cs->current + 4;
+}
+
+static bool stub_alias_scope;
+static unsigned alias_site_notes;
+
+bool
+hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   return stub_alias_scope;
+}
+
+void
+hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   alias_site_notes++;
 }
 
 /* As hk_cdm_flush(): strengthen a trailing barrier in place, else append. */
@@ -147,10 +171,33 @@ stage_of(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cmd->gs_batch.stages[i] == cs)
          return i;
    }
+   for (unsigned i = 0; i < HK_MESH_CONS_STAGES; ++i) {
+      if (cmd->mesh_cons_batch.stages[i] == cs)
+         return i;
+   }
    abort();
 }
 
 static unsigned m5_dispatches;
+static unsigned g18_dispatches;
+
+static void
+launch_g18(struct hk_cs *cs, unsigned draw, unsigned stage)
+{
+   assert(!cs->stream_linked && !cs->g18_dispatch_sealed);
+   assert(cs->stats.cmds + 1 < HK_G18_BATCH_LAUNCHES);
+   put(cs, LAUNCH | draw << 4 | stage);
+   put(cs, STRONG);
+   cs->strong_flush_end = cs->current;
+   cs->memory_flush_end = stub_alias_scope ? cs->current : NULL;
+   cs->weak_barrier_end = NULL;
+   cs->app_dispatch_end = cs->current;
+   cs->g18_compute_resources.version = 2;
+   cs->g18_compute_resources.flags = 1u;
+   cs->g18_compute_resources.registers_16 =
+      MAX2(cs->g18_compute_resources.registers_16, 16u + stage);
+   cs->stats.cmds++;
+}
 
 /* The VS and TCS/GS launches. */
 void
@@ -177,8 +224,25 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+void
+hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        struct hk_shader *s, struct agx_grid grid,
+                        struct agx_workgroup local_size)
+{
+   (void)s;
+   (void)local_size;
+   assert(!agx_is_indirect(grid));
+   if (grid.count[0]) {
+      g18_dispatches++;
+      launch_g18(cs, cur_draw, stage_of(cmd, cs));
+   }
+}
+
 static uint32_t last_precomp_threads;
 static enum libagx_program last_precomp_idx;
+static unsigned precomp_log_count;
+static enum libagx_program precomp_log_idx[8];
+static uint32_t precomp_log_threads[8];
 
 /* The precompiled kernels, through the pre-graphics getter as the driver's
  * hk_dispatch_precomp_g17p(); a batched launch asks for no flush. */
@@ -194,9 +258,17 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       return;
    last_precomp_idx = idx;
    last_precomp_threads = grid.count[0];
+   if (precomp_log_count < ARRAY_SIZE(precomp_log_idx)) {
+      precomp_log_idx[precomp_log_count] = idx;
+      precomp_log_threads[precomp_log_count] = grid.count[0];
+      precomp_log_count++;
+   }
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   launch(cs, cur_draw, stage_of(cmd, cs));
+   if (agx_chip_is_agx3d(hk_cmd_buffer_device(cmd)->dev.chip))
+      launch_g18(cs, cur_draw, stage_of(cmd, cs));
+   else
+      launch(cs, cur_draw, stage_of(cmd, cs));
 }
 
 static uint8_t test_pool_buf[65536];
@@ -282,11 +354,18 @@ count(const uint32_t *r, unsigned n, uint32_t kind)
 }
 
 /* Whether r is `draws` launches of each stage not in `skip`, stage by stage
- * in draw order, with only a flush after each stage. */
+ * in draw order, with weak ordering barriers between internal stages when
+ * `weak_inter_stage` is true and a strong cache flush after the final stage
+ * (or every stage when `weak_inter_stage` is false). */
 static bool
-stage_major(const uint32_t *r, unsigned n, unsigned first, unsigned draws,
-            unsigned skip)
+stage_major_ex(const uint32_t *r, unsigned n, unsigned first, unsigned draws,
+               unsigned skip, bool weak_inter_stage)
 {
+   int last_stage = -1;
+   for (unsigned stage = 0; stage < HK_TESS_STAGES; ++stage) {
+      if (!(skip & BITFIELD_BIT(stage)))
+         last_stage = (int)stage;
+   }
    unsigned i = 0;
    for (unsigned stage = 0; stage < HK_TESS_STAGES; ++stage) {
       if (skip & BITFIELD_BIT(stage))
@@ -295,10 +374,19 @@ stage_major(const uint32_t *r, unsigned n, unsigned first, unsigned draws,
          if (i >= n || r[i++] != (LAUNCH | d << 4 | stage))
             return false;
       }
-      if (i >= n || r[i++] != STRONG)
+      const uint32_t want =
+         (weak_inter_stage && (int)stage < last_stage) ? WEAK : STRONG;
+      if (i >= n || r[i++] != want)
          return false;
    }
    return i == n;
+}
+
+static bool
+stage_major(const uint32_t *r, unsigned n, unsigned first, unsigned draws,
+            unsigned skip)
+{
+   return stage_major_ex(r, n, first, draws, skip, true);
 }
 
 static struct hk_cmd_buffer *
@@ -338,10 +426,13 @@ main(void)
    void *roots[HK_TESS_STAGES];
    for (unsigned i = 0; i < HK_TESS_STAGES; ++i)
       roots[i] = cmd->tess_batch.stages[i]->start;
+   alias_site_notes = 0;
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
    T("3 draws: stage-major", stage_major(r, n, 0, 3, 0));
-   T("3 draws: 5 barriers", count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
+   T("3 draws: 4 weak + 1 final strong barrier",
+     count(r, n, STRONG) == 1 && count(r, n, WEAK) == 4 &&
+     alias_site_notes == 4);
    T("3 draws: stats", pre->stats.cmds == 15 && cmd->tess_batch.draws == 0);
    bool kept = true;
    for (unsigned i = 0; i < HK_TESS_STAGES; ++i) {
@@ -361,22 +452,47 @@ main(void)
    T("alternating: roots reused", nchunks - chunks_before <= 2 &&
                                      cmd->tess_batch.stages[0]->start == roots[0]);
 
-   /* 4096 draws: stages that no longer fit the pre-graphics root go to a
-    * new chunk of it, still copied. */
+   /* The same where each stream lies behind a flush: a root that is taken
+    * again starts at its chunk and not behind the last flush. */
+   cmd = new_cmd();
+   hk_cmd_buffer_device(cmd)->cdm_host_write_flush = OTHER;
+   open_pre_gfx(cmd);
+   bool behind = true;
+   for (unsigned d = 0; d < 3; ++d) {
+      record_draw(cmd, d, 0);
+      other_work(cmd);
+      for (unsigned i = 0; i < HK_TESS_STAGES; ++i) {
+         const struct hk_cs *stage = cmd->tess_batch.stages[i];
+         behind &= stage->host_write_flush && !stage->stats.cmds &&
+                   stage->start == (uint8_t *)stage->chunk.cpu +
+                                      HK_HOST_WRITE_FLUSH_SIZE &&
+                   stage->addr == stage->chunk.gpu + HK_HOST_WRITE_FLUSH_SIZE;
+         if (!d)
+            roots[i] = stage->start;
+         behind &= stage->start == roots[i];
+      }
+   }
+   T("roots behind a flush stay where they are", behind);
+
+   /* 1024 draws: each stage fits its 16 KiB side root unlinked, while all
+    * five together outgrow the 16 KiB pre-graphics root so it links to a new
+    * chunk and still copies the side streams. */
    cmd = new_cmd();
    pre = open_pre_gfx(cmd);
-   for (unsigned d = 0; d < 4096; ++d)
+   for (unsigned d = 0; d < 1024; ++d)
       record_draw(cmd, d, 0);
    for (unsigned i = 0; i < HK_TESS_STAGES; ++i)
       roots[i] = cmd->tess_batch.stages[i]->start;
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
-   T("4096 draws: stage-major", stage_major(r, n, 0, 4096, 0));
-   T("4096 draws: 5 barriers", count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
-   T("4096 draws: linked", pre->stream_linked);
-   T("4096 draws: links follow barriers", link_ok);
-   T("4096 draws: copied into the linked stream",
-     cmd->tess_batch.stages[0]->start == roots[0] &&
+   T("1024 draws: stage-major", stage_major(r, n, 0, 1024, 0));
+   T("1024 draws: 4 weak + 1 strong barrier",
+     count(r, n, STRONG) == 1 && count(r, n, WEAK) == 4);
+   T("1024 draws: linked", pre->stream_linked);
+   T("1024 draws: links follow barriers", link_ok);
+   T("1024 draws: copied into the linked stream",
+     cmd->tess_batch.stages[0] && cmd->tess_batch.stages[4] &&
+        cmd->tess_batch.stages[0]->start == roots[0] &&
         cmd->tess_batch.stages[4]->start == roots[4]);
 
    /* 16384 draws: side streams of more than one chunk are linked to instead
@@ -388,17 +504,23 @@ main(void)
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
    T("16384 draws: links follow barriers", link_ok);
-   /* A side stream's own chunk links keep the weak barrier before them. */
+   /* A side stream's own chunk links keep an intra-stage weak barrier before
+    * them (between two launches of the same stage). */
    unsigned weak = 0, m = 0;
    for (unsigned i = 0; i < n; ++i) {
-      if ((r[i] & KIND) == WEAK)
+      const bool intra_stage_weak =
+         (r[i] & KIND) == WEAK && i > 0 && i + 1 < n &&
+         (r[i - 1] & KIND) == LAUNCH && (r[i + 1] & KIND) == LAUNCH &&
+         (r[i - 1] & 0xf) == (r[i + 1] & 0xf);
+      if (intra_stage_weak)
          weak++;
       else
          r[m++] = r[i];
    }
-   T("16384 draws: stage-major, weak barriers only at chunk links",
+   T("16384 draws: stage-major, weak barriers only at chunk links & stage boundaries",
      stage_major(r, m, 0, 16384, 0) && weak && weak < 5 * 4);
-   T("16384 draws: 5 flushes", count(r, m, STRONG) == 5);
+   T("16384 draws: 1 final flush + 4 inter-stage weak",
+     count(r, m, STRONG) == 1 && count(r, m, WEAK) == 4);
    T("16384 draws: linked side streams handed over",
      !cmd->tess_batch.stages[0] && !cmd->tess_batch.stages[4]);
 
@@ -428,9 +550,9 @@ main(void)
               AGX_CDM_STREAM_LINK_LENGTH + HK_CS_SPACE_PADDING;
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
-   T("exact fit: flush before the link",
-     stage_major(r, n, 0, 3, 0) && count(r, n, WEAK) == 0 && link_ok &&
-        pre->stream_linked);
+   T("exact fit: barrier before the link",
+     stage_major(r, n, 0, 3, 0) && count(r, n, STRONG) == 1 &&
+        count(r, n, WEAK) == 4 && link_ok && pre->stream_linked);
 
    /* A patch site at a stage's tail (hk_cdm_note_alias_site()) stays: the
     * next draw's launch goes after it. */
@@ -443,7 +565,8 @@ main(void)
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
    T("patch site: kept", n > 2 && r[0] == (LAUNCH | HK_TESS_STAGE_VS) &&
-                            r[1] == WEAK && count(r, n, WEAK) == 1);
+                            r[1] == WEAK && count(r, n, WEAK) == 5 &&
+                            count(r, n, STRONG) == 1);
 
    /* Other pre-graphics work splits the batch: it follows the tessellation
     * of the draws before it and precedes that of the draws after it. */
@@ -486,7 +609,8 @@ main(void)
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
    T("empty stage: no barrier for it",
-     stage_major(r, n, 0, 4, skip) && count(r, n, STRONG) == 4);
+     stage_major(r, n, 0, 4, skip) && count(r, n, STRONG) == 1 &&
+        count(r, n, WEAK) == 3);
 
    /* A launch that a stage then skips (an empty grid after its tail was
     * dropped) still gets a barrier after it. */
@@ -497,9 +621,9 @@ main(void)
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
    const uint32_t skipped[] = {
-      LAUNCH | HK_TESS_STAGE_VS, STRONG, LAUNCH | HK_TESS_STAGE_TCS, STRONG,
-      LAUNCH | HK_TESS_STAGE_COUNT, STRONG, LAUNCH | HK_TESS_STAGE_PREFIX_SUM,
-      LAUNCH | 1 << 4 | HK_TESS_STAGE_PREFIX_SUM, STRONG,
+      LAUNCH | HK_TESS_STAGE_VS, WEAK, LAUNCH | HK_TESS_STAGE_TCS, WEAK,
+      LAUNCH | HK_TESS_STAGE_COUNT, WEAK, LAUNCH | HK_TESS_STAGE_PREFIX_SUM,
+      LAUNCH | 1 << 4 | HK_TESS_STAGE_PREFIX_SUM, WEAK,
       LAUNCH | HK_TESS_STAGE_TESSELLATE, STRONG,
    };
    T("skipped last launch: flushed",
@@ -519,7 +643,7 @@ main(void)
    n = decode(pre, r, MAX_RECORDS, &link_ok);
    T("skipped launch, then a link: link after a barrier",
      link_ok && n > 3 && r[0] == (LAUNCH | HK_TESS_STAGE_VS) && r[1] == WEAK &&
-        r[2] == (LAUNCH | 2 << 4 | HK_TESS_STAGE_VS) && r[3] == STRONG);
+        r[2] == (LAUNCH | 2 << 4 | HK_TESS_STAGE_VS) && r[3] == WEAK);
 
    /* Nothing pending: no records. */
    hk_tess_batch_flush(cmd);
@@ -530,8 +654,8 @@ main(void)
    hk_tess_batch_reset(cmd);
    T("reset", cmd->tess_batch.draws == 0 && !cmd->tess_batch.stages[0]);
 
-   /* M5 HAL300 path routes VS/TCS through hk_dispatch_m5_native() and produces
-    * the same stage-major batched stream with five strong flushes. */
+   /* M5 HAL300 path routes VS/TCS through hk_dispatch_m5_native() and uses
+    * weak inter-stage barriers + 1 final strong flush on single-die M5. */
    struct hk_cmd_buffer *m5_cmd = new_cmd();
    hk_cmd_buffer_device(m5_cmd)->dev.chip = AGX_CHIP_G17S;
    struct hk_cs *m5_pre = open_pre_gfx(m5_cmd);
@@ -542,9 +666,72 @@ main(void)
    n = decode(m5_pre, r, MAX_RECORDS, &link_ok);
    T("M5 3 draws: routes VS/TCS via hk_dispatch_m5_native", m5_dispatches == 6);
    T("M5 3 draws: stage-major", stage_major(r, n, 0, 3, 0));
-   T("M5 3 draws: 5 barriers", count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
+   T("M5 3 draws: 4 weak + 1 strong barrier",
+     count(r, n, STRONG) == 1 && count(r, n, WEAK) == 4);
    T("M5 3 draws: stats", m5_pre->stats.cmds == 15 && m5_cmd->tess_batch.draws == 0);
    hk_tess_batch_reset(m5_cmd);
+
+   /* Conservative fallbacks keep 5 strong flushes:
+    * 1) FULLCDMBARRIER perftest override
+    * 2) alias_scope active
+    * 3) VS/TCS shader writes storage images
+    * 4) dual-die chip without agx_chip_cdm_pure_ssbo_weak() (G17D) */
+   {
+      struct hk_cmd_buffer *fb_cmd = new_cmd();
+      hk_cmd_buffer_device(fb_cmd)->perftest |= HK_PERF_FULLCDMBARRIER;
+      struct hk_cs *fb_pre = open_pre_gfx(fb_cmd);
+      record_draw(fb_cmd, 0, 0);
+      hk_tess_batch_flush(fb_cmd);
+      n = decode(fb_pre, r, MAX_RECORDS, &link_ok);
+      T("FULLCDMBARRIER keeps 5 strong flushes",
+        stage_major_ex(r, n, 0, 1, 0, false) && count(r, n, STRONG) == 5 &&
+           count(r, n, WEAK) == 0);
+      hk_tess_batch_reset(fb_cmd);
+   }
+   {
+      struct hk_cmd_buffer *fb_cmd = new_cmd();
+      struct hk_cs *fb_pre = open_pre_gfx(fb_cmd);
+      stub_alias_scope = true;
+      record_draw(fb_cmd, 0, 0);
+      hk_tess_batch_flush(fb_cmd);
+      stub_alias_scope = false;
+      n = decode(fb_pre, r, MAX_RECORDS, &link_ok);
+      T("alias_scope keeps 5 strong flushes",
+        stage_major_ex(r, n, 0, 1, 0, false) && count(r, n, STRONG) == 5 &&
+           count(r, n, WEAK) == 0);
+      hk_tess_batch_reset(fb_cmd);
+   }
+   {
+      struct hk_cmd_buffer *fb_cmd = new_cmd();
+      struct hk_cs *fb_pre = open_pre_gfx(fb_cmd);
+      static struct hk_shader vs_img, tcs_plain;
+      vs_img.b.info.stats.instrs = tcs_plain.b.info.stats.instrs = 2;
+      vs_img.info.writes_images = true;
+      tcs_plain.info.tess.tcs_output_patch_size = 3;
+      cur_draw = 0;
+      hk_launch_tess_batched(fb_cmd, &vs_img, &tcs_plain, agx_1d(3), agx_1d(3),
+                             agx_1d(1),
+                             (struct hk_tess_info){.mode = TESS_PRIMITIVE_TRIANGLES},
+                             0);
+      hk_tess_batch_flush(fb_cmd);
+      n = decode(fb_pre, r, MAX_RECORDS, &link_ok);
+      T("writes_images VS keeps 5 strong flushes",
+        stage_major_ex(r, n, 0, 1, 0, false) && count(r, n, STRONG) == 5 &&
+           count(r, n, WEAK) == 0);
+      hk_tess_batch_reset(fb_cmd);
+   }
+   {
+      struct hk_cmd_buffer *fb_cmd = new_cmd();
+      hk_cmd_buffer_device(fb_cmd)->dev.chip = AGX_CHIP_G17D;
+      struct hk_cs *fb_pre = open_pre_gfx(fb_cmd);
+      record_draw(fb_cmd, 0, 0);
+      hk_tess_batch_flush(fb_cmd);
+      n = decode(fb_pre, r, MAX_RECORDS, &link_ok);
+      T("dual-die G17D keeps 5 strong flushes",
+        stage_major_ex(r, n, 0, 1, 0, false) && count(r, n, STRONG) == 5 &&
+           count(r, n, WEAK) == 0);
+      hk_tess_batch_reset(fb_cmd);
+   }
 
    /* Which draws may join a batch. */
    struct agx_draw direct = {.b = agx_3d(3, 1, 1)};
@@ -572,9 +759,14 @@ main(void)
    T("batchable: not with queries counting",
      !hk_tess_batchable(AGX_CHIP_G17P, direct, false, true) &&
      !hk_tess_batchable(AGX_CHIP_G17S, direct, false, true));
-   T("batchable: not on AGX2 or AGX3D",
-     !hk_tess_batchable(AGX_CHIP_G13G, direct, false, false) &&
-     !hk_tess_batchable(AGX_CHIP_G18G, direct, false, false));
+   T("batchable: direct (G18G)",
+     hk_tess_batchable(AGX_CHIP_G18G, direct, false, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, indirect, false, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, direct_restart, false, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, direct, true, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, direct, false, true));
+   T("batchable: not on AGX2",
+     !hk_tess_batchable(AGX_CHIP_G13G, direct, false, false));
 
    /* Batched indirect GS draws on G17P: 1 batched setup launch (3 threads) ->
     * 1 strong flush -> 3 low-scratch indirect-local SW VS overlapped ->
@@ -620,13 +812,19 @@ main(void)
            last_precomp_idx == LIBAGX_GS_SETUP_INDIRECT_BATCH &&
            last_precomp_threads == 3);
       T("gs batchable predicates",
-        hk_gs_batchable(AGX_CHIP_G17P, false, false, false) &&
-           hk_gs_batchable(AGX_CHIP_G17S, false, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G17P, true, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G17P, false, true, false) &&
-           !hk_gs_batchable(AGX_CHIP_G17P, false, false, true) &&
-           !hk_gs_batchable(AGX_CHIP_G13G, false, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G18G, false, false, false));
+        hk_gs_batchable(AGX_CHIP_G17P, false, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17P, true, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17S, false, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17S, true, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G18G, false, false, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, true, false, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, true, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, false, true, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, false, false, true) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, true, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, false, true, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, false, false, true) &&
+           !hk_gs_batchable(AGX_CHIP_G13G, false, false, false, false));
 
       /* Direct GS draws overlap without separating weak barriers and skip the
        * empty SETUP stage. */
@@ -696,7 +894,382 @@ main(void)
            last_precomp_threads == 1);
       hk_tess_batch_reset(gs_mix);
 
+      /* Direct G17P GS draws must apply the same scratch, SpecTPR scratch,
+       * ray-traversal, and FULLCDMBARRIER overlap guards as indirect/G18G. */
+      const uint32_t exp_dir_guarded[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+      };
+      {
+         struct hk_cmd_buffer *gs_dir_spill = new_cmd();
+         struct hk_cs *pre = open_pre_gfx(gs_dir_spill);
+         cur_draw = 0;
+         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs_spill, &gs_main_spill,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(gs_dir_spill);
+         n = decode(pre, r, MAX_RECORDS, &link_ok);
+         T("gs batch: direct high-scratch draw keeps weak barrier on G17P",
+           link_ok && n == ARRAY_SIZE(exp_dir_guarded) &&
+              memcmp(r, exp_dir_guarded, sizeof(exp_dir_guarded)) == 0);
+         hk_tess_batch_reset(gs_dir_spill);
+      }
+      {
+         static struct hk_shader gs_vs_spec, gs_main_spec;
+         gs_vs_spec.b.info.stats.instrs = gs_main_spec.b.info.stats.instrs = 2;
+         gs_vs_spec.b.info.agx3_spectpr_scratch_size =
+            HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+         gs_main_spec.b.info.agx3_spectpr_scratch_size =
+            HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+         struct hk_cmd_buffer *gs_dir_spec = new_cmd();
+         struct hk_cs *pre = open_pre_gfx(gs_dir_spec);
+         cur_draw = 0;
+         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs_spec, &gs_main_spec,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(gs_dir_spec);
+         n = decode(pre, r, MAX_RECORDS, &link_ok);
+         T("gs batch: shader agx3_spectpr_scratch_size keeps weak barrier on G17P",
+           link_ok && n == ARRAY_SIZE(exp_dir_guarded) &&
+              memcmp(r, exp_dir_guarded, sizeof(exp_dir_guarded)) == 0);
+         hk_tess_batch_reset(gs_dir_spec);
+
+         struct hk_cmd_buffer *g18_dir_spec = new_cmd();
+         hk_cmd_buffer_device(g18_dir_spec)->dev.chip = AGX_CHIP_G18G;
+         struct hk_cs *g18_pre = open_pre_gfx(g18_dir_spec);
+         cur_draw = 0;
+         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs_spec, &gs_main_spec,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(g18_dir_spec);
+         n = decode(g18_pre, r, MAX_RECORDS, &link_ok);
+         const uint32_t exp_g18_spec[] = {
+            LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+            STRONG,
+            LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+            STRONG,
+            LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+            STRONG,
+            LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+            STRONG,
+         };
+         T("gs batch: shader agx3_spectpr_scratch_size keeps strong barrier on G18G",
+           link_ok && n == ARRAY_SIZE(exp_g18_spec) &&
+              memcmp(r, exp_g18_spec, sizeof(exp_g18_spec)) == 0);
+         hk_tess_batch_reset(g18_dir_spec);
+      }
+      {
+         static struct hk_shader gs_vs_rq, gs_main_rq;
+         gs_vs_rq.b.info.stats.instrs = gs_main_rq.b.info.stats.instrs = 2;
+         gs_vs_rq.b.info.uses_ray_traversal = true;
+         gs_main_rq.b.info.uses_ray_traversal = true;
+         struct hk_cmd_buffer *gs_dir_rq = new_cmd();
+         struct hk_cs *pre = open_pre_gfx(gs_dir_rq);
+         cur_draw = 0;
+         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs_rq, &gs_main_rq,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(gs_dir_rq);
+         n = decode(pre, r, MAX_RECORDS, &link_ok);
+         T("gs batch: direct ray-traversal draw keeps weak barrier on G17P",
+           link_ok && n == ARRAY_SIZE(exp_dir_guarded) &&
+              memcmp(r, exp_dir_guarded, sizeof(exp_dir_guarded)) == 0);
+         hk_tess_batch_reset(gs_dir_rq);
+      }
+      {
+         struct hk_cmd_buffer *fb2_cmd = new_cmd();
+         hk_cmd_buffer_device(fb2_cmd)->perftest |= HK_PERF_FULLCDMBARRIER;
+         struct hk_cs *fb2_pre = open_pre_gfx(fb2_cmd);
+         record_draw(fb2_cmd, 0, 0);
+         record_draw(fb2_cmd, 1, 0);
+         hk_tess_batch_flush(fb2_cmd);
+         n = decode(fb2_pre, r, MAX_RECORDS, &link_ok);
+         T("FULLCDMBARRIER 2 draws on G17P keeps intra-stage weak + 5 strong flushes",
+           link_ok && n == 20 && count(r, n, WEAK) == 5 &&
+              count(r, n, STRONG) == 5);
+         hk_tess_batch_reset(fb2_cmd);
+      }
+
       hk_tess_batch_reset(gs_cmd);
+
+      /* Conservative-mesh batching: 3 draws emit 1 batched prep (3 threads) ->
+       * 1 strong flush -> 3 overlapping SW mesh launches -> 1 strong flush ->
+       * 1 batched finish (3 threads) -> 1 strong flush -> 3 overlapping GS
+       * launches -> 1 strong flush. */
+      static struct hk_shader mc_mesh, mc_gs;
+      mc_mesh.b.info.stats.instrs = mc_gs.b.info.stats.instrs = 2;
+      const struct libagx_mesh_conservative_prep_job pj = {
+         .params = 0x1000, .vp = 0x2000, .out_dispatch = 0x3000,
+         .heap = 0x4000, .info = 0x5000,
+      };
+      const struct libagx_mesh_conservative_finish_job fj = {
+         .draw_cmd = 0x6000, .vp = 0x2000, .p = 0x7000,
+         .heap = 0x4000, .max_indices = 3, .shape_u32 = 0, .prim_u32 = 4,
+      };
+      struct hk_cmd_buffer *mc_cmd = new_cmd();
+      struct hk_cs *mc_pre = open_pre_gfx(mc_cmd);
+      for (unsigned d = 0; d < 3; ++d) {
+         cur_draw = d;
+         hk_launch_mesh_cons_batched(mc_cmd, &pj, &fj, &mc_mesh, &mc_gs,
+                                     agx_grid_indirect_local(0x3000 + d * 64),
+                                     agx_workgroup(32, 1, 1),
+                                     agx_grid_indirect_local(0x7000 + d * 64));
+      }
+      cur_draw = 0;
+      T("mesh_cons batch: pending before flush",
+        mc_cmd->mesh_cons_batch.draws == 3 && mc_pre->stats.cmds == 0);
+
+      /* Queueing a G17P mesh-skip job must NOT prematurely flush an open
+       * conservative-mesh batch. */
+      mc_cmd->state.g17p_mesh_skip_recording = true;
+      struct hk_cs *skip_pre =
+         hk_cmd_buffer_get_cs_general(mc_cmd, &mc_cmd->current_cs.pre_gfx, true);
+      mc_cmd->state.g17p_mesh_skip_recording = false;
+      T("mesh_cons batch: g17p_mesh_skip_recording does not flush",
+        skip_pre == mc_pre && mc_cmd->mesh_cons_batch.draws == 3 &&
+           mc_pre->stats.cmds == 0);
+
+      precomp_log_count = 0;
+      hk_tess_batch_flush(mc_cmd);
+      n = decode(mc_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mc[] = {
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_PREP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_MESH,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_MESH,
+         LAUNCH | (2u << 4) | HK_MESH_CONS_STAGE_MESH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_FINISH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_GS,
+         LAUNCH | (2u << 4) | HK_MESH_CONS_STAGE_GS,
+         STRONG,
+      };
+      T("mesh_cons batch: 3 draws splice into 4 stages with batched prep/finish",
+        link_ok && mc_cmd->mesh_cons_batch.draws == 0 &&
+           n == ARRAY_SIZE(exp_mc) && memcmp(r, exp_mc, sizeof(exp_mc)) == 0 &&
+           precomp_log_count == 2 &&
+           precomp_log_idx[0] == LIBAGX_MESH_CONSERVATIVE_PREP_BATCH &&
+           precomp_log_threads[0] == 3 &&
+           precomp_log_idx[1] == LIBAGX_MESH_CONSERVATIVE_FINISH_BATCH &&
+           precomp_log_threads[1] == 3);
+
+      /* Single draw uses the 1-thread prep/finish kernels directly without a
+       * batch job upload. */
+      struct hk_cmd_buffer *mc_one = new_cmd();
+      struct hk_cs *mc_one_pre = open_pre_gfx(mc_one);
+      cur_draw = 0;
+      hk_launch_mesh_cons_batched(mc_one, &pj, &fj, &mc_mesh, &mc_gs,
+                                  agx_grid_indirect_local(0x3000),
+                                  agx_workgroup(32, 1, 1),
+                                  agx_grid_indirect_local(0x7000));
+      precomp_log_count = 0;
+      hk_tess_batch_flush(mc_one);
+      n = decode(mc_one_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mc_one[] = {
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_PREP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_MESH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_FINISH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_GS,
+         STRONG,
+      };
+      T("mesh_cons batch: single draw uses single-job prep and finish",
+        link_ok && n == ARRAY_SIZE(exp_mc_one) &&
+           memcmp(r, exp_mc_one, sizeof(exp_mc_one)) == 0 &&
+           precomp_log_count == 2 &&
+           precomp_log_idx[0] == LIBAGX_MESH_CONSERVATIVE_PREP &&
+           precomp_log_threads[0] == 1 &&
+           precomp_log_idx[1] == LIBAGX_MESH_CONSERVATIVE_FINISH &&
+           precomp_log_threads[1] == 1);
+
+      /* High-scratch SW mesh keeps a weak ordering barrier before the next
+       * draw while still sharing batched prep/finish and strong stage flushes. */
+      static struct hk_shader mc_mesh_spill;
+      mc_mesh_spill.b.info.stats.instrs = 2;
+      mc_mesh_spill.b.info.scratch_size = HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+      struct hk_cmd_buffer *mc_spill = new_cmd();
+      struct hk_cs *mc_spill_pre = open_pre_gfx(mc_spill);
+      cur_draw = 0;
+      hk_launch_mesh_cons_batched(mc_spill, &pj, &fj, &mc_mesh_spill, &mc_gs,
+                                  agx_grid_indirect_local(0x3000),
+                                  agx_workgroup(32, 1, 1),
+                                  agx_grid_indirect_local(0x7000));
+      cur_draw = 1;
+      hk_launch_mesh_cons_batched(mc_spill, &pj, &fj, &mc_mesh, &mc_gs,
+                                  agx_grid_indirect_local(0x3040),
+                                  agx_workgroup(32, 1, 1),
+                                  agx_grid_indirect_local(0x7040));
+      cur_draw = 0;
+      hk_tess_batch_flush(mc_spill);
+      n = decode(mc_spill_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mc_spill[] = {
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_PREP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_MESH,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_MESH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_FINISH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_GS,
+         STRONG,
+      };
+      T("mesh_cons batch: high-scratch mesh keeps weak barrier before next draw",
+        link_ok && n == ARRAY_SIZE(exp_mc_spill) &&
+           memcmp(r, exp_mc_spill, sizeof(exp_mc_spill)) == 0);
+
+      T("mesh_cons batch: eligibility rejects task, ray traversal, non-AGX3BC",
+        hk_mesh_cons_batchable(AGX_CHIP_G17P, false, false) &&
+           hk_mesh_cons_batchable(AGX_CHIP_G16G, false, false) &&
+           hk_mesh_cons_batchable(AGX_CHIP_G17S, false, false) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G17P, true, false) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G17P, false, true) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G13G, false, false) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G18G, false, false));
+
+      hk_tess_batch_reset(mc_spill);
+      hk_tess_batch_reset(mc_one);
+      hk_tess_batch_reset(mc_cmd);
+   }
+
+   /* G18G (AGX3D) direct tessellation and direct GS batching:
+    * - inline flags=5 barriers are dropped between overlapping launches within
+    *   a stage and preserved at stage boundaries (5 strong flushes, 0 weak).
+    * - high-scratch shaders keep their trailing strong barrier.
+    * - batches > HK_G18_BATCH_LAUNCHES-1 auto-flush and rotate pre_gfx streams
+    *   without chunk links or exceeding HK_G18_BATCH_LAUNCHES per stream. */
+   {
+      struct hk_cmd_buffer *g18_cmd = new_cmd();
+      hk_cmd_buffer_device(g18_cmd)->dev.chip = AGX_CHIP_G18G;
+      struct hk_cs *g18_pre = open_pre_gfx(g18_cmd);
+      g18_dispatches = 0;
+      for (unsigned d = 0; d < 3; ++d)
+         record_draw(g18_cmd, d, 0);
+      hk_tess_batch_flush(g18_cmd);
+      n = decode(g18_pre, r, MAX_RECORDS, &link_ok);
+      T("G18G 3 draws: stage-major with 5 strong flushes and merged resources",
+        link_ok && !g18_pre->stream_linked && g18_dispatches == 6 &&
+           g18_pre->stats.cmds == 15 &&
+           g18_pre->g18_compute_resources.registers_16 ==
+              16u + HK_TESS_STAGE_TESSELLATE &&
+           stage_major_ex(r, n, 0, 3, 0, false) &&
+           count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
+      hk_tess_batch_reset(g18_cmd);
+
+      /* G18G 70 tessellation draws: auto-flushes at 63 draws and rotates
+       * unlinked pre_gfx streams within HK_G18_BATCH_LAUNCHES each. */
+      struct hk_cmd_buffer *g18_big = new_cmd();
+      hk_cmd_buffer_device(g18_big)->dev.chip = AGX_CHIP_G18G;
+      open_pre_gfx(g18_big);
+      for (unsigned d = 0; d < 70; ++d)
+         record_draw(g18_big, d, 0);
+      hk_tess_batch_flush(g18_big);
+      unsigned total_cmds = 0, total_recs = 0, streams = 0;
+      bool bounds_ok = true;
+      list_for_each_entry(struct hk_cs, s, &g18_big->control_streams, node) {
+         streams++;
+         bounds_ok &= !s->stream_linked && s->stats.cmds > 0 &&
+                      s->stats.cmds <= HK_G18_BATCH_LAUNCHES;
+         total_cmds += s->stats.cmds;
+         unsigned k = decode(s, r + total_recs, MAX_RECORDS - total_recs, &link_ok);
+         bounds_ok &= link_ok;
+         total_recs += k;
+      }
+      const unsigned first_batch = HK_G18_BATCH_LAUNCHES - 1;
+      const unsigned second_batch = 70 - first_batch;
+      const unsigned first_recs = first_batch * HK_TESS_STAGES + HK_TESS_STAGES;
+      T("G18G 70 draws: auto-flush + pre_gfx rotation within HK_G18_BATCH_LAUNCHES",
+        bounds_ok && streams >= 6 && total_cmds == 70 * HK_TESS_STAGES &&
+           total_recs == first_recs + second_batch * HK_TESS_STAGES + HK_TESS_STAGES &&
+           stage_major_ex(r, first_recs, 0, first_batch, 0, false) &&
+           stage_major_ex(r + first_recs, total_recs - first_recs, first_batch,
+                          second_batch, 0, false));
+      hk_tess_batch_reset(g18_big);
+
+      /* G18G direct GS batching (low-scratch overlaps, high-scratch keeps STRONG). */
+      struct hk_cmd_buffer *g18_gs = new_cmd();
+      hk_cmd_buffer_device(g18_gs)->dev.chip = AGX_CHIP_G18G;
+      struct hk_cs *g18_gs_pre = open_pre_gfx(g18_gs);
+      static struct hk_shader g18_vs, g18_main, g18_vs_spill;
+      g18_vs.b.info.stats.instrs = g18_main.b.info.stats.instrs =
+         g18_vs_spill.b.info.stats.instrs = 2;
+      g18_vs_spill.b.info.scratch_size = HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+      const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+      g18_dispatches = 0;
+      cur_draw = 0;
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs_spill, &g18_main,
+                           agx_1d(64), agx_1d(32), wg);
+      cur_draw = 1;
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, &g18_main,
+                           agx_1d(64), agx_1d(32), wg);
+      cur_draw = 2;
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, &g18_main,
+                           agx_1d(64), agx_1d(32), wg);
+      cur_draw = 0;
+      hk_tess_batch_flush(g18_gs);
+      n = decode(g18_gs_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_g18_gs[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+      };
+      T("G18G direct GS batch: high-scratch VS keeps STRONG, low-scratch overlaps",
+        link_ok && !g18_gs_pre->stream_linked && g18_dispatches == 6 &&
+           n == ARRAY_SIZE(exp_g18_gs) &&
+           memcmp(r, exp_g18_gs, sizeof(exp_g18_gs)) == 0);
+      hk_tess_batch_reset(g18_gs);
+
+      /* G18G 64 direct GS draws pack into exactly 2 unlinked 64-launch streams
+       * (32 VS + 32 GS each) instead of rotating between stages. */
+      struct hk_cmd_buffer *g18_gs64 = new_cmd();
+      hk_cmd_buffer_device(g18_gs64)->dev.chip = AGX_CHIP_G18G;
+      open_pre_gfx(g18_gs64);
+      for (unsigned d = 0; d < 64; ++d) {
+         cur_draw = d;
+         hk_launch_gs_batched(g18_gs64, NULL, &g18_vs, &g18_main,
+                              agx_1d(64), agx_1d(32), wg);
+      }
+      cur_draw = 0;
+      hk_tess_batch_flush(g18_gs64);
+      unsigned gs_streams = 0, gs_cmds = 0;
+      bool gs_bounds = true;
+      list_for_each_entry(struct hk_cs, s, &g18_gs64->control_streams, node) {
+         gs_streams++;
+         gs_bounds &= !s->stream_linked && s->stats.cmds == HK_G18_BATCH_LAUNCHES;
+         gs_cmds += s->stats.cmds;
+      }
+      T("G18G 64 direct GS draws pack into 2x 64-launch streams",
+        gs_bounds && gs_streams == 2 && gs_cmds == 128);
+      hk_tess_batch_reset(g18_gs64);
    }
 
    for (unsigned i = 0; i < nchunks; ++i)
@@ -776,12 +1349,6 @@ hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
 {
    (void)cmd;
    (void)cs;
-}
-
-bool
-hk_robust_idx_batch_enabled(void)
-{
-   return true;
 }
 
 void

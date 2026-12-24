@@ -4679,8 +4679,9 @@ test_sparse_residency(void)
    bad.mask = 3;
    CHECK(!agx3_tex_encode_sample(enc, &bad, bytes, &length));
 
-   /* Sparse multisample fetches compose on AGX3B (f120 + f142 in ep4) for
-    * both 2D-MS and 2D-MS-array staged forms, and stay fail-closed on AGX3C. */
+   /* Sparse multisample fetches compose on AGX3B (f120 + f142 in ep4) and M5
+    * AGX3C (22-byte ep3 with f142) for both 2D-MS and 2D-MS-array staged
+    * forms; G18G stays fail-closed. */
    const struct agx3_tex_fetch_desc ms_cases[] = {
       {
          .dest = 10, .coord = 0, .width = AGX3_TEX_W32, .mask = 15,
@@ -4710,7 +4711,15 @@ test_sparse_residency(void)
       CHECK(memcmp(dense_bytes, sparse_bytes, 20) == 0);
 
       ms_sparse.sampler_value = 0;
-      CHECK(!agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &ms_sparse,
+      sparse_len = 0;
+      CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &ms_sparse,
+                                  sparse_bytes, &sparse_len));
+      CHECK(sparse_len == 22);
+
+      struct agx3_tex_fetch_desc g18_sparse = ms_sparse;
+      g18_sparse.coord = 4;
+      g18_sparse.g18g_ms = true;
+      CHECK(!agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &g18_sparse,
                                    sparse_bytes, &sparse_len));
    }
 

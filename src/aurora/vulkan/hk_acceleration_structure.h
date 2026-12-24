@@ -54,13 +54,40 @@ struct hk_gen1_program {
    const uint32_t *code;
    size_t size_B;
 };
+/* Specialized direct triangle refit vertex-fetch modes for GEN1 BLASes. */
+enum hk_agx3_direct_refit_mode {
+   HK_AGX3_DIRECT_REFIT_GENERIC,
+   HK_AGX3_DIRECT_REFIT_F32,
+   HK_AGX3_DIRECT_REFIT_F16,
+   HK_AGX3_DIRECT_REFIT_MODE_COUNT,
+};
+
 /* The GEN1 encoders that place triangle leaf records: quantized blocks first
  * (G16, G17), or records first (G15, hk_agx3_gen1_records_first(); HK_AGX3_LEAF_RECORD_SLOT_*). */
 struct hk_gen1_leaf_programs {
    struct hk_gen1_program node, node_pairs, refit_encode,
       refit_encode_triangles, refit_encode_triangles_batched,
-      refit_encode_direct, refit_encode_direct_batched;
+      refit_encode_direct, refit_encode_direct_f32, refit_encode_direct_f16,
+      refit_encode_direct_batched, refit_encode_direct_batched_f32,
+      refit_encode_direct_batched_f16;
 };
+static inline const struct hk_gen1_program *
+hk_gen1_direct_refit_program(const struct hk_gen1_leaf_programs *leaf,
+                             enum hk_agx3_direct_refit_mode mode,
+                             bool batched)
+{
+   switch (mode) {
+   case HK_AGX3_DIRECT_REFIT_F32:
+      return batched ? &leaf->refit_encode_direct_batched_f32
+                     : &leaf->refit_encode_direct_f32;
+   case HK_AGX3_DIRECT_REFIT_F16:
+      return batched ? &leaf->refit_encode_direct_batched_f16
+                     : &leaf->refit_encode_direct_f16;
+   default:
+      return batched ? &leaf->refit_encode_direct_batched
+                     : &leaf->refit_encode_direct;
+   }
+}
 const struct hk_gen1_leaf_programs *hk_gen1_leaf_programs(bool records_first);
 const uint32_t *hk_gen1_agx3_refit_spirv(size_t *size_B);
 const uint32_t *hk_gen1_agx3_refit_top_spirv(size_t *size_B);

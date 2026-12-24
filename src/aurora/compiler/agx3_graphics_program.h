@@ -112,6 +112,27 @@ bool agx3_g17g_graphics_program_generate(
 bool agx3_g17g_mesh_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    bool object, struct agx3_g17p_graphics_program *program);
+
+/* Zero-initialized, caller-owned CPU scratch. No GPU allocations or shader
+ * references are retained. A zero size marks an empty entry. */
+struct agx3_g17g_mesh_body_cache {
+   struct agx3_ioto_uniform_range ranges[4];
+   struct agx_ioto_load_relocation relocations[8];
+   uint8_t bytes[512];
+   enum agx_chip chip;
+   size_t count, size, first_copy;
+};
+
+/* Native mesh/object programs without a constant program. The CPU byte
+ * buffer and length must be separate from the inputs and each other. Only
+ * program_va requires USC alignment. Optional scratch must be disjoint
+ * from inputs and outputs and can be updated even on failure.
+ * On success only the used prefix is written. On failure neither output
+ * is modified. */
+bool agx3_g17g_mesh_program_upload(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   bool object, struct agx3_g17g_mesh_body_cache *cache,
+   void *dst, size_t capacity, size_t *written);
 bool agx3_g17g_compute_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program *program);
@@ -178,6 +199,12 @@ bool agx3_g17g_graphics_program_template_generate(
  * agx3_g17g_graphics_program_template_generate() does. Canonical GPU1 output
  * for agx3d re-encoding (agx3_reencode_template_create()). */
 bool agx3_g18g_graphics_program_template_generate(
+   const struct agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
+/* G18G: agx3_g18g_compute_program_generate(), recording where it materializes
+ * each range base for agx3d re-encoding and low-32-bit range patching. */
+bool agx3_g18g_compute_program_template_generate(
    const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 

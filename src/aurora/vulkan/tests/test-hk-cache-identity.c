@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: MIT
  */
 #undef NDEBUG
+#include "hk_instance.h"
 #include "hk_physical_device.h"
+#include "hk_shader.h"
 #include "aurora/lib/agx_device_aurora.h"
 
 #include <stdio.h>
@@ -67,6 +69,7 @@ main(void)
 
    struct agx_device dev = {.chip = AGX_CHIP_G13G};
    dev.params.gpu_generation = 13;
+   dev.params.num_clusters_total = 1;
    dev.params.gpu_variant = 'G';
    dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
 
@@ -85,8 +88,13 @@ main(void)
       CHECK(layout_same(&dev, &other));
    }
 
-   /* The rest of the identity: build, compiler flags, environment, and the
-    * generation contract (which also moves the layout UUID). */
+   struct agx_device multi = dev;
+   multi.params.num_clusters_total = 2;
+   CHECK(both_differ(base, identity(&multi)));
+   CHECK(layout_same(&dev, &multi));
+
+   /* The compiler ABI, flags, environment and generation contract also
+    * partition the cache. Only the generation contract moves the layout. */
    sha[31] ^= 1;
    CHECK(both_differ(base, identity(&dev)));
    sha[31] ^= 1;
@@ -176,6 +184,72 @@ main(void)
    m5_aurora_off.aurora_v2 = &aurora_no_rt;
    CHECK(both_differ(identity(&m5_aurora_on), identity(&m5_aurora_off)));
    CHECK(layout_same(&m5_aurora_on, &m5_aurora_off));
+
+   /* driconf's hk_d3d_nearest_mip changes the code emitted for LOD queries,
+    * and applications with and without it share the disk cache. */
+   static struct hk_instance instance;
+   static struct hk_physical_device pdev;
+   pdev.vk.instance = &instance.vk;
+   /* With every dev.debug bit set, the option must still add a bit of its
+    * own: it cannot overlap dev.debug or hk_fs_structure_key_bits(). */
+   pdev.dev.debug = UINT32_MAX;
+   const uint64_t vulkan_mip = hk_physical_device_compiler_flags(&pdev);
+   instance.drirc.misc.d3d_nearest_mip = true;
+   const uint64_t d3d_mip = hk_physical_device_compiler_flags(&pdev);
+   CHECK((d3d_mip & vulkan_mip) == vulkan_mip);
+   CHECK(d3d_mip & ~vulkan_mip);
+   /* The bit sits above 32, so the identity must hash all 64 bits. */
+   CHECK((uint32_t)d3d_mip == (uint32_t)vulkan_mip);
+   flags = vulkan_mip;
+   const struct id vulkan_id = identity(&dev);
+   flags = d3d_mip;
+   CHECK(both_differ(vulkan_id, identity(&dev)));
+   instance.drirc.misc.d3d_nearest_mip = false;
+   CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
+
+   instance.drirc.misc.clamp_unorm16_unit_z_sqrt = true;
+   const uint64_t clamp_z = hk_physical_device_compiler_flags(&pdev);
+   CHECK((clamp_z & vulkan_mip) == vulkan_mip);
+   CHECK(clamp_z & ~vulkan_mip);
+   CHECK(clamp_z != d3d_mip);
+   CHECK((uint32_t)clamp_z == (uint32_t)vulkan_mip);
+   flags = clamp_z;
+   const struct id clamp_z_id = identity(&dev);
+   CHECK(both_differ(vulkan_id, clamp_z_id));
+
+   instance.drirc.misc.d3d_nearest_mip = true;
+   const uint64_t both_opts = hk_physical_device_compiler_flags(&pdev);
+   CHECK(both_opts == (d3d_mip | clamp_z));
+   CHECK(both_opts != d3d_mip && both_opts != clamp_z);
+   flags = both_opts;
+   CHECK(both_differ(clamp_z_id, identity(&dev)));
+
+   instance.drirc.misc.d3d_nearest_mip = false;
+   instance.drirc.misc.clamp_unorm16_unit_z_sqrt = false;
+   CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
+
+   instance.drirc.misc.d3d_clamp_float_rt = true;
+   const uint64_t clamp_rt = hk_physical_device_compiler_flags(&pdev);
+   CHECK((clamp_rt & vulkan_mip) == vulkan_mip);
+   CHECK(clamp_rt & ~vulkan_mip);
+   CHECK(clamp_rt != d3d_mip && clamp_rt != clamp_z);
+   CHECK((uint32_t)clamp_rt == (uint32_t)vulkan_mip);
+   flags = clamp_rt;
+   const struct id clamp_rt_id = identity(&dev);
+   CHECK(both_differ(vulkan_id, clamp_rt_id));
+   CHECK(both_differ(clamp_z_id, clamp_rt_id));
+
+   instance.drirc.misc.d3d_nearest_mip = true;
+   instance.drirc.misc.clamp_unorm16_unit_z_sqrt = true;
+   const uint64_t all_opts = hk_physical_device_compiler_flags(&pdev);
+   CHECK(all_opts == (d3d_mip | clamp_z | clamp_rt));
+   flags = all_opts;
+   CHECK(both_differ(clamp_rt_id, identity(&dev)));
+
+   instance.drirc.misc.d3d_nearest_mip = false;
+   instance.drirc.misc.clamp_unorm16_unit_z_sqrt = false;
+   instance.drirc.misc.d3d_clamp_float_rt = false;
+   CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
 
    printf("hk_cache_identity: OK\n");
    return 0;

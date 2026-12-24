@@ -5,6 +5,7 @@
 #include <cstring>
 #include <gtest/gtest.h>
 #include "compiler/nir/nir_builder.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "aurora/isa/disasm.h"
 #include "agx_compiler.h"
@@ -742,7 +743,7 @@ emit_readonly_pressure_chain(nir_builder *b, nir_def *base_ptr, nir_def *idx,
                              unsigned count)
 {
    nir_def *vals[64];
-   assert(count <= ARRAY_SIZE(vals));
+   CHECK(count <= ARRAY_SIZE(vals));
    for (unsigned i = 0; i < count; ++i) {
       nir_def *off = nir_iadd_imm(b, idx, i * 4);
       vals[i] = nir_load_agx(b, 1, 32, base_ptr, off,
@@ -1267,4 +1268,123 @@ TEST(NirSampleSetup, AGX3BComputeHoistsSampleSetupInCompile)
 
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+TEST(NirIntegerLicm, Agx3SinkToLcaPeakBlockEarlyDef)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3-sink-lca-peak-early");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.io_lowered = true;
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in0 = nir_load_agx(&b, 1, 32, ptr, x,
+                               .access = (enum gl_access_qualifier)(
+                                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                               .base = 2, .format = PIPE_FORMAT_R32_UINT);
+
+   /* Early pure ALU in the >= 96-half peak block itself whose operand is
+    * already live-out, used only in the dominated then-branch block directly
+    * following it. */
+   nir_def *early = nir_imul_imm(&b, in0, 17);
+   nir_block *peak_blk = nir_def_instr(early)->block;
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, x, 54);
+
+   nir_push_if(&b, cond);
+   nir_def *then_use = nir_iadd(&b, early, nir_f2u32(&b, hot));
+   nir_block *then_blk = nir_def_instr(then_use)->block;
+   nir_store_global(&b, then_use, ptr, .align_mul = 4);
+   nir_push_else(&b, NULL);
+   nir_store_global(&b, nir_iadd(&b, in0, nir_f2u32(&b, hot)), ptr,
+                    .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_divergence_analysis(b.shader);
+   nir_validate_shader(b.shader, "agx3-sink-lca-peak-early pre");
+   EXPECT_TRUE(agx_nir_opt_sink_to_lca_for_encoding(b.shader,
+                                                    AGX_ISA_ENCODING_AGX3C));
+   EXPECT_NE(nir_def_instr(early)->block, peak_blk);
+   EXPECT_EQ(nir_def_instr(early)->block, then_blk);
+   nir_validate_shader(b.shader, "agx3-sink-lca-peak-early post");
+   ralloc_free(b.shader);
+}
+
+TEST(NirIntegerLicm, Agx3SinkConvIfConstLoads)
+{
+   for (bool divergent_cond : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3-sink-conv-if-ldc");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *cond = divergent_cond
+         ? nir_ine_imm(&b, x, 0)
+         : nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+
+      /* Emit 6 convergent vec4 constant loads (48h) live across a 100-half
+       * pressure chain in pre_blk (peak >= 148h >= 128h), used exclusively
+       * inside the two arms of the immediately following if. */
+      nir_def *ldcs[6];
+      for (unsigned i = 0; i < 6; ++i) {
+         ldcs[i] = nir_load_constant_agx(
+            &b, 4, 32, ptr, nir_imm_int(&b, i * 4),
+            .access = (enum gl_access_qualifier)(
+               ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+               ACCESS_CAN_SPECULATE),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, x, 50);
+      nir_block *pre_blk = nir_def_instr(ldcs[0])->block;
+
+      nir_push_if(&b, cond);
+      nir_def *t_acc = hot;
+      for (unsigned i = 0; i < 6; ++i)
+         t_acc = nir_fadd(&b, t_acc, nir_channel(&b, ldcs[i], 0));
+      nir_block *then_blk = nir_def_instr(t_acc)->block;
+      nir_store_global(&b, t_acc, ptr, .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_def *e_acc = hot;
+      for (unsigned i = 0; i < 6; ++i)
+         e_acc = nir_fadd(&b, e_acc, nir_channel(&b, ldcs[i], 1));
+      nir_block *else_blk = nir_def_instr(e_acc)->block;
+      nir_store_global(&b, e_acc, ptr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      nir_validate_shader(b.shader, "agx3-sink-conv-if-ldc pre");
+      bool changed = agx_nir_opt_sink_to_lca_for_encoding(
+         b.shader, AGX_ISA_ENCODING_AGX3C);
+      nir_validate_shader(b.shader, "agx3-sink-conv-if-ldc post");
+
+      auto count_ldc = [](nir_block *blk) {
+         unsigned n = 0;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_constant_agx)
+               n++;
+         }
+         return n;
+      };
+
+      if (!divergent_cond) {
+         EXPECT_TRUE(changed);
+         EXPECT_EQ(count_ldc(pre_blk), 0u);
+         EXPECT_EQ(count_ldc(then_blk), 6u);
+         EXPECT_EQ(count_ldc(else_blk), 6u);
+      } else {
+         EXPECT_EQ(count_ldc(pre_blk), 6u);
+         EXPECT_EQ(count_ldc(then_blk), 0u);
+         EXPECT_EQ(count_ldc(else_blk), 0u);
+      }
+      ralloc_free(b.shader);
+   }
 }

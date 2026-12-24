@@ -92,6 +92,11 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_def *value = intr->src[0].ssa;
    nir_def *offset = intr->src[1].ssa;
+   const bool const_offset = nir_src_is_const(intr->src[1]);
+   if (const_offset) {
+      sem.location += nir_src_as_uint(intr->src[1]);
+      sem.num_slots = 1;
+   }
 
    value = upconvert_uvs_value(b, intr, value);
 
@@ -109,8 +114,9 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    else
       base = nir_imm_intN_t(b, ctx->layout->group_offs[group], 16);
 
-   nir_def *index = nir_iadd(b, nir_iadd_imm(b, base, component),
-                             nir_imul_imm(b, nir_u2u16(b, offset), 4));
+   nir_def *index = nir_iadd_imm(b, base, component);
+   if (!const_offset)
+      index = nir_iadd(b, index, nir_imul_imm(b, nir_u2u16(b, offset), 4));
 
    /* LAYER is consumed only by the shared fixed-function scalar. VIEWPORT
     * additionally needs an ordinary flat varying only when the next shader
@@ -140,8 +146,11 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned c = 4 * (sem.location - VARYING_SLOT_CLIP_DIST0) + component;
 
       if (c < b->shader->info.clip_distance_array_size) {
-         nir_def *clip_index = nir_iadd_imm(
-            b, nir_imul_imm(b, nir_u2u16(b, offset), 4), clip_base + c);
+         nir_def *clip_index =
+            const_offset
+               ? nir_imm_intN_t(b, clip_base + c, 16)
+               : nir_iadd_imm(b, nir_imul_imm(b, nir_u2u16(b, offset), 4),
+                              clip_base + c);
 
          nir_store_uvs_agx(b, value, clip_index);
       }
@@ -223,14 +232,18 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    unsigned component = nir_intrinsic_component(intr);
 
+   const bool const_offset = nir_src_is_const(intr->src[1]);
+   const unsigned loc =
+      const_offset ? sem.location + nir_src_as_uint(intr->src[1]) : sem.location;
+
    /* VIEWPORT remains a fixed-function output when it is not consumed by the
     * next shader. In that case only the packed layer/viewport scalar below is
     * allocated; it is not also a user varying. */
-   if (sem.location == VARYING_SLOT_VIEWPORT && sem.no_varying)
+   if (loc == VARYING_SLOT_VIEWPORT && sem.no_varying)
       return false;
 
-   if (nir_src_is_const(intr->src[1])) {
-      unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
+   if (const_offset) {
+      assert(loc < ARRAY_SIZE(layout->components));
       unsigned end = component + util_last_bit(nir_intrinsic_write_mask(intr));
       layout->components[loc] = MAX2(layout->components[loc], end);
    } else {
@@ -534,7 +547,10 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                                             : AGX_SHADE_MODEL_LINEAR;
          } else if (b.explicit_vertex) {
             assert(b.vertex <= 2);
-            unsigned hw_vertex = (provoking_vertex + b.vertex) % 3;
+            /* Only first-provoking triangle fans (provoking == 1) rotate the
+             * Vulkan PerVertexKHR vertex order relative to hardware (0,1,2). */
+            unsigned hw_vertex =
+               provoking_vertex == 1 ? (b.vertex + 1) % 3 : b.vertex;
             cfg.shade_model = translate_flat_shade_model(hw_vertex);
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);

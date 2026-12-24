@@ -81,7 +81,10 @@ hk_m5_update_barrier_info(void)
    return &dependency;
 }
 
-/* Match the phase numbers in agx3_m5_legacy_plan.comp. */
+bool hk_m5_can_batch_static_envelopes(
+   const struct vk_acceleration_structure_build_state *states, uint32_t count);
+
+/* Match the phase numbers in agx3c_legacy_plan.comp. */
 enum hk_m5_plan_phase {
    HK_M5_PLAN_INIT,
    HK_M5_PLAN_LINK,
@@ -101,12 +104,44 @@ struct hk_m5_plan_schedule {
    uint8_t phase[3 + 2 * HK_M5_MAX_PARALLEL_WAVES];
 };
 
+/* Updatable builds retain binary-collapse topology for refit; fast builds
+ * select the same fixed-round binary-collapse planner without saving refit
+ * metadata. Matches agx3c_legacy_plan.comp. */
+static inline bool
+hk_m5_plan_use_binary_collapse(VkBuildAccelerationStructureFlagsKHR build_flags)
+{
+   return (build_flags &
+           (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) != 0;
+}
+
+/* Pair adjacent triangles only on multi-dispatch static trace-oriented BLASes.
+ * Small static builds stay on the single-workgroup fused planner, fast builds
+ * skip pairing to minimize build latency, and updatable builds keep one record
+ * per triangle because shared coordinates at build time can diverge on refit. */
+static inline bool
+hk_m5_plan_use_pairs(VkGeometryTypeKHR geometry_type, uint32_t node_bound,
+                     uint32_t fused_max_nodes,
+                     VkBuildAccelerationStructureFlagsKHR build_flags)
+{
+   return node_bound > fused_max_nodes &&
+          geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+          !hk_m5_plan_use_binary_collapse(build_flags);
+}
+
+static inline bool
+hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes, bool pairs)
+{
+   return !pairs && node_bound <= fused_max_nodes;
+}
+
 /* Schedule each build independently. Round i of all schedules shares one
- * barrier. The balanced BVH8 depth only determines how many waves to run
- * in parallel. The final workgroup drains any remaining skewed subtrees.
+ * barrier. Updatable and PREFER_FAST_BUILD plans use the fixed parallel
+ * binary-collapse schedule; larger static trace-oriented plans run greedy
+ * BVH8 expansion in parallel waves and drain any remaining skewed subtrees.
  */
 static inline struct hk_m5_plan_schedule
-hk_m5_schedule_plan(uint32_t leaves, bool fused, bool retained)
+hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
 {
    struct hk_m5_plan_schedule s = {0};
    s.phase[s.count++] = HK_M5_PLAN_INIT;
@@ -114,7 +149,7 @@ hk_m5_schedule_plan(uint32_t leaves, bool fused, bool retained)
       return s;
 
    s.phase[s.count++] = HK_M5_PLAN_LINK;
-   if (retained) {
+   if (use_binary_collapse) {
       s.phase[s.count++] = HK_M5_PLAN_CLASSIFY;
       s.phase[s.count++] = HK_M5_PLAN_EMIT;
       s.phase[s.count++] = HK_M5_PLAN_FINISH;

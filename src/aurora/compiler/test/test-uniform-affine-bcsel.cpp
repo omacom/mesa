@@ -642,3 +642,151 @@ TEST(UniformAffineBcsel, FoldsIntToFloatIdentityArmExactly)
       }
    }
 }
+
+TEST(UniformAffineBcsel, FoldsFloatNegFlipAndFp16)
+{
+   /* 1. 32-bit UV flip: bcsel(u_cond, x, u_b - x) -> ffma(x, k_mul, k_add). */
+   for (bool flag : {false, true}) {
+      affine_case c = make_case("float_flip_f32");
+      nir_builder *b = &c.b;
+      nir_def *lane = nir_load_local_invocation_index(b);
+      nir_def *x = nir_u2f32(b, lane);
+      nir_def *flipped = nir_fadd(b, c.bias, nir_fneg(b, x));
+      nir_def *sel = nir_bcsel(b, c.cond, x, flipped);
+      nir_intrinsic_instr *st = nir_store_global(b, sel, c.ptr, .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+      EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel), 0u);
+      b->cursor = nir_before_impl(b->impl);
+      nir_def_replace(lane, nir_imm_int(b, 3));
+      nir_def_replace(c.cond, nir_imm_bool(b, flag));
+      nir_def_replace(c.bias, nir_imm_float(b, 10.0f));
+      clean(b->shader);
+      ASSERT_TRUE(nir_src_is_const(st->src[0]));
+      EXPECT_EQ(nir_src_as_uint(st->src[0]), flag ? fui(3.0f) : fui(7.0f));
+      ralloc_free(b->shader);
+   }
+
+   /* 2. 16-bit float affine select folds for u2f16 and rejects raw 16-bit bits. */
+   for (bool raw : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_affine");
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *bias = nir_load_preamble(&b, 1, 16, .base = 2);
+      nir_def *scale = nir_load_preamble(&b, 1, 16, .base = 4);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *x = raw ? nir_u2u16(&b, lid) : nir_u2f16(&b, lid);
+      nir_def *arm = nir_ffma(&b, x, scale, bias);
+      nir_def *sel = nir_bcsel(&b, cond, x, arm);
+      nir_store_global(&b, sel, ptr, .align_mul = 2);
+
+      EXPECT_EQ(agx_nir_opt_uniform_affine_bcsel(b.shader), !raw);
+      clean(b.shader);
+      EXPECT_EQ(count_divergent_alu(b.shader, nir_op_bcsel), raw ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(UniformAffineBcsel, FoldsIntegerAffine32And16Bit)
+{
+   /* Test 32-bit and 16-bit integer affine selects across 4 patterns:
+    * 0: bcsel(c, x, x + u_b)
+    * 1: bcsel(c, x, u_b - x)                         (flip)
+    * 2: bcsel(c, (x - u_b) * u_a, (u_b - x) * u_a)   (distributed signs)
+    * 3: bcsel(c, (x + u_b) << 2, x * u_a + u_b)      (shift + mul/add) */
+   for (unsigned bits : {32u, 16u}) {
+      const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffffu;
+      for (int pat = 0; pat < 4; ++pat) {
+         for (bool flag : {false, true}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "int_affine");
+            nir_def *cond =
+               nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+            nir_def *u_b = nir_load_preamble(&b, 1, bits, .base = 4);
+            nir_def *u_a = nir_load_preamble(&b, 1, bits, .base = 8);
+            nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+            nir_def *lid = nir_load_local_invocation_index(&b);
+            nir_def *x = bits == 16 ? nir_u2u16(&b, lid) : lid;
+
+            nir_def *t_arm = NULL, *f_arm = NULL;
+            if (pat == 0) {
+               t_arm = x;
+               f_arm = nir_iadd(&b, x, u_b);
+            } else if (pat == 1) {
+               t_arm = x;
+               f_arm = nir_isub(&b, u_b, x);
+            } else if (pat == 2) {
+               t_arm = nir_imul(&b, nir_isub(&b, x, u_b), u_a);
+               f_arm = nir_imul(&b, nir_isub(&b, u_b, x), u_a);
+            } else {
+               t_arm = nir_ishl_imm(&b, nir_iadd(&b, x, u_b), 2);
+               f_arm = nir_iadd(&b, nir_imul(&b, x, u_a), u_b);
+            }
+            nir_def *sel = nir_bcsel(&b, cond, t_arm, f_arm);
+            nir_intrinsic_instr *st =
+               nir_store_global(&b, sel, ptr, .align_mul = bits / 8);
+
+            ASSERT_TRUE(agx_nir_opt_uniform_affine_bcsel(b.shader))
+               << "bits=" << bits << " pat=" << pat;
+            EXPECT_EQ(count_divergent_alu(b.shader, nir_op_bcsel), 0u)
+               << "bits=" << bits << " pat=" << pat;
+
+            const uint32_t xv = 11, bv = 27, av = 5;
+            b.cursor = nir_before_impl(b.impl);
+            nir_def_replace(lid, nir_imm_int(&b, xv));
+            nir_def_replace(cond, nir_imm_bool(&b, flag));
+            nir_def_replace(u_b, nir_imm_intN_t(&b, bv, bits));
+            nir_def_replace(u_a, nir_imm_intN_t(&b, av, bits));
+            clean(b.shader);
+
+            uint32_t exp = 0;
+            if (pat == 0)
+               exp = flag ? xv : (xv + bv);
+            else if (pat == 1)
+               exp = flag ? xv : (bv - xv);
+            else if (pat == 2)
+               exp = flag ? ((xv - bv) * av) : ((bv - xv) * av);
+            else
+               exp = flag ? ((xv + bv) << 2) : (xv * av + bv);
+
+            ASSERT_TRUE(nir_src_is_const(st->src[0]));
+            EXPECT_EQ((uint32_t)nir_src_as_uint(st->src[0]) & mask, exp & mask)
+               << "bits=" << bits << " pat=" << pat << " flag=" << flag;
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* Negative control: multi-use integer arms must not fold (dead == 0). */
+   {
+      affine_case c = make_case("int_multiuse");
+      nir_builder *b = &c.b;
+      nir_def *x = nir_load_local_invocation_index(b);
+      nir_def *a = nir_iadd(b, x, c.bias);
+      nir_def *sel = nir_bcsel(b, c.cond, x, a);
+      nir_store_global(b, nir_vec2(b, a, sel), c.ptr, .align_mul = 4);
+      EXPECT_FALSE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+      nir_validate_shader(b->shader, "int_multiuse");
+      ralloc_free(b->shader);
+   }
+}
+
+TEST(UniformAffineBcsel, FactorsFp16SharedBiasSub)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_bias_sub");
+   nir_def *bias = nir_load_preamble(&b, 1, 16, .base = 0);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *z = nir_u2f16(&b, nir_load_local_invocation_index(&b));
+   nir_def *dz = nir_load_preamble(&b, 1, 16, .base = 2);
+   nir_def *d0 = nir_fadd(&b, bias, nir_fneg(&b, z));
+   nir_def *d1 = nir_fadd(&b, bias, nir_fneg(&b, nir_fadd(&b, z, dz)));
+   nir_store_global(&b, nir_vec2(&b, d0, d1), ptr, .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_uniform_affine_bcsel(b.shader));
+   clean(b.shader);
+   nir_validate_shader(b.shader, "fp16_bias_sub");
+   ralloc_free(b.shader);
+}

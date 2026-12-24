@@ -9,6 +9,8 @@ on:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/flatpak-gl/**'
+      - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
       - '.github/CODEOWNERS'
@@ -17,6 +19,8 @@ on:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/flatpak-gl/**'
+      - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
       - '.github/CODEOWNERS'
@@ -40,7 +44,12 @@ jobs:
         compiler: ${{ fromJSON(github.event_name == 'pull_request' && '["clang","gcc"]' || '["clang"]') }}
     # Keep fork PRs on GitHub-hosted Arm runners, with the same native tests.
     runs-on: >-
-      ${{ github.repository == 'aurora-silicon/mesa' &&
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/mesa' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/mesa' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}

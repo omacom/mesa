@@ -132,6 +132,14 @@ bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
  * independent CopyBufferToImage uploads in the same AGX3 CDM stream. */
 bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
 
+/* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU
+ * barriers without image decompress/TRANSFER_SRC transitions, so an open
+ * global-store-only transfer CDM stream on agx_chip_cdm_pure_ssbo_weak() chips
+ * can keep the weak 0x60000160 ordering barrier across consecutive coherent
+ * global-store transfers while deferring the strong cache flush until a
+ * non-global-store consumer or stream close. */
+bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
+
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);
 
 bool hk_barrier_image_may_alias(VkImageCreateFlags2KHR flags,

@@ -575,7 +575,7 @@ TEST(Fp32Rtz, DifferentialAddMulFmaAndIntWithFtz32Emulation)
                uint32_t pu = f2u(-p_approx);
                if ((pu & 0x7f800000u) != 0x7f800000u) {
                   int delta = (int)(rng.next32() % 7) - 3;
-                  c = (uint32_t)((int32_t)pu + delta);
+                  c = pu + (uint32_t)delta;
                } else {
                   c = rng.make_f32(127, rng.rand_mant(), rng.next32() & 1);
                }

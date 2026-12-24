@@ -29,8 +29,11 @@
 #include "vulkan/vulkan_core.h"
 
 struct hk_device;
+struct hk_buffer;
+struct hk_device_memory;
 struct hk_queue;
 struct hk_cs;
+struct hk_bg_eot;
 struct hk_sync_resolved;
 struct hk_shader;
 struct drm_asahi_cmd_render;
@@ -63,6 +66,14 @@ void hk_frame_anatomy_finish(struct hk_device *dev);
 #define HK_FA_NOTE_LIMIT 4096
 void hk_frame_anatomy_note(struct hk_device *dev, const char *fmt, ...)
    PRINTFLIKE(2, 3);
+
+/* The first five distinct missing input VAs have their own note budget. */
+void hk_frame_anatomy_reject_buffer(struct hk_device *dev, struct hk_buffer *buf,
+                                    const struct hk_device_memory *mem,
+                                    uint64_t addr, const char *reason);
+void hk_frame_anatomy_forget_buffer(struct hk_device *dev, struct hk_buffer *buf);
+void hk_frame_anatomy_cover_miss(struct hk_device *dev, uint64_t addr,
+                                 VkBufferUsageFlags2 usage);
 
 /* Active M5 AS recording mode bitmask tracked on hk_cmd_buffer::state only
  * while the frame anatomy profiler is enabled. */
@@ -102,12 +113,18 @@ void hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
  * payload offset at which the command's drm_asahi_cmd_header is appended
  * next. In "all" mode this claims the command's free timestamp slots (never
  * one a query already owns). */
+struct hk_cover_detail {
+   char text[192];
+};
+
 void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                              struct hk_device *dev, const struct hk_cs *cs,
                              const struct hk_sync_resolved *sync,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
-                             size_t header_offset);
+                             size_t header_offset, const struct hk_bg_eot *main_bg,
+                             const char *cover_miss,
+                             const struct hk_cover_detail *detail);
 void hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
                               struct hk_device *dev, const struct hk_cs *cs,
                               struct drm_asahi_cmd_compute *c,

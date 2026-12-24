@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 
 #include "aurora/lib/agx_bo.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -286,10 +287,11 @@ struct recorded_submit {
    uint32_t in_sync_count;
    uint32_t out_sync_count;
    unsigned cdm_count;
+   uint64_t cdm_base; /* of the last compute command */
    unsigned vdm_count;
    struct drm_asahi_sync syncs[40];
 };
-static struct recorded_submit recorded[8];
+static struct recorded_submit recorded[16];
 static unsigned recorded_count;
 static uint32_t next_queue_id = 50;
 
@@ -329,8 +331,11 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *cmdbuf = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    for (uint32_t off = 0; off < submit->cmdbuf_size;) {
       const struct drm_asahi_cmd_header *hdr = (const void *)(cmdbuf + off);
-      if (hdr->cmd_type == DRM_ASAHI_CMD_COMPUTE)
+      if (hdr->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          r->cdm_count++;
+         r->cdm_base = ((const struct drm_asahi_cmd_compute *)(hdr + 1))
+                          ->cdm_ctrl_stream_base;
+      }
       else if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER)
          r->vdm_count++;
       off += sizeof(*hdr) + hdr->size;
@@ -832,6 +837,238 @@ test_queue_wait_idle_waits_on_empty_wait_syncobj(void)
    printf("QueueWaitIdle empty_wait_syncobj: PASS\n");
 }
 
+static void
+test_agx2_aurora_v2_queue_sync_flags(void)
+{
+   const uint64_t sib_features =
+      DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+      DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+      DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+      DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+      DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS;
+   const enum agx_chip agx2_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G14G,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_chips); ++i) {
+      struct test_fixture f;
+      struct agx_aurora_v2_state v2 = {0};
+      fixture_init_device(&f, agx2_chips[i], sib_features);
+      f.dev.dev.aurora_v2 = &v2;
+
+      float prio = 0.5f;
+      VkDeviceQueueCreateInfo qi = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0,
+         .queueCount = 1,
+         .pQueuePriorities = &prio,
+      };
+      CHECK(hk_queue_init(&f.dev, &qi, 0) == VK_SUCCESS);
+      f.queue = container_of(
+         list_first_entry(&f.dev.vk.queues, struct vk_queue, link),
+         struct hk_queue, vk);
+      CHECK(!f.queue->sync.serialize);
+      CHECK(f.queue->sync.exact_prior);
+      CHECK(!f.queue->sync.stage_overlap);
+      CHECK(f.queue->sib.count == 3); /* HK_G17P_SIBLING_QUEUES */
+      fixture_finish(&f);
+
+      /* Legacy drm/asahi (aurora_v2 == NULL) keeps AGX2 serialized. */
+      fixture_init(&f, agx2_chips[i], sib_features);
+      CHECK(f.queue->sync.serialize);
+      CHECK(!f.queue->sync.exact_prior);
+      CHECK(f.queue->sync.stage_overlap);
+      CHECK(f.queue->sib.count == 1);
+      fixture_finish(&f);
+   }
+
+   printf("AGX2 aurora_v2 queue sync flags: PASS\n");
+}
+
+/* One independent dispatch behind the flush for the host's writes. */
+static void
+init_cdm_cmd(struct hk_device *dev, struct vk_command_pool *pool,
+             struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint32_t words[16],
+             uint64_t threads)
+{
+   init_vdm_cmd(dev, pool, cmd, cs, false, false);
+   words[0] = dev->cdm_host_write_flush;
+   cs->type = HK_CS_CDM;
+   cs->start = &words[1];
+   cs->current = cs->end = &words[16];
+   cs->addr = UINT64_C(0x20000400) + HK_HOST_WRITE_FLUSH_SIZE;
+   cs->host_write_flush = true;
+   cs->sib_threads = threads;
+   cs->sync.kind = HK_SYNC_COMPUTE;
+}
+
+/* Submits it with everything up to `done` complete. Whether it started at the
+ * flush, and on which kernel queue. */
+static bool
+submit_flushes(struct test_fixture *f, struct hk_cmd_buffer *cmd, uint64_t done,
+               uint32_t *kernel_queue)
+{
+   struct vk_command_buffer *cmds[1] = {&cmd->vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cmds,
+   };
+   mock_query_handle = f->queue->drm.syncobj;
+   mock_query_value = done;
+   if (f->queue->drm.signalled_value < done)
+      f->queue->drm.signalled_value = done;
+   const unsigned n = recorded_count;
+   CHECK(f->queue->vk.driver_submit(&f->queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == n + 1 && recorded[n].cdm_count == 1);
+   *kernel_queue = recorded[n].queue_id;
+   const uint64_t at = recorded[n].cdm_base - UINT64_C(0x20000400);
+   CHECK(at == 0 || at == HK_HOST_WRITE_FLUSH_SIZE);
+   return at == 0;
+}
+
+/* On AGX2 only work of another kernel queue can hide what the host wrote, and
+ * on drm/aurora one API queue uses three. */
+static void
+test_agx2_sibling_host_write_flush(void)
+{
+   const uint64_t features = DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                             DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                             DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                             DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                             DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS;
+   struct test_fixture f;
+   struct agx_aurora_v2_state v2 = {0};
+   fixture_init_device(&f, AGX_CHIP_G13G, features);
+   f.dev.dev.aurora_v2 = &v2;
+   f.dev.cdm_host_write_flush = 0x600001ffu;
+   float prio = 0.5f;
+   VkDeviceQueueCreateInfo qi = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0,
+      .queueCount = 1,
+      .pQueuePriorities = &prio,
+   };
+   CHECK(hk_queue_init(&f.dev, &qi, 0) == VK_SUCCESS);
+   f.queue = container_of(
+      list_first_entry(&f.dev.vk.queues, struct vk_queue, link),
+      struct hk_queue, vk);
+   CHECK(f.queue->sib.count == 3);
+   f.queue->drm.id = 7;
+   f.queue->drm.timeline_value = f.queue->drm.signalled_value = 10;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer big, small;
+   struct hk_cs big_cs, small_cs;
+   uint32_t big_words[16] = {0}, small_words[16] = {0};
+   init_cdm_cmd(&f.dev, &pool, &big, &big_cs, big_words, 262144);
+   init_cdm_cmd(&f.dev, &pool, &small, &small_cs, small_words, 64);
+
+   const struct {
+      struct hk_cmd_buffer *cmd;
+      uint64_t done;
+      bool primary, flush;
+   } steps[] = {
+      {&big, 10, true, false},    /* 11: nothing runs */
+      {&big, 10, true, false},    /* 12: behind 11 */
+      {&big, 10, true, false},    /* 13: the first in turn is the primary */
+      {&big, 10, false, true},    /* 14: beside 11 to 13, new sibling */
+      {&big, 10, false, true},    /* 15: beside them and 14 */
+      {&big, 10, true, true},     /* 16: the primary, beside 14 and 15 */
+      {&small, 10, true, true},   /* 17: the same without a choice */
+      {&small, 14, true, true},   /* 18: 15 still runs */
+      {&small, 15, true, false},  /* 19: only the primary runs */
+      {&big, 15, false, true},    /* 20: a sibling again */
+      {&big, 20, true, false},    /* 21: nothing runs */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(steps); ++i) {
+      uint32_t id;
+      const bool flush = submit_flushes(&f, steps[i].cmd, steps[i].done, &id);
+      if ((id == 7) != steps[i].primary || flush != steps[i].flush) {
+         fprintf(stderr, "point %u: kernel queue %u, flush %u\n", 11 + i, id,
+                 flush);
+         abort();
+      }
+   }
+
+   vk_object_base_finish(&big.vk.base);
+   vk_object_base_finish(&small.vk.base);
+   fixture_finish(&f);
+   printf("AGX2 sibling host write flush: PASS\n");
+}
+
+/* A queue nobody has waited for is complete where the progress page says so,
+ * and no ioctl is made to learn it. */
+static void
+test_host_write_flush_reads_progress(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G16G, DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
+   struct drm_aurora_queue_progress page = {.completed_timeline = 10};
+   struct agx_aurora_v2_state v2 = {
+      .info.feat_compat = DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+      .queues[0] = {.active = true, .queue_id = 7, .progress = &page},
+   };
+   f.dev.dev.aurora_v2 = &v2;
+   f.dev.cdm_host_write_flush = 0x600215feu;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cmd;
+   struct hk_cs cs;
+   uint32_t words[16] = {0}, id;
+   init_cdm_cmd(&f.dev, &pool, &cmd, &cs, words, 64);
+
+   CHECK(!submit_flushes(&f, &cmd, 10, &id)); /* 11 */
+   CHECK(submit_flushes(&f, &cmd, 10, &id));  /* 12: 11 runs */
+   page.completed_timeline = 11;
+   CHECK(submit_flushes(&f, &cmd, 10, &id));  /* 13: 12 runs */
+   page.completed_timeline = 13;
+   CHECK(!submit_flushes(&f, &cmd, 10, &id)); /* 14: all done */
+   CHECK(f.queue->drm.signalled_value == 13);
+   CHECK(mock_query_calls == 0);
+
+   vk_object_base_finish(&cmd.vk.base);
+   fixture_finish(&f);
+   printf("host write flush reads progress: PASS\n");
+}
+
+/* A reset of the geometry heap that waits for its place in the submission takes
+ * another path to the kernel. A stream without a launch needs nothing. */
+static void
+test_host_write_flush_streams(enum agx_chip chip)
+{
+   struct test_fixture f;
+   fixture_init(&f, chip, DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
+   struct agx_aurora_v2_state v2 = {0};
+   f.dev.dev.aurora_v2 = &v2;
+   f.queue->sync.serialize = false;
+   f.dev.cdm_host_write_flush = 0x600215feu;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cmd;
+   struct hk_cs cs;
+   uint32_t words[16] = {0}, id;
+   init_cdm_cmd(&f.dev, &pool, &cmd, &cs, words, 64);
+
+   cs.sync.heap_reset_only = true;
+   cs.sync.heap_slot = 1;
+   CHECK(hk_sync_cs_is_deferrable_heap_reset(f.queue, &cs));
+   CHECK(!submit_flushes(&f, &cmd, 10, &id)); /* 11: nothing runs */
+   CHECK(submit_flushes(&f, &cmd, 10, &id));  /* 12: 11 runs */
+   cs.sync.heap_reset_only = false;
+   cs.sync.heap_slot = 0;
+
+   CHECK(submit_flushes(&f, &cmd, 10, &id)); /* 13: 11 and 12 run */
+   cs.stats.cmds = 0;
+   cs.stats.flushes = 1;
+   CHECK(!submit_flushes(&f, &cmd, 10, &id));
+
+   vk_object_base_finish(&cmd.vk.base);
+   fixture_finish(&f);
+   printf("%s host write flush of heap resets and empty streams: PASS\n",
+          agx_chip_name(chip));
+}
+
 int
 main(void)
 {
@@ -840,6 +1077,11 @@ main(void)
    test_pending_empty_wait_and_coexistence_with_own_wait();
    test_empty_wait_and_signal_folding();
    test_queue_wait_idle_waits_on_empty_wait_syncobj();
+   test_agx2_aurora_v2_queue_sync_flags();
+   test_agx2_sibling_host_write_flush();
+   test_host_write_flush_reads_progress();
+   test_host_write_flush_streams(AGX_CHIP_G16G);
+   test_host_write_flush_streams(AGX_CHIP_G17P);
    printf("test-hk-empty-wait-syncobj: ALL PASS\n");
    return 0;
 }

@@ -338,6 +338,11 @@ typedef struct shader_info {
     */
    bool maximally_reconverges:1;
 
+   /**
+    * SPV_EXT_shader_64bit_indexing (OpExecutionMode Shader64BitIndexingEXT)
+    */
+   bool shader_64bit_indexing:1;
+
    /* Use ACO instead of LLVM on AMD. */
    bool use_aco_amd:1;
 

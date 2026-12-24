@@ -495,7 +495,7 @@ test_robustness_disabled_and_null_only(void)
       CHECK(eff.storage_buffers ==
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
       const nir_address_format fmt = hk_buffer_addr_format(
-         eff.storage_buffers, eff.null_storage_buffer_descriptor, false);
+         eff.storage_buffers, eff.null_storage_buffer_descriptor, false, false);
       CHECK(fmt == nir_address_format_64bit_global_32bit_offset);
 
       CHECK(!hk_nir_lower_bounded_ssbo_vector_stores(nir, eff.storage_buffers,
@@ -525,7 +525,7 @@ test_robustness_disabled_and_null_only(void)
       CHECK(eff.storage_buffers ==
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
       const nir_address_format fmt = hk_buffer_addr_format(
-         eff.storage_buffers, eff.null_storage_buffer_descriptor, false);
+         eff.storage_buffers, eff.null_storage_buffer_descriptor, false, false);
       CHECK(fmt == nir_address_format_64bit_bounded_global);
 
       CHECK(hk_nir_lower_bounded_ssbo_vector_stores(nir, eff.storage_buffers,
@@ -565,7 +565,7 @@ test_device_robustness_disabled_enforces_raw_access_bounds(void)
       CHECK(eff.storage_buffers ==
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
       const nir_address_format fmt = hk_buffer_addr_format(
-         eff.storage_buffers, eff.null_storage_buffer_descriptor, false);
+         eff.storage_buffers, eff.null_storage_buffer_descriptor, false, false);
       CHECK(fmt == nir_address_format_64bit_bounded_global);
 
       CHECK(hk_nir_lower_bounded_ssbo_vector_stores(nir, eff.storage_buffers,
@@ -604,7 +604,7 @@ test_device_robustness_disabled_enforces_raw_access_bounds(void)
       CHECK(eff.storage_buffers ==
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
       const nir_address_format fmt = hk_buffer_addr_format(
-         eff.storage_buffers, eff.null_storage_buffer_descriptor, false);
+         eff.storage_buffers, eff.null_storage_buffer_descriptor, false, false);
       CHECK(fmt == nir_address_format_64bit_bounded_global);
 
       CHECK(hk_nir_lower_bounded_ssbo_vector_stores(nir, eff.storage_buffers,
@@ -672,7 +672,7 @@ test_device_robustness_disabled_enforces_raw_access_bounds(void)
       CHECK(eff.storage_buffers ==
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
       const nir_address_format fmt = hk_buffer_addr_format(
-         eff.storage_buffers, eff.null_storage_buffer_descriptor, false);
+         eff.storage_buffers, eff.null_storage_buffer_descriptor, false, false);
       CHECK(fmt == nir_address_format_64bit_bounded_global);
 
       CHECK(hk_nir_lower_bounded_ssbo_vector_stores(nir, eff.storage_buffers,

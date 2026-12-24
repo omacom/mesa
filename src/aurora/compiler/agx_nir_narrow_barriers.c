@@ -426,6 +426,28 @@ agx_nir_narrow_subgroup0_barriers(nir_shader *shader)
    if (!impl)
       return false;
 
+   /* Cheap zero-alloc pre-scan: skip divergence analysis and allocations when
+    * the shader has no plain shared barriers (or contains calls / non-plain
+    * barriers).
+    */
+   bool has_plain_barrier = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call)
+            return false;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_barrier)
+            continue;
+         if (!plain_shared_barrier(intr))
+            return false;
+         has_plain_barrier = true;
+      }
+   }
+   if (!has_plain_barrier)
+      return false;
+
    nir_divergence_analysis(shader);
 
    /* Every barrier, in program order; all in one uniform list outside loops. */

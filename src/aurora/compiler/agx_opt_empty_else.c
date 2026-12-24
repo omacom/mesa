@@ -90,6 +90,9 @@ match_block(agx_block *blk)
 void
 agx_opt_empty_else(agx_context *ctx)
 {
+   if (list_is_empty(&ctx->blocks) || list_is_singular(&ctx->blocks))
+      return;
+
    agx_foreach_block(ctx, blk) {
       if (match_block(blk)) {
          agx_instr *else_instr = agx_first_instr(blk);

@@ -12,6 +12,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
+#include "hk_memory_budget.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
 
@@ -23,6 +24,7 @@
 #include "aurora/lib/agx_device.h"
 #include "util/log.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -39,19 +41,29 @@
  * (tens of MiB per call) are covered. Smaller allocations always pass:
  * below the reserve every vkAllocateMemory would fail, including ones the
  * compositor needs. heapBudget leaves out the same reserve.
+ *
+ * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
+ * anonymous pages that kswapd has not yet reclaimed under default
+ * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
+ * with conservative SwapFree credit (capped for ~2:1 zram compression and
+ * withheld below the reserve / 8 physical RAM floor) so allocations are not
+ * rejected prematurely while swap remains unused.
  */
-#define HK_MEMORY_RESERVE_MIN   (1ull << 30)
-#define HK_MEMORY_CHECK_MIN     (1ull << 20)
+#define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
+
+static simple_mtx_t hk_meminfo_cache_lock = SIMPLE_MTX_INITIALIZER;
+static int64_t hk_meminfo_cache_ns;
+static uint64_t hk_meminfo_cache_available;
+static bool hk_meminfo_cache_valid;
 
 uint64_t
 hk_memory_reserve(void)
 {
    uint64_t total;
-   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
-   if (os_get_total_physical_memory(&total))
-      reserve = MAX2(reserve, total / 50);
+   if (!os_get_total_physical_memory(&total))
+      total = 0;
 
-   return reserve;
+   return hk_memory_reserve_for_total(total);
 }
 
 static bool
@@ -62,12 +74,56 @@ hk_system_memory_fits(uint64_t size)
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
 
-   /* If the kernel does not tell us, only the heap limit applies. */
-   if (!os_get_available_system_memory(&available))
-      return true;
+   uint64_t total_ram;
+   if (!os_get_total_physical_memory(&total_ram))
+      total_ram = 0;
 
-   const uint64_t reserve = hk_memory_reserve();
-   return available >= reserve && size <= available - reserve;
+   const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   if (hk_meminfo_cache_valid && now >= hk_meminfo_cache_ns &&
+       now - hk_meminfo_cache_ns < HK_MEMINFO_CACHE_TTL_NS &&
+       hk_meminfo_cache_available >= reserve &&
+       size <= hk_meminfo_cache_available - reserve &&
+       size <= hk_meminfo_cache_available / 2) {
+      hk_meminfo_cache_available -= size;
+      simple_mtx_unlock(&hk_meminfo_cache_lock);
+      return true;
+   }
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+
+   /* If the kernel does not tell us, only the heap limit applies. */
+   if (!os_get_available_system_memory(&available)) {
+      simple_mtx_lock(&hk_meminfo_cache_lock);
+      hk_meminfo_cache_valid = false;
+      simple_mtx_unlock(&hk_meminfo_cache_lock);
+      return true;
+   }
+
+   const bool ram_fits =
+      hk_system_memory_budget_allows(size, available, 0, total_ram);
+   bool fits = ram_fits;
+   if (!ram_fits) {
+      uint64_t swap_free;
+      if (hk_get_free_swap_memory(&swap_free) && swap_free > 0)
+         fits = hk_system_memory_budget_allows(size, available, swap_free,
+                                               total_ram);
+   }
+
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   if (ram_fits) {
+      hk_meminfo_cache_available = available - size;
+      hk_meminfo_cache_ns = now;
+      hk_meminfo_cache_valid = true;
+   } else {
+      /* Never cache swap-backed or refused admissions: re-check live
+       * MemAvailable and SwapFree on the next allocation so drops below the
+       * physical RAM floor and BO-cache eviction retries stay accurate. */
+      hk_meminfo_cache_valid = false;
+   }
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+   return fits;
 }
 
 static bool
@@ -518,16 +574,15 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (pAllocateInfo->allocationSize > UINT64_MAX - (alignment - 1))
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   /* No size beyond the heap can be satisfied. Refuse it before creating a
-    * BO: a request whose page rounding below wraps to 0 would otherwise
-    * reach agx_bo_create() as a 0-byte BO and fail in the kernel. */
-   if (!(fd_info && fd_info->handleType) &&
-       pAllocateInfo->allocationSize > heap->allocation_limit) {
+   /* VUID-vkAllocateMemory-pAllocateInfo-01713 applies to each request.
+    * Cumulative allocations are checked separately against UMA capacity.
+    */
+   if (pAllocateInfo->allocationSize > heap->size) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "allocationSize %" PRIu64 " exceeds heap %u allocation limit "
+                       "allocationSize %" PRIu64 " exceeds heap %u size "
                        "(%" PRIu64 " bytes)",
-                       (uint64_t)pAllocateInfo->allocationSize,
-                       type->heapIndex, (uint64_t)heap->allocation_limit);
+                       (uint64_t)pAllocateInfo->allocationSize, type->heapIndex,
+                       (uint64_t)heap->size);
    }
 
    /* The spec requires allocationSize > 0 when nothing is imported
@@ -538,6 +593,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * VK_ERROR_OUT_OF_DEVICE_MEMORY. */
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
+   if (aligned_size != (size_t)aligned_size) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "aligned allocationSize %" PRIu64 " exceeds %u-bit "
+                       "address space",
+                       aligned_size, (unsigned)(sizeof(size_t) * 8));
+   }
    uint64_t used = p_atomic_read(heap->used);
    uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
    if (used > limit || aligned_size > limit - used)
@@ -548,6 +609,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   mem->cover_notes = dev->cover_notes;
    mem->map = NULL;
    if (fd_info && fd_info->handleType) {
       assert(
@@ -878,6 +940,12 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
 
+   if (mem->cover_size) {
+      simple_mtx_lock(&dev->image_va_binds_lock);
+      rb_tree_remove(&dev->cover_inputs, &mem->cover_node);
+      simple_mtx_unlock(&dev->image_va_binds_lock);
+   }
+
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
    if (dev->host_qcopy_enabled && mem->copy_map &&
@@ -925,6 +993,12 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   while (mem->cover_shadows) {
+      struct hk_cover_shadow *shadow = mem->cover_shadows;
+      mem->cover_shadows = shadow->next;
+      hk_cover_shadow_unref(shadow);
+   }
+   util_dynarray_fini(&mem->cover_writes);
    simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
@@ -1020,6 +1094,7 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    }
 
    assert(!fixed_addr || mem->map == fixed_addr);
+   p_atomic_set(&mem->cover_mapped, true);
    *ppData = mem->map + offset;
 
    return VK_SUCCESS;
@@ -1034,6 +1109,7 @@ hk_UnmapMemory2KHR(VkDevice device,
    if (mem == NULL)
       return VK_SUCCESS;
 
+   p_atomic_set(&mem->cover_mapped, false);
    if (mem->map_owned) {
       if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
          VK_FROM_HANDLE(hk_device, dev, device);
@@ -1145,6 +1221,202 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
    return hk_device_memory_addr(memory);
+}
+
+/* A write recorded before an input alias is created, or through an alias
+ * destroyed before submission, still matters. Keep the union on the backing
+ * allocation. Half-open intervals may touch without aliasing. */
+struct hk_cover_write {
+   uint64_t lo, hi;
+   enum hk_cover_write_cause cause;
+   struct hk_cover_copy_note copy;
+};
+
+/* First interval ending at or after lo. */
+static unsigned
+hk_cover_lower_bound(const struct hk_cover_write *ranges, unsigned count,
+                     uint64_t lo)
+{
+   unsigned first = 0;
+   while (first < count) {
+      unsigned mid = first + (count - first) / 2;
+      if (ranges[mid].hi < lo)
+         first = mid + 1;
+      else
+         count = mid;
+   }
+   return first;
+}
+
+/* Notes need the first cause for each byte. Keep existing intervals and
+ * insert only uncovered gaps, even when one write bridges several causes.
+ * The normal path below still coalesces the entire union. */
+static void
+hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
+                   enum hk_cover_write_cause cause, struct hk_cover_copy_note copy)
+{
+   struct util_dynarray *writes = &mem->cover_writes;
+   struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, lo + 1);
+   while (lo < hi) {
+      if (i < count && ranges[i].lo <= lo) {
+         lo = ranges[i++].hi;
+         continue;
+      }
+      const uint64_t end = i < count ? MIN2(hi, ranges[i].lo) : hi;
+      if (!util_dynarray_resize(writes, struct hk_cover_write, count + 1)) {
+         hk_cover_note_write(mem, HK_COVER_WRITE_OOM);
+         return;
+      }
+      ranges = writes->data;
+      memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
+      ranges[i++] = (struct hk_cover_write){lo, end, cause, copy};
+      count++;
+      lo = end;
+   }
+}
+
+static const char *
+hk_cover_write_miss(const struct hk_device_memory *mem,
+                    enum hk_cover_write_cause cause)
+{
+   if (cause == HK_COVER_WRITE_USAGE)
+      return "usage";
+   if (cause == HK_COVER_WRITE_IMAGE)
+      return "image_alias";
+   if (likely(!mem->cover_notes))
+      return "gpu_written";
+
+   switch (cause) {
+   case HK_COVER_WRITE_BIND: return "gpu_written(bind)";
+   case HK_COVER_WRITE_SPARSE: return "gpu_written(sparse)";
+   case HK_COVER_WRITE_COPY: return "gpu_written(copy)";
+   case HK_COVER_WRITE_FILL: return "gpu_written(fill)";
+   case HK_COVER_WRITE_UPDATE: return "gpu_written(update)";
+   case HK_COVER_WRITE_MARKER: return "gpu_written(marker)";
+   case HK_COVER_WRITE_QUERY: return "gpu_written(query)";
+   case HK_COVER_WRITE_STORAGE: return "gpu_written(storage)";
+   case HK_COVER_WRITE_XFB: return "gpu_written(xfb)";
+   case HK_COVER_WRITE_BDA: return "gpu_written(bda)";
+   case HK_COVER_WRITE_OOM: return "gpu_written(oom)";
+   default: return "gpu_written";
+   }
+}
+
+void
+hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
+                    uint64_t size, enum hk_cover_write_cause cause)
+{
+   hk_cover_note_range_ex(mem, offset, size, cause, (struct hk_cover_copy_note){0});
+}
+
+void
+hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
+                       uint64_t size, enum hk_cover_write_cause cause,
+                       struct hk_cover_copy_note copy)
+{
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return;
+   if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
+      hk_cover_note_write(mem, cause);
+      return;
+   }
+
+   simple_mtx_lock(&mem->shader_reach.lock);
+   /* The proof belongs to one upload, even if a later draw binds only a
+    * subrange. A conflicting write may race publication of a pending copy. */
+   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
+      if (s->offset < offset + size && offset < s->offset + s->size)
+         s->invalid = true;
+   }
+   if (unlikely(mem->cover_notes)) {
+      hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      return;
+   }
+   struct util_dynarray *writes = &mem->cover_writes;
+   struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned first = hk_cover_lower_bound(ranges, count, offset);
+   unsigned end = first;
+   uint64_t hi = offset + size;
+   while (end < count && ranges[end].lo <= hi) {
+      offset = MIN2(offset, ranges[end].lo);
+      hi = MAX2(hi, ranges[end].hi);
+      if (ranges[end].cause == HK_COVER_WRITE_USAGE)
+         cause = HK_COVER_WRITE_USAGE;
+      end++;
+   }
+   if (end != first + 1) {
+      unsigned n = count - (end - first) + 1;
+      if (!util_dynarray_resize(writes, struct hk_cover_write, n)) {
+         hk_cover_note_write(mem, HK_COVER_WRITE_OOM);
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return;
+      }
+      ranges = writes->data;
+      memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
+   }
+   ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
+   simple_mtx_unlock(&mem->shader_reach.lock);
+}
+
+struct hk_cover_copy_note
+hk_cover_copy_detail(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
+{
+   struct hk_cover_copy_note note = {0};
+   if (!mem || !mem->cover_notes)
+      return note;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      note = ranges[i].copy;
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return note;
+}
+
+const char *
+hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
+{
+   const uint8_t cause = p_atomic_read(&mem->cover_gpu_written);
+   if (cause)
+      return hk_cover_write_miss(mem, cause);
+   const char *miss = NULL;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      miss = hk_cover_write_miss(mem, ranges[i].cause);
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return miss;
+}
+
+/* Resolve descriptor addresses while the allocation is pinned by the tree
+ * lock. Unresolved or alternate addresses require the physical-write veto. */
+void
+hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
+{
+   if (!addr || !size || !dev->dev.ops.bo_mmap_independent)
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   struct rb_node *node =
+      rb_tree_search(&dev->cover_inputs, &addr, hk_cover_input_compare);
+   if (node) {
+      struct hk_device_memory *mem =
+         rb_node_data(struct hk_device_memory, node, cover_node);
+      hk_cover_note_range(mem, addr - hk_device_memory_addr(mem), size,
+                          HK_COVER_WRITE_BDA);
+   } else {
+      p_atomic_set(&dev->cover_physical_writes, true);
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
 }
 
 /* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:

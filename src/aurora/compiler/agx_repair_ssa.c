@@ -261,7 +261,29 @@ resolve_trivial_phis(const agx_index *remap, agx_index x)
 static void
 agx_opt_trivial_phi(agx_context *ctx)
 {
-   agx_index *remap = calloc(ctx->alloc, sizeof(*remap));
+   if (!ctx->alloc || list_is_singular(&ctx->blocks))
+      return;
+
+   bool has_phi = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_phi_in_block(block, phi) {
+         has_phi = true;
+         break;
+      }
+      if (has_phi)
+         break;
+   }
+   if (!has_phi)
+      return;
+
+   agx_index stack_remap[1024];
+   agx_index *remap = ctx->alloc <= ARRAY_SIZE(stack_remap)
+                         ? stack_remap
+                         : calloc(ctx->alloc, sizeof(*remap));
+   if (!remap)
+      return;
+   if (remap == stack_remap)
+      memset(stack_remap, 0, ctx->alloc * sizeof(*remap));
    bool removed = false;
 
    /* Removing a trivial phi never makes another phi non-trivial, so resolve
@@ -338,15 +360,61 @@ agx_opt_trivial_phi(agx_context *ctx)
       }
    }
 
-   free(remap);
+   if (remap != stack_remap)
+      free(remap);
 }
 
 void
 agx_repair_ssa(agx_context *ctx)
 {
-   struct repair_block *blocks = calloc(ctx->num_blocks, sizeof(*blocks));
-
    unsigned n = ctx->alloc;
+   if (!n)
+      return;
+
+   uint8_t stack_def_count[2048];
+   uint8_t *def_count = n <= ARRAY_SIZE(stack_def_count)
+                           ? stack_def_count
+                           : calloc(n, sizeof(*def_count));
+   if (def_count == stack_def_count)
+      memset(stack_def_count, 0, n * sizeof(*def_count));
+   bool any_multi_def = false;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            unsigned handle = I->dest[d].value;
+            assert(handle < n);
+            if (def_count[handle] < 2 && ++def_count[handle] == 2)
+               any_multi_def = true;
+         }
+      }
+   }
+
+   if (!any_multi_def) {
+      if (def_count != stack_def_count)
+         free(def_count);
+      if (!list_is_singular(&ctx->blocks)) {
+         agx_foreach_block(ctx, block) {
+            agx_foreach_phi_in_block(block, phi) {
+               phi->dest[0].kill = false;
+               agx_foreach_src(phi, s) {
+                  phi->src[s].kill = false;
+               }
+            }
+         }
+         agx_opt_trivial_phi(ctx);
+      }
+      agx_reindex_ssa(ctx);
+      return;
+   }
+
+   struct repair_block stack_blocks[128];
+   struct repair_block *blocks =
+      ctx->num_blocks <= ARRAY_SIZE(stack_blocks)
+         ? stack_blocks
+         : calloc(ctx->num_blocks, sizeof(*blocks));
+   if (blocks == stack_blocks)
+      memset(stack_blocks, 0, ctx->num_blocks * sizeof(*blocks));
 
    agx_foreach_block(ctx, block) {
       struct repair_ctx rctx = {
@@ -360,7 +428,8 @@ agx_repair_ssa(agx_context *ctx)
          if (I->op != AGX_OPCODE_PHI) {
             agx_foreach_ssa_src(I, s) {
                assert(I->src[s].value < n);
-               agx_replace_src(I, s, resolve_read(&rctx, block, I->src[s]));
+               if (def_count[I->src[s].value] > 1)
+                  agx_replace_src(I, s, resolve_read(&rctx, block, I->src[s]));
             }
          }
 
@@ -372,6 +441,9 @@ agx_repair_ssa(agx_context *ctx)
                assert(I->op == AGX_OPCODE_PHI);
                continue;
             }
+
+            if (def_count[handle] <= 1)
+               continue;
 
             I->dest[d] =
                agx_replace_index(I->dest[d], agx_temp_like(ctx, I->dest[d]));
@@ -408,10 +480,12 @@ agx_repair_ssa(agx_context *ctx)
             /* Phis (uniquely) read their sources in their corresponding
              * predecessors, so chain through for that.
              */
+            assert(phi->src[s].value < n);
+            if (def_count[phi->src[s].value] <= 1)
+               continue;
+
             agx_block *read_block =
                *util_dynarray_element(&block->predecessors, agx_block *, s);
-
-            assert(phi->src[s].value < n);
 
             struct repair_ctx rctx = {
                .shader = ctx,
@@ -427,7 +501,10 @@ agx_repair_ssa(agx_context *ctx)
 
    for (unsigned i = 0; i < ctx->num_blocks; ++i)
       free(blocks[i].defs.entries);
-   free(blocks);
+   if (blocks != stack_blocks)
+      free(blocks);
+   if (def_count != stack_def_count)
+      free(def_count);
 
    agx_opt_trivial_phi(ctx);
    agx_reindex_ssa(ctx);

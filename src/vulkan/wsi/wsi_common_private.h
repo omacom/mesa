@@ -84,6 +84,9 @@ struct wsi_drm_image_params {
     * composited.
     */
    bool linear_scanout_fallback;
+
+   /* DRI3 window modifiers on Xwayland may be scanout-only. */
+   bool xwayland;
 };
 
 struct wsi_dxgi_image_params {

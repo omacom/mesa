@@ -1,0 +1,130 @@
+name: flatpak-gl
+
+# Builds org.freedesktop.Platform.GL.aurora (Aurora Mesa for Flatpak apps) once
+# for each Mesa commit the distributions pin. It is linked against the
+# Freedesktop runtimes, not against a distribution, so Fedora, ALARM, Debian and
+# Ubuntu package the same files instead of compiling them again.
+#
+# When you move a Mesa pin, start it first:
+#   gh workflow run flatpak-gl.yml -R aurora-silicon/mesa -f commit=<sha>
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Mesa commit on aurora-wip or rtb-1 (empty = every pinned commit without a payload)
+        required: false
+        type: string
+  schedule:
+    - cron: '7,37 * * * *'
+  pull_request:
+    paths:
+      - .github/flatpak-gl/**
+      - .github/workflows/flatpak-gl.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    # The payloads are published in Aurora's repository only, so forks skip this.
+    if: github.repository == 'aurora-silicon/mesa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commits: ${{ steps.plan.outputs.commits }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT == pull_request ]]; then
+            # A recipe change is tested on the commit the PR is based on.
+            commits=$(printf '["%s"]' "$BASE")
+          else
+            commits=$(python3 .github/flatpak-gl/plan.py ${COMMIT:+--commit "$COMMIT"})
+          fi
+          echo "To build: $commits"
+          echo "commits=$commits" >> "$GITHUB_OUTPUT"
+
+  build:
+    # Packages wait for a running job by this name.
+    name: build (${{ matrix.commit }})
+    needs: plan
+    if: needs.plan.outputs.commits != '[]'
+    # The free hosted runner is enough: about 30 minutes for both runtimes.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(needs.plan.outputs.commits) }}
+    concurrency:
+      group: flatpak-gl-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}-${{ matrix.commit }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      COMMIT: ${{ matrix.commit }}
+      IMAGE: ghcr.io/aurora-silicon/mesa-ci:flatpak-gl-${{ matrix.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Skip a payload that another run published
+        id: published
+        if: github.event_name != 'pull_request'
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "$IMAGE exists"
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build both runtime branches
+        if: steps.published.outputs.yes != 'true'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          mkdir -p out
+          docker run --rm --privileged -v "$PWD:/src" -w /src \
+            registry.fedoraproject.org/fedora:44 \
+            bash .github/flatpak-gl/build-payload.sh "$COMMIT" out/flatpak-gl.tar
+          sudo chown -R "$(id -u):$(id -g)" out
+      - name: Attest the payload
+        if: steps.published.outputs.yes != 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/aurora-wip'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/flatpak-gl.tar
+      - name: Publish the payload
+        if: steps.published.outputs.yes != 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/aurora-wip'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf 'FROM scratch\nCOPY flatpak-gl.tar /flatpak-gl.tar\nCMD ["none"]\n' > out/Containerfile
+          docker build --platform linux/arm64 -f out/Containerfile \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            --tag "$IMAGE" out
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+      - name: Keep the pull request's payload
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-gl-pr
+          path: out/flatpak-gl.tar
+          compression-level: 0
+          retention-days: 3

@@ -5,6 +5,7 @@
 
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
+#include "util/u_math.h"
 #include "agx_nir.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -21,37 +22,45 @@
  *    `(y * stride + border + x) + v * stride + u` collapse to a single
  *    in-loop `iadd(row_base, u)`.
  *
- * 2. Loop-invariant MAC reduction factoring:
+ * 2. Loop-invariant MAC & shift reduction factoring (16- and 32-bit):
  *    In a single-body top-tested loop, rewrites
  *
  *      acc = acc0;
- *      for (...) { acc += inv * val; }
+ *      for (...) { acc +/-= inv * val; }   (or `acc +/-= val << k`)
  *
  *    into
  *
- *      sum = 0;
+ *      sum = 0;                            (or reuses a companion sum +/-= val)
  *      for (...) { sum += val; }
- *      acc = acc0 + inv * sum;
+ *      acc = acc0 +/- inv * delta_sum;     (or `acc0 +/- (delta_sum << k)`)
  *
  *    In modular two's-complement integer arithmetic (mod 2^B), multiplication
- *    distributes over addition exactly regardless of signedness or wraparound.
+ *    and constant/invariant left shifts distribute over addition and
+ *    subtraction exactly regardless of signedness or wraparound.
  *
- * 3. Linear-IV MAC strength reduction (when a companion `sum += val` exists):
- *    For a unit-stepped induction variable `iv` (`iv_next = iv + 1`) in the
- *    same single-body top-tested loop, rewrites
+ * 3. Linear-IV MAC strength reduction (when a companion `sum +/-= val` exists):
+ *    For a loop-invariant-stepped induction variable `iv` (`iv_next = iv +/- step`)
+ *    in the same single-body top-tested loop (16- or 32-bit), rewrites
  *
  *      m = m0;
- *      for (iv = iv0; cond(iv); iv += 1) { m += iv * val; sum += val; }
+ *      for (iv = iv0; cond(iv); iv += step) { m +/-= iv * val; sum +/-= val; }
  *
- *    using the exact modular prefix-sum identity:
- *      w_0 = 0, s_0 = 0;
- *      w_{i+1} = w_i + s_i, s_{i+1} = s_i + val_i;
- *      sum_{i=0}^{N-1} (iv0 + i) * val_i == (iv_exit - 1) * s_N - w_N (mod 2^32)
+ *    using the exact modular Abel prefix-sum identity:
+ *      w_0 = 0, s_0 = sum_0;
+ *      w_{i+1} = w_i + s_i, s_{i+1} = s_i + sigma * val_i;  (sigma in {+1, -1})
+ *      sum_{i=0}^{N-1} (iv0 + i * step) * val_i
+ *        == (iv_exit - step) * delta_N - step * w_delta_N   (mod 2^B)
+ *
+ *    where delta_N = sigma * (s_N - sum_0), and w_delta_N = sigma * w_N when
+ *    sum_0 == 0 (valid for any loop-invariant `step`), or
+ *    w_delta_N = sigma * (w_N - N * sum_0) when step == +/-1 (where N is exact
+ *    mod 2^B from iv_exit - iv_0). Multiple linear-IV MACs over the same
+ *    companion `sum_phi` share a single prefix accumulator `w_phi`.
  *
  *    This eliminates the per-iteration multiply on `m` and replaces it with
  *    `w += s` scheduled at the top of the loop body with zero dependency on
  *    `val` (hiding memory load latency). Exact for all N >= 0, including N = 0
- *    (where s_0 = w_0 = 0).
+ *    (where delta_0 = w_delta_0 = 0).
  */
 
 #define MAX_ADD_TERMS 16u
@@ -296,9 +305,12 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
    nir_block *pre = nir_loop_predecessor_block(loop);
    if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
       return false;
-   void *mem_ctx = ralloc_context(NULL);
-   struct hash_table *inv_memo = _mesa_pointer_hash_table_create(mem_ctx);
-   struct hash_table *remap = _mesa_pointer_hash_table_create(mem_ctx);
+   void *mem_ctx = NULL;
+   struct hash_table *inv_memo = NULL;
+   struct hash_table *remap = NULL;
+   struct add_term terms_stack[MAX_ADD_TERMS];
+   struct util_dynarray terms;
+   util_dynarray_init_from_stack(&terms, terms_stack, sizeof(terms_stack));
    bool progress = false;
 
    nir_builder b_pre = nir_builder_at(nir_before_cf_node(&loop->cf_node));
@@ -329,14 +341,18 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
             }
          }
 
-         struct util_dynarray terms;
-         util_dynarray_init(&terms, mem_ctx);
+         util_dynarray_clear(&terms);
          if (!collect_add_terms(&root->def, 0, blk, pre, &terms, true))
             continue;
 
          unsigned n = util_dynarray_num_elements(&terms, struct add_term);
          if (n < 3)
             continue;
+
+         if (!mem_ctx) {
+            mem_ctx = ralloc_context(NULL);
+            inv_memo = _mesa_pointer_hash_table_create(mem_ctx);
+         }
 
          unsigned inv_count = 0, var_count = 0;
          bool has_compound_inv = false;
@@ -366,6 +382,8 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
             continue;
 
          /* Materialize invariant sum in loop preheader. */
+         if (!remap)
+            remap = _mesa_pointer_hash_table_create(mem_ctx);
          nir_def *inv_sum = NULL;
          for (unsigned i = 0; i < n; i++) {
             if (!arr[i].is_inv)
@@ -414,7 +432,9 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
       }
    }
 
-   ralloc_free(mem_ctx);
+   util_dynarray_fini(&terms);
+   if (mem_ctx)
+      ralloc_free(mem_ctx);
    return progress;
 }
 
@@ -438,12 +458,13 @@ block_has_pred(nir_block *blk, nir_block *pred)
    return false;
 }
 
-/* Verify that `loop` is a canonical single-body top-tested loop:
+/* Dominance-free structural check for a canonical single-body top-tested loop:
  *   header -> if (exit) { break } else { empty } -> straight_line_body
- * with a single exit block dominated by header. */
+ * with a single exit block. */
 static bool
-match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
-                             nir_block **out_body, nir_block **out_exit)
+match_simple_top_tested_loop_structural(nir_loop *loop, nir_block **out_hdr,
+                                        nir_block **out_body,
+                                        nir_block **out_exit)
 {
    if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
       return false;
@@ -509,10 +530,9 @@ match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
        !block_has_pred(exit_blk, brk_blk))
       return false;
 
-   /* Header must have exactly 2 predecessors: reachable preheader and body. */
+   /* Header must have exactly 2 predecessors: non-jumping preheader and body. */
    nir_block *pre = nir_loop_predecessor_block(loop);
-   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre) ||
-       nir_block_is_unreachable(hdr) || nir_block_is_unreachable(body) ||
+   if (nir_block_ends_in_jump(pre) ||
        util_dynarray_num_elements(&hdr->predecessors, nir_block *) != 2 ||
        !block_has_pred(hdr, pre) || !block_has_pred(hdr, body))
       return false;
@@ -523,56 +543,170 @@ match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
    return true;
 }
 
-/* Match `acc_next = acc_phi + a * b` (either `iadd(acc_phi, imul(a, b))` or
- * `imadshl_agx(a, b, acc_phi, 0)`). */
+/* Verify that `loop` is a canonical single-body top-tested loop:
+ *   header -> if (exit) { break } else { empty } -> straight_line_body
+ * with a single exit block dominated by header. */
+static bool
+match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
+                             nir_block **out_body, nir_block **out_exit)
+{
+   nir_block *hdr, *body, *exit_blk;
+   if (!match_simple_top_tested_loop_structural(loop, &hdr, &body, &exit_blk))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_is_unreachable(pre) || nir_block_is_unreachable(hdr) ||
+       nir_block_is_unreachable(body))
+      return false;
+
+   *out_hdr = hdr;
+   *out_body = body;
+   *out_exit = exit_blk;
+   return true;
+}
+
+enum mac_kind {
+   MAC_KIND_NONE = 0,
+   MAC_KIND_MUL,
+   MAC_KIND_SHL,
+};
+
+struct mac_update {
+   enum mac_kind kind;
+   bool is_sub;
+   nir_scalar a; /* MAC_KIND_MUL: factor a; MAC_KIND_SHL: shifted value */
+   nir_scalar b; /* MAC_KIND_MUL: factor b; MAC_KIND_SHL: shift amount */
+};
+
+static bool
+scalar_is_def(nir_scalar s, const nir_def *def)
+{
+   return s.def == def && s.comp == 0;
+}
+
+static bool
+scalar_is_const_val(nir_scalar s, uint64_t val, unsigned bit_size)
+{
+   s = nir_scalar_chase_movs(s);
+   return nir_scalar_is_const(s) &&
+          (nir_scalar_as_uint(s) & BITFIELD64_MASK(bit_size)) == val;
+}
+
+/* Match `acc_next = acc_phi +/- a * b` or `acc_phi +/- (a << b)` in `body`:
+ *   - `imadshl_agx(a, b, acc_phi, 0)`
+ *   - `imadshl_agx(acc_phi, 1, val, k)` / `imsubshl_agx(acc_phi, 1, val, k)`
+ *   - `iadd(acc_phi, imul(a, b))` / `isub(acc_phi, imul(a, b))`
+ *   - `iadd(acc_phi, ineg(imul(a, b)))`
+ *   - `iadd(acc_phi, ishl(val, k))` / `isub(acc_phi, ishl(val, k))`
+ *   - `iadd(acc_phi, ineg(ishl(val, k)))`
+ */
 static bool
 match_mac_update(nir_def *acc_next, nir_def *acc_phi, nir_block *body,
-                 nir_def **out_a, nir_def **out_b)
+                 struct mac_update *out)
 {
    nir_instr *instr = nir_def_instr(acc_next);
    if (instr->block != body || instr->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->def.num_components != 1 ||
-       (alu->def.bit_size != 16 && alu->def.bit_size != 32))
+   const unsigned bit_size = alu->def.bit_size;
+   if (alu->def.num_components != 1 || (bit_size != 16 && bit_size != 32))
       return false;
 
-   if (alu->op == nir_op_imadshl_agx &&
-       nir_src_is_const(alu->src[3].src) &&
-       nir_src_comp_as_uint(alu->src[3].src, alu->src[3].swizzle[0]) == 0 &&
-       alu->src[2].src.ssa == acc_phi &&
-       alu->src[2].swizzle[0] == 0 &&
-       alu->src[0].swizzle[0] == 0 &&
-       alu->src[1].swizzle[0] == 0 &&
-       alu->src[0].src.ssa->num_components == 1 &&
-       alu->src[1].src.ssa->num_components == 1) {
-      *out_a = alu->src[0].src.ssa;
-      *out_b = alu->src[1].src.ssa;
-      return true;
+   if (alu->op == nir_op_imadshl_agx || alu->op == nir_op_imsubshl_agx) {
+      nir_scalar s0 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+      nir_scalar s1 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+      nir_scalar s2 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[2].src.ssa, alu->src[2].swizzle[0]));
+      nir_scalar s3 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[3].src.ssa, alu->src[3].swizzle[0]));
+
+      /* imadshl_agx(a, b, acc_phi, 0) == a * b + acc_phi.
+       * Do not match imsubshl_agx(a, b, acc_phi, 0) == a * b - acc_phi. */
+      if (alu->op == nir_op_imadshl_agx && scalar_is_def(s2, acc_phi) &&
+          scalar_is_const_val(s3, 0, s3.def->bit_size) &&
+          s0.def->bit_size == bit_size && s1.def->bit_size == bit_size) {
+         *out = (struct mac_update){
+            .kind = MAC_KIND_MUL,
+            .is_sub = false,
+            .a = s0,
+            .b = s1,
+         };
+         return true;
+      }
+
+      /* imadshl_agx(acc_phi, 1, val, k) == acc_phi + (val << k)
+       * imsubshl_agx(acc_phi, 1, val, k) == acc_phi - (val << k) */
+      if (((scalar_is_def(s0, acc_phi) && scalar_is_const_val(s1, 1, bit_size)) ||
+           (scalar_is_def(s1, acc_phi) && scalar_is_const_val(s0, 1, bit_size))) &&
+          s2.def->bit_size == bit_size) {
+         *out = (struct mac_update){
+            .kind = MAC_KIND_SHL,
+            .is_sub = (alu->op == nir_op_imsubshl_agx),
+            .a = s2,
+            .b = s3,
+         };
+         return true;
+      }
+
+      return false;
    }
 
-   if (alu->op == nir_op_iadd &&
-       alu->src[0].swizzle[0] == 0 && alu->src[1].swizzle[0] == 0) {
-      nir_def *other = NULL;
-      if (alu->src[0].src.ssa == acc_phi)
-         other = alu->src[1].src.ssa;
-      else if (alu->src[1].src.ssa == acc_phi)
-         other = alu->src[0].src.ssa;
-      else
+   if (alu->op == nir_op_iadd || alu->op == nir_op_isub) {
+      nir_scalar s0 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+      nir_scalar s1 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+      nir_scalar other;
+      bool is_sub;
+
+      if (scalar_is_def(s0, acc_phi)) {
+         other = s1;
+         is_sub = (alu->op == nir_op_isub);
+      } else if (alu->op == nir_op_iadd && scalar_is_def(s1, acc_phi)) {
+         other = s0;
+         is_sub = false;
+      } else {
+         return false;
+      }
+
+      if (nir_scalar_is_alu(other) && nir_scalar_alu_op(other) == nir_op_ineg) {
+         other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 0));
+         is_sub = !is_sub;
+      }
+
+      if (!nir_scalar_is_alu(other))
          return false;
 
-      nir_instr *oi = nir_def_instr(other);
-      if (oi->type != nir_instr_type_alu)
-         return false;
-      nir_alu_instr *mul = nir_instr_as_alu(oi);
-      if (mul->op != nir_op_imul || mul->def.num_components != 1 ||
-          mul->src[0].swizzle[0] != 0 || mul->src[1].swizzle[0] != 0 ||
-          mul->src[0].src.ssa->num_components != 1 ||
-          mul->src[1].src.ssa->num_components != 1)
-         return false;
-      *out_a = mul->src[0].src.ssa;
-      *out_b = mul->src[1].src.ssa;
-      return true;
+      nir_op oop = nir_scalar_alu_op(other);
+      if (oop == nir_op_imul) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 0));
+         nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 1));
+         if (a.def->bit_size != bit_size || b.def->bit_size != bit_size)
+            return false;
+         *out = (struct mac_update){
+            .kind = MAC_KIND_MUL,
+            .is_sub = is_sub,
+            .a = a,
+            .b = b,
+         };
+         return true;
+      }
+
+      if (oop == nir_op_ishl) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 0));
+         nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 1));
+         if (a.def->bit_size != bit_size)
+            return false;
+         *out = (struct mac_update){
+            .kind = MAC_KIND_SHL,
+            .is_sub = is_sub,
+            .a = a,
+            .b = b,
+         };
+         return true;
+      }
    }
 
    return false;
@@ -612,10 +746,16 @@ def_only_used_by_phi(nir_def *def, nir_phi_instr *phi)
    return saw;
 }
 
+/* Match a linear induction variable `iv_next = iv +/- step` where `step` is
+ * loop-invariant (dominates `pre`) and not statically zero. */
 static bool
-is_unit_step_iv(nir_phi_instr *phi, nir_block *body)
+match_linear_iv(nir_phi_instr *phi, nir_block *body, nir_block *pre,
+                nir_scalar *out_step, bool *out_step_neg)
 {
-   if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+   const unsigned bit_size = phi->def.bit_size;
+   if (phi->def.num_components != 1 || (bit_size != 16 && bit_size != 32))
+      return false;
+   if (!nir_phi_get_src_from_block(phi, pre))
       return false;
    nir_phi_src *ls = nir_phi_get_src_from_block(phi, body);
    if (!ls)
@@ -624,31 +764,56 @@ is_unit_step_iv(nir_phi_instr *phi, nir_block *body)
    if (ni->block != body || ni->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(ni);
-   if (alu->op != nir_op_iadd || alu->def.num_components != 1)
+   if ((alu->op != nir_op_iadd && alu->op != nir_op_isub) ||
+       alu->def.num_components != 1)
       return false;
 
-   for (unsigned i = 0; i < 2; i++) {
-      if (alu->src[i].src.ssa == &phi->def && alu->src[i].swizzle[0] == 0 &&
-          nir_src_is_const(alu->src[1 - i].src) &&
-          nir_src_comp_as_int(alu->src[1 - i].src, alu->src[1 - i].swizzle[0]) == 1)
-         return true;
+   nir_scalar s0 = nir_scalar_chase_movs(
+      nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+   nir_scalar s1 = nir_scalar_chase_movs(
+      nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+   nir_scalar step;
+   bool step_neg;
+
+   if (scalar_is_def(s0, &phi->def)) {
+      step = s1;
+      step_neg = (alu->op == nir_op_isub);
+   } else if (alu->op == nir_op_iadd && scalar_is_def(s1, &phi->def)) {
+      step = s0;
+      step_neg = false;
+   } else {
+      return false;
    }
-   return false;
+
+   if (step.def->bit_size != bit_size ||
+       (!nir_scalar_is_const(step) && !def_dominates_block(step.def, pre)))
+      return false;
+
+   if (nir_scalar_is_const(step) &&
+       (nir_scalar_as_uint(step) & BITFIELD64_MASK(bit_size)) == 0)
+      return false;
+
+   *out_step = step;
+   *out_step_neg = step_neg;
+   return true;
 }
 
 static bool
-is_trivial_const_factor(nir_def *def)
+is_trivial_const_factor(nir_scalar s, unsigned bit_size)
 {
-   nir_instr *i = nir_def_instr(def);
-   if (i->type != nir_instr_type_load_const)
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_const(s))
       return false;
-   int64_t v = nir_src_as_int(nir_src_for_ssa(def));
+   uint64_t v = nir_scalar_as_uint(s) & BITFIELD64_MASK(bit_size);
    return v == 0 || v == 1;
 }
 
 struct sum_rec {
-   nir_def *val;
+   nir_scalar val;
    nir_phi_instr *sum_phi;
+   nir_def *sum_init;    /* preheader value, or NULL when statically 0 */
+   bool is_sub;          /* true if loop does `sum -= val` */
+   nir_phi_instr *w_phi; /* optional shared prefix accumulator `w += sum_phi` */
 };
 
 static nir_phi_instr *
@@ -676,8 +841,59 @@ static void
 invalidate_sum_phi(struct util_dynarray *sums, const nir_phi_instr *phi)
 {
    util_dynarray_foreach(sums, struct sum_rec, rec) {
-      if (rec->sum_phi == phi)
+      if (rec->sum_phi == phi) {
          rec->sum_phi = NULL;
+         rec->w_phi = NULL;
+      }
+   }
+}
+
+/* Pick the best companion `sum +/-= val` record matching `val` and `bit_size`.
+ * When `allow_nonzero_init` is false, only zero-initialized sums qualify.
+ * Prefers records that already have `w_phi` (when `prefer_w_phi`), then
+ * zero-initialized additive sums to minimize exit reconstruction ALU. */
+static struct sum_rec *
+find_best_sum_rec(struct util_dynarray *sums, nir_scalar val,
+                  unsigned bit_size, const nir_phi_instr *exclude_phi,
+                  bool allow_nonzero_init, bool prefer_w_phi)
+{
+   struct sum_rec *best = NULL;
+   int best_score = -1;
+
+   util_dynarray_foreach(sums, struct sum_rec, rec) {
+      if (!rec->sum_phi || rec->sum_phi == exclude_phi ||
+          rec->sum_phi->def.bit_size != bit_size ||
+          !nir_scalar_equal(rec->val, val))
+         continue;
+      if (!allow_nonzero_init && rec->sum_init != NULL)
+         continue;
+
+      int score = 0;
+      if (prefer_w_phi && rec->w_phi != NULL)
+         score += 8;
+      if (rec->sum_init == NULL)
+         score += 4;
+      if (!rec->is_sub)
+         score += 2;
+      if (score > best_score) {
+         best_score = score;
+         best = rec;
+      }
+   }
+
+   return best;
+}
+
+static nir_def *
+emit_sum_delta(nir_builder *b_exit, const struct sum_rec *rec)
+{
+   nir_def *sum_exit = &rec->sum_phi->def;
+   if (!rec->is_sub) {
+      return rec->sum_init ? nir_isub(b_exit, sum_exit, rec->sum_init)
+                           : sum_exit;
+   } else {
+      return rec->sum_init ? nir_isub(b_exit, rec->sum_init, sum_exit)
+                           : nir_ineg(b_exit, sum_exit);
    }
 }
 
@@ -694,38 +910,65 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
    struct util_dynarray sums;
    util_dynarray_init(&sums, NULL);
 
-   /* Record any pre-existing zero-initialized `sum += val` reductions. */
+   /* Record pre-existing 16/32-bit `sum += val` and `sum -= val` reductions
+    * (with zero or non-zero preheader initializers). */
    nir_foreach_phi(phi, hdr) {
-      if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+      const unsigned bit_size = phi->def.bit_size;
+      if (phi->def.num_components != 1 || (bit_size != 16 && bit_size != 32))
          continue;
       nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
       nir_phi_src *ps_body = nir_phi_get_src_from_block(phi, body);
       if (!ps_pre || !ps_body)
          continue;
-      if (nir_def_instr(ps_pre->src.ssa)->type != nir_instr_type_load_const ||
-          nir_src_as_uint(ps_pre->src) != 0)
-         continue;
       nir_instr *ni = nir_def_instr(ps_body->src.ssa);
       if (ni->block != body || ni->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(ni);
-      if (alu->op != nir_op_iadd || alu->def.num_components != 1)
+      if ((alu->op != nir_op_iadd && alu->op != nir_op_isub) ||
+          alu->def.num_components != 1)
          continue;
-      nir_def *val = NULL;
-      if (alu->src[0].src.ssa == &phi->def && alu->src[1].swizzle[0] == 0)
-         val = alu->src[1].src.ssa;
-      else if (alu->src[1].src.ssa == &phi->def && alu->src[0].swizzle[0] == 0)
-         val = alu->src[0].src.ssa;
-      if (val && val->num_components == 1) {
-         struct sum_rec rec = { .val = val, .sum_phi = phi };
-         util_dynarray_append(&sums, rec);
+
+      nir_scalar s0 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+      nir_scalar s1 = nir_scalar_chase_movs(
+         nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+      nir_scalar val;
+      bool is_sub;
+
+      if (scalar_is_def(s0, &phi->def)) {
+         val = s1;
+         is_sub = (alu->op == nir_op_isub);
+      } else if (alu->op == nir_op_iadd && scalar_is_def(s1, &phi->def)) {
+         val = s0;
+         is_sub = false;
+      } else {
+         continue;
       }
+
+      if (val.def->bit_size != bit_size)
+         continue;
+
+      nir_def *sum_init = ps_pre->src.ssa;
+      bool init_is_zero =
+         nir_src_is_const(ps_pre->src) &&
+         (nir_src_as_uint(ps_pre->src) & BITFIELD64_MASK(bit_size)) == 0;
+
+      struct sum_rec rec = {
+         .val = val,
+         .sum_phi = phi,
+         .sum_init = init_is_zero ? NULL : sum_init,
+         .is_sub = is_sub,
+         .w_phi = NULL,
+      };
+      util_dynarray_append(&sums, rec);
    }
 
-   /* Step 1: Factor loop-invariant MAC reductions `acc += inv * val`. */
+   /* Step 1: Factor loop-invariant MAC (`acc +/-= inv * val`) and invariant
+    * shift (`acc +/-= val << k`) reductions. */
    nir_foreach_phi_safe(acc_phi, hdr) {
+      const unsigned bit_size = acc_phi->def.bit_size;
       if (acc_phi->def.num_components != 1 ||
-          (acc_phi->def.bit_size != 16 && acc_phi->def.bit_size != 32))
+          (bit_size != 16 && bit_size != 32))
          continue;
 
       nir_phi_src *ps_pre = nir_phi_get_src_from_block(acc_phi, pre);
@@ -736,45 +979,97 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
       nir_def *acc_init = ps_pre->src.ssa;
       nir_def *acc_next = ps_body->src.ssa;
 
-      nir_def *fa = NULL, *fb = NULL;
-      if (!match_mac_update(acc_next, &acc_phi->def, body, &fa, &fb))
+      struct mac_update upd;
+      if (!match_mac_update(acc_next, &acc_phi->def, body, &upd))
          continue;
       if (!def_only_used_by_phi(acc_next, acc_phi) ||
           !phi_only_used_by_update_and_outside(acc_phi, nir_def_instr(acc_next),
                                                loop, exit_blk))
          continue;
 
-      bool a_inv = def_dominates_block(fa, pre);
-      bool b_inv = def_dominates_block(fb, pre);
-      if (a_inv == b_inv)
-         continue;
+      nir_scalar inv = {0}, val = {0};
+      bool is_shift = (upd.kind == MAC_KIND_SHL);
 
-      nir_def *inv = a_inv ? fa : fb;
-      nir_def *val = a_inv ? fb : fa;
-      if (is_trivial_const_factor(inv))
-         continue;
+      if (!is_shift) {
+         bool a_inv =
+            nir_scalar_is_const(upd.a) || def_dominates_block(upd.a.def, pre);
+         bool b_inv =
+            nir_scalar_is_const(upd.b) || def_dominates_block(upd.b.def, pre);
+         if (a_inv == b_inv)
+            continue;
 
-      /* Reuse an existing sum_phi for `val` if available, else create one. */
-      nir_phi_instr *sum_phi = NULL;
-      util_dynarray_foreach(&sums, struct sum_rec, rec) {
-         if (rec->sum_phi && rec->val == val &&
-             rec->sum_phi->def.bit_size == acc_phi->def.bit_size) {
-            sum_phi = rec->sum_phi;
-            break;
+         inv = a_inv ? upd.a : upd.b;
+         val = a_inv ? upd.b : upd.a;
+         if (is_trivial_const_factor(inv, bit_size))
+            continue;
+      } else {
+         if (nir_scalar_is_const(upd.a) ||
+             def_dominates_block(upd.a.def, pre) ||
+             (!nir_scalar_is_const(upd.b) &&
+              !def_dominates_block(upd.b.def, pre)))
+            continue;
+         val = upd.a;
+         inv = upd.b;
+         if (nir_scalar_is_const(inv)) {
+            unsigned k = nir_scalar_as_uint(inv) & (bit_size - 1);
+            if (k == 0)
+               continue;
          }
       }
-      if (!sum_phi) {
-         sum_phi = create_zero_init_phi(shader, pre, hdr, acc_phi->def.bit_size);
-         nir_builder b_upd = nir_builder_at(nir_before_instr(nir_def_instr(acc_next)));
-         nir_def *sum_next = nir_iadd(&b_upd, &sum_phi->def, val);
+
+      /* Reuse an existing sum_phi for `val` if available, else create one. */
+      struct sum_rec *rec =
+         find_best_sum_rec(&sums, val, bit_size, acc_phi, true, false);
+
+      /* Small constant shifts (1..4) already fuse into single-instruction
+       * imadshl_agx/imsubshl_agx, so only factor them when reusing an
+       * existing companion `sum_phi` (eliminating a phi and in-loop op). */
+      if (is_shift && !rec && nir_scalar_is_const(inv)) {
+         unsigned k = nir_scalar_as_uint(inv) & (bit_size - 1);
+         if (k <= 4)
+            continue;
+      }
+
+      if (!rec) {
+         nir_phi_instr *sum_phi =
+            create_zero_init_phi(shader, pre, hdr, bit_size);
+         nir_builder b_upd =
+            nir_builder_at(nir_before_instr(nir_def_instr(acc_next)));
+         nir_def *val_def = nir_channel(&b_upd, val.def, val.comp);
+         nir_def *sum_next = nir_iadd(&b_upd, &sum_phi->def, val_def);
          add_phi_latch_src(sum_phi, body, sum_next);
-         struct sum_rec rec = { .val = val, .sum_phi = sum_phi };
-         util_dynarray_append(&sums, rec);
+         struct sum_rec new_rec = {
+            .val = val,
+            .sum_phi = sum_phi,
+            .sum_init = NULL,
+            .is_sub = false,
+            .w_phi = NULL,
+         };
+         util_dynarray_append(&sums, new_rec);
+         rec = util_dynarray_top_ptr(&sums, struct sum_rec);
       }
 
       nir_builder b_exit = nir_builder_at(nir_before_block_after_phis(exit_blk));
-      nir_def *acc_out =
-         nir_iadd(&b_exit, acc_init, nir_imul(&b_exit, inv, &sum_phi->def));
+      nir_def *delta = emit_sum_delta(&b_exit, rec);
+      nir_def *term;
+      if (is_shift) {
+         nir_def *sh_def =
+            nir_scalar_is_const(inv)
+               ? nir_imm_int(&b_exit, (uint32_t)nir_scalar_as_uint(inv))
+               : nir_channel(&b_exit, inv.def, inv.comp);
+         if (sh_def->bit_size != 32)
+            sh_def = nir_u2u32(&b_exit, sh_def);
+         term = nir_ishl(&b_exit, delta, sh_def);
+      } else {
+         nir_def *inv_def =
+            nir_scalar_is_const(inv)
+               ? nir_imm_intN_t(&b_exit, nir_scalar_as_uint(inv),
+                                inv.def->bit_size)
+               : nir_channel(&b_exit, inv.def, inv.comp);
+         term = nir_imul(&b_exit, inv_def, delta);
+      }
+      nir_def *acc_out = upd.is_sub ? nir_isub(&b_exit, acc_init, term)
+                                    : nir_iadd(&b_exit, acc_init, term);
 
       nir_foreach_use_including_if_safe(u, &acc_phi->def) {
          if (!nir_src_is_if(u) &&
@@ -789,11 +1084,14 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
       progress = true;
    }
 
-   /* Step 2: Strength-reduce unit-stepped linear-IV MAC reductions
-    * `m += iv * val` when a companion `sum += val` exists in `sums`. */
+   /* Step 2: Strength-reduce linear-IV MAC reductions `m +/-= iv * val`
+    * (with arbitrary loop-invariant step `iv +/-= step`) when a companion
+    * `sum +/-= val` exists in `sums`. */
    if (util_dynarray_num_elements(&sums, struct sum_rec) > 0) {
       nir_foreach_phi_safe(m_phi, hdr) {
-         if (m_phi->def.num_components != 1 || m_phi->def.bit_size != 32)
+         const unsigned bit_size = m_phi->def.bit_size;
+         if (m_phi->def.num_components != 1 ||
+             (bit_size != 16 && bit_size != 32))
             continue;
 
          nir_phi_src *ps_pre = nir_phi_get_src_from_block(m_phi, pre);
@@ -804,55 +1102,133 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          nir_def *m_init = ps_pre->src.ssa;
          nir_def *m_next = ps_body->src.ssa;
 
-         nir_def *fa = NULL, *fb = NULL;
-         if (!match_mac_update(m_next, &m_phi->def, body, &fa, &fb))
+         struct mac_update upd;
+         if (!match_mac_update(m_next, &m_phi->def, body, &upd) ||
+             upd.kind != MAC_KIND_MUL)
             continue;
          if (!def_only_used_by_phi(m_next, m_phi) ||
              !phi_only_used_by_update_and_outside(m_phi, nir_def_instr(m_next),
                                                   loop, exit_blk))
             continue;
 
+         const uint64_t mask = BITFIELD64_MASK(bit_size);
          nir_phi_instr *iv_phi = NULL;
-         nir_def *val = NULL;
-         if (nir_def_instr(fa)->type == nir_instr_type_phi &&
-             nir_def_block(fa) == hdr &&
-             is_unit_step_iv(nir_instr_as_phi(nir_def_instr(fa)), body)) {
-            iv_phi = nir_instr_as_phi(nir_def_instr(fa));
-            val = fb;
-         } else if (nir_def_instr(fb)->type == nir_instr_type_phi &&
-                    nir_def_block(fb) == hdr &&
-                    is_unit_step_iv(nir_instr_as_phi(nir_def_instr(fb)), body)) {
-            iv_phi = nir_instr_as_phi(nir_def_instr(fb));
-            val = fa;
-         }
-         if (!iv_phi || !val)
-            continue;
+         nir_scalar step = {0};
+         bool step_neg = false;
+         bool step_is_const = false;
+         uint64_t eff_step_u = 0;
+         bool step_is_pos_one = false;
+         bool step_is_neg_one = false;
+         struct sum_rec *rec = NULL;
 
-         nir_phi_instr *sum_phi = NULL;
-         util_dynarray_foreach(&sums, struct sum_rec, rec) {
-            if (rec->sum_phi && rec->val == val &&
-                rec->sum_phi->def.bit_size == 32) {
-               sum_phi = rec->sum_phi;
-               break;
+         nir_scalar factors[2] = { upd.a, upd.b };
+         for (unsigned side = 0; side < 2; ++side) {
+            nir_scalar iv_cand = factors[side];
+            nir_scalar val_cand = factors[1 - side];
+            if (iv_cand.comp != 0 ||
+                nir_def_instr(iv_cand.def)->type != nir_instr_type_phi ||
+                nir_def_block(iv_cand.def) != hdr)
+               continue;
+
+            nir_phi_instr *cand_phi = nir_instr_as_phi(nir_def_instr(iv_cand.def));
+            nir_scalar cand_step;
+            bool cand_step_neg;
+            if (!match_linear_iv(cand_phi, body, pre, &cand_step,
+                                 &cand_step_neg))
+               continue;
+
+            bool cand_const = nir_scalar_is_const(cand_step);
+            uint64_t cand_eff_u = 0;
+            bool cand_pos_one = false;
+            bool cand_neg_one = false;
+            if (cand_const) {
+               uint64_t su = nir_scalar_as_uint(cand_step) & mask;
+               cand_eff_u = cand_step_neg ? ((-su) & mask) : su;
+               cand_pos_one = (cand_eff_u == 1);
+               cand_neg_one = (cand_eff_u == mask);
             }
+
+            /* Non-zero sum_init requires knowing trip count N mod 2^B, which
+             * is exact from (iv_exit - iv_init) when eff_step == +/-1. */
+            const bool allow_nonzero = cand_pos_one || cand_neg_one;
+            struct sum_rec *cand_rec = find_best_sum_rec(
+               &sums, val_cand, bit_size, m_phi, allow_nonzero, true);
+            if (!cand_rec)
+               continue;
+
+            iv_phi = cand_phi;
+            step = cand_step;
+            step_neg = cand_step_neg;
+            step_is_const = cand_const;
+            eff_step_u = cand_eff_u;
+            step_is_pos_one = cand_pos_one;
+            step_is_neg_one = cand_neg_one;
+            rec = cand_rec;
+            break;
          }
-         if (!sum_phi)
+
+         if (!iv_phi || !rec)
             continue;
 
-         /* Add prefix accumulator w += sum_phi at the TOP of body (before the
-          * load of `val`), then reconstruct:
-          *   m_out = m_init + ((iv_exit - 1) * sum_exit - w_exit). */
-         nir_phi_instr *w_phi = create_zero_init_phi(shader, pre, hdr, 32);
-         nir_builder b_top = nir_builder_at(nir_before_block_after_phis(body));
-         nir_def *w_next = nir_iadd(&b_top, &w_phi->def, &sum_phi->def);
-         add_phi_latch_src(w_phi, body, w_next);
+         /* Reuse or add prefix accumulator `w += sum_phi` at the TOP of body
+          * (before the load of `val`), then reconstruct:
+          *   M = (iv_exit - eff_step) * delta_N - eff_step * w_delta_N
+          *   m_out = m_init +/- M. */
+         nir_phi_instr *w_phi = rec->w_phi;
+         if (!w_phi) {
+            w_phi = create_zero_init_phi(shader, pre, hdr, bit_size);
+            nir_builder b_top =
+               nir_builder_at(nir_before_block_after_phis(body));
+            nir_def *w_next = nir_iadd(&b_top, &w_phi->def, &rec->sum_phi->def);
+            add_phi_latch_src(w_phi, body, w_next);
+            rec->w_phi = w_phi;
+         }
 
          nir_builder b_exit =
             nir_builder_at(nir_before_block_after_phis(exit_blk));
-         nir_def *last_iv = nir_iadd_imm(&b_exit, &iv_phi->def, -1);
-         nir_def *prod = nir_imul(&b_exit, last_iv, &sum_phi->def);
-         nir_def *m_out =
-            nir_isub(&b_exit, nir_iadd(&b_exit, m_init, prod), &w_phi->def);
+         nir_def *delta = emit_sum_delta(&b_exit, rec);
+
+         nir_def *w_zero = &w_phi->def;
+         if (rec->sum_init) {
+            nir_def *iv_init = nir_phi_get_src_from_block(iv_phi, pre)->src.ssa;
+            nir_def *trip = step_is_pos_one
+                               ? nir_isub(&b_exit, &iv_phi->def, iv_init)
+                               : nir_isub(&b_exit, iv_init, &iv_phi->def);
+            w_zero =
+               nir_isub(&b_exit, w_zero, nir_imul(&b_exit, trip, rec->sum_init));
+         }
+         nir_def *w_delta = rec->is_sub ? nir_ineg(&b_exit, w_zero) : w_zero;
+
+         nir_def *last_iv;
+         nir_def *step_def = NULL;
+         if (step_is_const) {
+            last_iv = nir_iadd(&b_exit, &iv_phi->def,
+                               nir_imm_intN_t(&b_exit, (-eff_step_u) & mask,
+                                              bit_size));
+         } else {
+            step_def = nir_channel(&b_exit, step.def, step.comp);
+            last_iv = step_neg ? nir_iadd(&b_exit, &iv_phi->def, step_def)
+                               : nir_isub(&b_exit, &iv_phi->def, step_def);
+         }
+
+         nir_def *prod = nir_imul(&b_exit, last_iv, delta);
+         nir_def *m_sum;
+         if (step_is_pos_one) {
+            m_sum = nir_isub(&b_exit, prod, w_delta);
+         } else if (step_is_neg_one) {
+            m_sum = nir_iadd(&b_exit, prod, w_delta);
+         } else if (step_is_const) {
+            nir_def *scaled = nir_imul(
+               &b_exit, w_delta, nir_imm_intN_t(&b_exit, eff_step_u, bit_size));
+            m_sum = nir_isub(&b_exit, prod, scaled);
+         } else {
+            nir_def *scaled = nir_imul(&b_exit, step_def, w_delta);
+            m_sum = step_neg ? nir_iadd(&b_exit, prod, scaled)
+                             : nir_isub(&b_exit, prod, scaled);
+         }
+
+         nir_def *m_out = upd.is_sub ? nir_isub(&b_exit, m_init, m_sum)
+                                     : nir_iadd(&b_exit, m_init, m_sum);
 
          nir_foreach_use_including_if_safe(u, &m_phi->def) {
             if (!nir_src_is_if(u) &&
@@ -873,27 +1249,27 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
 }
 
 /*
- * After an Abel prefix-sum loop (`w += s; s += v`) is unrolled by N in {4, 8},
+ * After an Abel prefix-sum loop (`w += s; s += v`) is unrolled by N in {2, 4, 8},
  * the unrolled body contains a 2N-deep serial `iadd` recurrence:
  *   w_{k+1} = w_k + s_k, s_{k+1} = s_k + v_k   (k = 0 .. N - 1)
  *
- * Rewrite this exact modular (mod 2^32) chain into a balanced tree:
+ * Rewrite this exact modular (mod 2^B, B in {16, 32}) chain into a balanced tree:
  *   s_N = s_0 + sum_{k=0}^{N-1} v_k
  *   w_N = w_0 + N * s_0 + sum_{k=0}^{N-1} (N - 1 - k) * v_k
  *
- * This reduces the loop-carried critical path from 9 serial adds to 1 add on
+ * This reduces the loop-carried critical path from 2N+1 serial adds to 1 add on
  * `s` and 2 adds on `w` (using single-instruction shifted adds on AGX/AGX3).
  */
 static bool
-is_scalar_iadd32_in_block(nir_def *def, nir_block *blk, nir_scalar *s0,
-                          nir_scalar *s1)
+is_scalar_iadd_in_block(nir_def *def, nir_block *blk, unsigned bit_size,
+                        nir_scalar *s0, nir_scalar *s1)
 {
    nir_instr *instr = nir_def_instr(def);
    if (instr->block != blk || instr->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    if (alu->op != nir_op_iadd || alu->def.num_components != 1 ||
-       alu->def.bit_size != 32)
+       alu->def.bit_size != bit_size)
       return false;
    *s0 = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
    *s1 = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
@@ -952,7 +1328,8 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
    nir_builder b = nir_builder_create(nir_cf_node_get_function(&loop->cf_node));
 
    nir_foreach_phi(w_phi, header) {
-      if (w_phi->def.num_components != 1 || w_phi->def.bit_size != 32)
+      const unsigned bit_size = w_phi->def.bit_size;
+      if (w_phi->def.num_components != 1 || (bit_size != 16 && bit_size != 32))
          continue;
       nir_phi_src *w_bs = nir_phi_get_src_from_block(w_phi, latch);
       if (!w_bs)
@@ -963,7 +1340,7 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
          continue;
 
       nir_scalar wa, wb;
-      if (!is_scalar_iadd32_in_block(w_back, blk, &wa, &wb))
+      if (!is_scalar_iadd_in_block(w_back, blk, bit_size, &wa, &wb))
          continue;
 
       /* Find companion `s_phi` whose back-edge `s_back` shares `s_{N-1}` with
@@ -975,7 +1352,7 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
 
       nir_foreach_phi(s_phi, header) {
          if (s_phi == w_phi || s_phi->def.num_components != 1 ||
-             s_phi->def.bit_size != 32)
+             s_phi->def.bit_size != bit_size)
             continue;
          nir_phi_src *s_bs = nir_phi_get_src_from_block(s_phi, latch);
          if (!s_bs)
@@ -992,8 +1369,8 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
 
          while (n < 8 && (cur_w != &w_phi->def || cur_s != &s_phi->def)) {
             nir_scalar w0, w1, s0, s1;
-            if (!is_scalar_iadd32_in_block(cur_w, blk, &w0, &w1) ||
-                !is_scalar_iadd32_in_block(cur_s, blk, &s0, &s1)) {
+            if (!is_scalar_iadd_in_block(cur_w, blk, bit_size, &w0, &w1) ||
+                !is_scalar_iadd_in_block(cur_s, blk, bit_size, &s0, &s1)) {
                ok = false;
                break;
             }
@@ -1045,7 +1422,7 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
             cur_s = prev_s.def;
          }
 
-         if (ok && (n == 4 || n == 8) && cur_w == &w_phi->def &&
+         if (ok && (n == 2 || n == 4 || n == 8) && cur_w == &w_phi->def &&
              cur_s == &s_phi->def &&
              def_in_loop_used_only_by(w_back, loop, &w_phi->instr) &&
              def_in_loop_used_only_by(sb, loop, &s_phi->instr)) {
@@ -1068,28 +1445,34 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
       for (unsigned k = 0; k < steps; ++k)
          v[k] = nir_channel(&b, vals[k].def, vals[k].comp);
 
-      nir_def *a01 = nir_iadd(&b, v[0], v[1]);
-      nir_def *a23 = nir_iadd(&b, v[2], v[3]);
-      nir_def *sa = nir_iadd(&b, a01, a23);
-      nir_def *w_a =
-         nir_iadd(&b, nir_iadd(&b, v[0], v[2]), nir_ishl_imm(&b, a01, 1));
-
       nir_def *s_chunk, *w_chunk;
       unsigned shift;
-      if (steps == 4) {
-         s_chunk = sa;
-         w_chunk = w_a;
-         shift = 2;
+      if (steps == 2) {
+         s_chunk = nir_iadd(&b, v[0], v[1]);
+         w_chunk = v[0];
+         shift = 1;
       } else {
-         nir_def *b45 = nir_iadd(&b, v[4], v[5]);
-         nir_def *b67 = nir_iadd(&b, v[6], v[7]);
-         nir_def *sb = nir_iadd(&b, b45, b67);
-         nir_def *w_b = nir_iadd(&b, nir_iadd(&b, v[4], v[6]),
-                                 nir_ishl_imm(&b, b45, 1));
-         s_chunk = nir_iadd(&b, sa, sb);
-         w_chunk =
-            nir_iadd(&b, nir_iadd(&b, w_a, w_b), nir_ishl_imm(&b, sa, 2));
-         shift = 3;
+         nir_def *a01 = nir_iadd(&b, v[0], v[1]);
+         nir_def *a23 = nir_iadd(&b, v[2], v[3]);
+         nir_def *sa = nir_iadd(&b, a01, a23);
+         nir_def *w_a =
+            nir_iadd(&b, nir_iadd(&b, v[0], v[2]), nir_ishl_imm(&b, a01, 1));
+
+         if (steps == 4) {
+            s_chunk = sa;
+            w_chunk = w_a;
+            shift = 2;
+         } else {
+            nir_def *b45 = nir_iadd(&b, v[4], v[5]);
+            nir_def *b67 = nir_iadd(&b, v[6], v[7]);
+            nir_def *sb = nir_iadd(&b, b45, b67);
+            nir_def *w_b = nir_iadd(&b, nir_iadd(&b, v[4], v[6]),
+                                    nir_ishl_imm(&b, b45, 1));
+            s_chunk = nir_iadd(&b, sa, sb);
+            w_chunk =
+               nir_iadd(&b, nir_iadd(&b, w_a, w_b), nir_ishl_imm(&b, sa, 2));
+            shift = 3;
+         }
       }
 
       nir_def *w_new = nir_iadd(
@@ -1103,6 +1486,113 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
    }
 
    return progress;
+}
+
+static bool
+is_same_block_add_child(const nir_alu_src *src, const nir_block *blk)
+{
+   if (src->swizzle[0] != 0)
+      return false;
+   nir_def *def = src->src.ssa;
+   nir_instr *instr = nir_def_instr(def);
+   nir_alu_instr *child = NULL;
+   return instr->block == blk && list_is_singular(&def->uses) &&
+          is_scalar_iadd32_or_imad0(instr, &child);
+}
+
+static bool
+loop_has_mac_or_add_candidate(nir_loop *loop)
+{
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+
+   /* 1. Candidate for hoist_loop_invariant_iadd_terms(): reaching >= 3 terms
+    *    requires a direct-block scalar 32-bit iadd/imad0 with at least one
+    *    single-use same-block iadd/imad0 child operand. */
+   if (!nir_block_ends_in_jump(pre)) {
+      foreach_list_typed(nir_cf_node, node, node, &loop->body) {
+         if (node->type != nir_cf_node_block)
+            continue;
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            nir_alu_instr *alu = NULL;
+            if (!is_scalar_iadd32_or_imad0(instr, &alu))
+               continue;
+            if (alu->op == nir_op_iadd) {
+               if (is_same_block_add_child(&alu->src[0], blk) ||
+                   is_same_block_add_child(&alu->src[1], blk))
+                  return true;
+            } else if (is_same_block_add_child(&alu->src[2], blk)) {
+               return true;
+            }
+         }
+      }
+   }
+
+   /* 2. Candidate for factor_loop_mac_reductions(): simple top-tested loop
+    *    with a scalar 16/32-bit header phi matching match_mac_update(). */
+   nir_block *hdr = NULL, *body = NULL, *exit_blk = NULL;
+   if (match_simple_top_tested_loop_structural(loop, &hdr, &body, &exit_blk)) {
+      nir_foreach_phi(phi, hdr) {
+         const unsigned bit_size = phi->def.bit_size;
+         if (phi->def.num_components != 1 ||
+             (bit_size != 16 && bit_size != 32))
+            continue;
+         nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
+         nir_phi_src *ps_body = nir_phi_get_src_from_block(phi, body);
+         if (!ps_pre || !ps_body)
+            continue;
+         struct mac_update upd;
+         if (match_mac_update(ps_body->src.ssa, &phi->def, body, &upd))
+            return true;
+      }
+   }
+
+   /* 3. Candidate for reassoc_unrolled_abel_chain(): header with 2 preds,
+    *    non-jumping latch, and a scalar 16/32-bit header phi whose latch iadd
+    *    takes two same-bit-size scalar latch iadds (required for steps >= 2). */
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *latch = nir_loop_last_block(loop);
+   if (nir_block_num_preds(header) == 2 && !nir_block_ends_in_jump(latch)) {
+      nir_foreach_phi(phi, header) {
+         const unsigned bit_size = phi->def.bit_size;
+         if (phi->def.num_components != 1 ||
+             (bit_size != 16 && bit_size != 32))
+            continue;
+         nir_phi_src *bs = nir_phi_get_src_from_block(phi, latch);
+         if (!bs)
+            continue;
+         nir_scalar wa, wb, tmp0, tmp1;
+         if (is_scalar_iadd_in_block(bs->src.ssa, latch, bit_size, &wa, &wb) &&
+             wa.comp == 0 && wb.comp == 0 &&
+             is_scalar_iadd_in_block(wa.def, latch, bit_size, &tmp0, &tmp1) &&
+             is_scalar_iadd_in_block(wb.def, latch, bit_size, &tmp0, &tmp1))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+cf_list_has_loop_candidate(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (loop_has_mac_or_add_candidate(loop) ||
+             cf_list_has_loop_candidate(&loop->body))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_candidate(&nif->then_list) ||
+             cf_list_has_loop_candidate(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
 }
 
 static bool
@@ -1140,6 +1630,11 @@ agx_nir_opt_factor_loop_mac(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop_candidate(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance);
       if (process_cf_list(shader, &impl->body)) {

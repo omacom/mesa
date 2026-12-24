@@ -342,6 +342,15 @@ test_agx2_fused_emit(enum agx_chip chip)
    s.b.info.texture_state_count = 1;
    CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
    s.b.info.texture_state_count = 0;
+   s.info.writes_images = true;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   s.info.writes_images = false;
+   s.b.info.uses_ray_traversal = true;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   s.b.info.uses_ray_traversal = false;
+   linked.b.uses_txf = true;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   linked.b.uses_txf = false;
    p.exec_local[0] = 64;
    CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
    p.exec_local[0] = 128;

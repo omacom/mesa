@@ -287,7 +287,14 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
    if (key->blend.alpha_to_one)
       NIR_PASS(_, b->shader, nir_lower_alpha_to_one);
 
+   if (key->d3d_clamp_float_rt)
+      NIR_PASS(_, b->shader, agx_nir_widen_d3d_float_rt_blend_inputs, key,
+               &opts);
+
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
+   if (key->d3d_clamp_float_rt)
+      NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
+               false);
 
    unsigned rt_spill = key->link.rt_spill_base;
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer, &tib, colormasks, &rt_spill,

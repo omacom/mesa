@@ -225,16 +225,11 @@ main(void)
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
    /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) elide weak
-    * barriers by default when no shared rt_global_stack_bo is active, and stay
-    * isolated when HK_M5_RT_OVERLAP_TRACE_RAYS=0 or rt_global_stack_bo is set. */
+    * barriers when no shared rt_global_stack_bo is active, and stay isolated
+    * when rt_global_stack_bo is set. */
    assert(dispatch_delta_B(&f, true, 0, 0x1000) == elided);
    assert(f.cs.app_dispatch_end == f.cs.current);
    assert(dispatch_delta_B(&f, true, 0, 0x2000) == elided);
-   setenv("HK_M5_RT_OVERLAP_TRACE_RAYS", "0", 1);
-   assert(dispatch_delta_B(&f, true, 0, 0x3000) == full);
-   assert(!f.cs.app_dispatch_end);
-   assert(dispatch_delta_B(&f, true, 0, 0) == full);
-   unsetenv("HK_M5_RT_OVERLAP_TRACE_RAYS");
    f.cs.rt_global_stack_bo = (struct agx_bo *)1;
    assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
    assert(!f.cs.app_dispatch_end);

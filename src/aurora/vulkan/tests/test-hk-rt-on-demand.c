@@ -162,7 +162,7 @@ rt_state_absent(const struct hk_device *dev)
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
           !dev->gen1_rq_compact_state &&
           !dev->gen1_vertex_directory &&
-          !dev->gen1_as_lock_ready && !dev->accel_struct_args.has_update;
+          !dev->gen1_as_lock_ready;
 }
 
 /* What hk_gen1_rq_finish() releases; the profile flags stay as they were. */
@@ -277,6 +277,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
     * every device (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
+              dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch);
    hk_gen1_rq_finish(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
@@ -536,7 +537,12 @@ main(void)
 
    /* A noborder run must never replace border-enabled disk-cache entries. */
    unsetenv("HK_PERFTEST");
+   unsetenv("HK_RT_COMPILE_THREADS");
    uint64_t normal_env = hk_codegen_env_hash();
+   setenv("HK_RT_COMPILE_THREADS", "6", 1);
+   T("parallel RT compilation keeps the cache identity",
+     normal_env == hk_codegen_env_hash());
+   unsetenv("HK_RT_COMPILE_THREADS");
    setenv("HK_PERFTEST", "noborder", 1);
    T("noborder has a separate disk-cache identity",
      normal_env != hk_codegen_env_hash());

@@ -372,17 +372,41 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
    if (!impl)
       return false;
 
-   nir_divergence_analysis(nir);
-
-   void *mem_ctx = ralloc_context(NULL);
-   struct util_dynarray groups;
-   util_dynarray_init(&groups, mem_ctx);
-
    const bool preamble_overflow =
       preamble_size && *preamble_size >= COARSE_UBO_OVERFLOW_MIN_PREAMBLE;
    const unsigned max_main_instrs = preamble_overflow
                                        ? COARSE_UBO_MAX_OVERFLOW_MAIN_INSTRS
                                        : COARSE_UBO_MAX_MAIN_INSTRS;
+
+   unsigned pre_instr_count = 0;
+   unsigned pre_bounds_count = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (++pre_instr_count > max_main_instrs) {
+            nir_foreach_function_impl(other, nir)
+               nir_no_progress(other);
+            return false;
+         }
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bounds_agx && alu->def.bit_size == 32 &&
+                alu->def.num_components == 1 &&
+                nir_src_is_const(alu->src[1].src) &&
+                nir_alu_src_as_uint(alu->src[1]) != 0)
+               pre_bounds_count++;
+         }
+      }
+   }
+   if (pre_bounds_count < COARSE_UBO_MIN_TOTAL) {
+      nir_foreach_function_impl(other, nir)
+         nir_no_progress(other);
+      return false;
+   }
+
+   nir_divergence_analysis(nir);
+
+   void *mem_ctx = NULL;
+   struct util_dynarray groups = UTIL_DYNARRAY_INIT;
 
    nir_block *last_block = nir_impl_last_block(impl);
    unsigned instr_count = 0;
@@ -474,6 +498,8 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
             }
          }
          if (!g) {
+            if (!mem_ctx)
+               mem_ctx = ralloc_context(NULL);
             g = rzalloc(mem_ctx, struct coarse_group);
             g->key = key;
             util_dynarray_init(&g->checks, mem_ctx);
@@ -489,6 +515,7 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
    const unsigned num_groups =
       util_dynarray_num_elements(&groups, struct coarse_group *);
    if (unsafe || num_groups == 0) {
+      util_dynarray_fini(&groups);
       ralloc_free(mem_ctx);
       nir_foreach_function_impl(other, nir)
          nir_no_progress(other);
@@ -520,6 +547,7 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
 
    if (total_checks < min_total_checks ||
        total_checks * density_div < instr_count) {
+      util_dynarray_fini(&groups);
       ralloc_free(mem_ctx);
       nir_foreach_function_impl(other, nir)
          nir_no_progress(other);
@@ -601,7 +629,12 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
          nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
       nir_block *then_last = nir_if_last_then_block(nif);
       nir_block *else_last = nir_if_last_else_block(nif);
-      struct hash_table *phi_map = _mesa_pointer_hash_table_create(mem_ctx);
+      struct {
+         nir_def *orig;
+         nir_def *joined;
+      } phi_small[16];
+      unsigned phi_small_count = 0;
+      struct hash_table *phi_map = NULL;
 
       nir_foreach_instr(instr, after_block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -615,11 +648,20 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
             continue;
          nir_def *fast_val = re->data;
 
-         struct hash_entry *pe = _mesa_hash_table_search(phi_map, orig_val);
          nir_def *joined = NULL;
-         if (pe) {
-            joined = pe->data;
+         if (phi_map) {
+            struct hash_entry *pe = _mesa_hash_table_search(phi_map, orig_val);
+            if (pe)
+               joined = pe->data;
          } else {
+            for (unsigned i = 0; i < phi_small_count; ++i) {
+               if (phi_small[i].orig == orig_val) {
+                  joined = phi_small[i].joined;
+                  break;
+               }
+            }
+         }
+         if (!joined) {
             nir_phi_instr *phi = nir_phi_instr_create(nir);
             nir_def_init(&phi->instr, &phi->def, orig_val->num_components,
                          orig_val->bit_size);
@@ -627,7 +669,19 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
             nir_phi_instr_add_src(phi, else_last, orig_val);
             nir_instr_insert(nir_before_block(after_block), &phi->instr);
             joined = &phi->def;
-            _mesa_hash_table_insert(phi_map, orig_val, joined);
+            if (phi_map) {
+               _mesa_hash_table_insert(phi_map, orig_val, joined);
+            } else if (phi_small_count < ARRAY_SIZE(phi_small)) {
+               phi_small[phi_small_count].orig = orig_val;
+               phi_small[phi_small_count].joined = joined;
+               phi_small_count++;
+            } else {
+               phi_map = _mesa_pointer_hash_table_create(mem_ctx);
+               for (unsigned i = 0; i < phi_small_count; ++i)
+                  _mesa_hash_table_insert(phi_map, phi_small[i].orig,
+                                          phi_small[i].joined);
+               _mesa_hash_table_insert(phi_map, orig_val, joined);
+            }
          }
          nir_src_rewrite(&intr->src[0], joined);
       }
@@ -648,6 +702,7 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
       }
    }
 
+   util_dynarray_fini(&groups);
    ralloc_free(mem_ctx);
 
    nir_foreach_function_impl(other, nir) {

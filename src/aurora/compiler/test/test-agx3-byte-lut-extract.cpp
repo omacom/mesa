@@ -228,9 +228,22 @@ eval(nir_scalar s, const uint8_t bytes[16], nir_def *const ring[16],
                                            in.def->bit_size);
       srcs[i] = src[i];
    }
+   unsigned bit_size = 0;
+   if (!nir_alu_type_get_type_size(info->output_type)) {
+      bit_size = alu->def.bit_size;
+   } else {
+      for (unsigned i = 0; i < info->num_inputs; ++i) {
+         if (!nir_alu_type_get_type_size(info->input_types[i])) {
+            bit_size = alu->src[i].src.ssa->bit_size;
+            break;
+         }
+      }
+   }
+   if (bit_size == 0)
+      bit_size = 32;
    nir_const_value dest[NIR_MAX_VEC_COMPONENTS] = {};
    uint16_t poison = 0;
-   nir_eval_const_opcode(alu->op, dest, &poison, 1, alu->def.bit_size, srcs, 0);
+   nir_eval_const_opcode(alu->op, dest, &poison, 1, bit_size, srcs, 0);
    return (uint32_t)nir_const_value_as_uint(dest[0], alu->def.bit_size);
 }
 
@@ -451,5 +464,291 @@ TEST(AGX3ByteLutExtract, UnreachableLoopPreheaderRefused)
 
    EXPECT_FALSE(agx_nir_opt_pack_byte_lut_select(b.shader));
    nir_validate_shader(b.shader, "after unreachable preheader");
+   ralloc_free(b.shader);
+}
+
+static nir_def *
+inverted_ring_tree(nir_builder *b, nir_def *idx, nir_def *const *vals,
+                   unsigned lo, unsigned hi)
+{
+   if (lo == hi)
+      return vals[lo];
+   const unsigned mid = (lo + hi + 1) / 2;
+   return nir_bcsel(b, nir_inot(b, nir_ult_imm(b, idx, mid)),
+                    inverted_ring_tree(b, idx, vals, mid, hi),
+                    inverted_ring_tree(b, idx, vals, lo, mid - 1));
+}
+
+TEST(AGX3ByteLutExtract, FourElementSingleWordZeroSelectsAndInvertedCmp)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lut4-inv");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *w0 = nir_load_global(&b, 1, 32, src);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(w0), 4, 0);
+   nir_def *w1 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, src, 4));
+   nir_intrinsic_set_align(nir_def_as_intrinsic(w1), 4, 0);
+   nir_def *w2 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, src, 8));
+   nir_intrinsic_set_align(nir_def_as_intrinsic(w2), 4, 0);
+
+   nir_def *leaves[4] = {
+      nir_extract_u8(&b, w0, nir_imm_int(&b, 1)),
+      nir_ushr_imm(&b, w1, 24),
+      nir_umin(&b, w2, nir_imm_int(&b, 255)),
+      nir_u2u32(&b, load_byte(&b, src, nir_imm_int(&b, 12))),
+   };
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, i, 16));
+      nir_def *idx = nir_iand_imm(&b, i, 3);
+      nir_def *v = inverted_ring_tree(&b, idx, leaves, 0, 3);
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+   nir_intrinsic_set_align(st, 4, 0);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "before lut4-inv");
+
+   ASSERT_TRUE(agx_nir_opt_pack_byte_lut_select(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after lut4-inv");
+
+   /* Single packed word: 0 bcsels in loop, 1 bitfield extract. */
+   EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_bcsel), 0u);
+   EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_ubitfield_extract), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3ByteLutExtract, SixteenBitClampedAndModuloIndices)
+{
+   /* Case A: 16-bit masked index (i16 & 7) -> packs 8 bytes into 2 words. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "lut8-u16");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *ring[16];
+      for (unsigned k = 0; k < 8; ++k)
+         ring[k] = load_byte(&b, src, nir_imm_int(&b, k));
+
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint16_t_type(), "i16");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_intN_t(&b, 0, 16), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i16 = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge_imm(&b, i16, 16));
+         nir_def *idx = nir_iand_imm(&b, i16, 7);
+         nir_def *v = ring_tree(&b, idx, ring, 0, 7);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i16, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+      nir_intrinsic_set_align(st, 4, 0);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      ASSERT_TRUE(agx_nir_opt_pack_byte_lut_select(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "after lut8-u16");
+      EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_bcsel), 1u);
+      EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_ubitfield_extract), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Case B: signed clamped index imin(imax(i, 0), 7) -> packs cleanly, while
+    * imin(imax(i, -1), 7) is rejected. */
+   for (int lo_bound : {0, -1}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         lo_bound == 0 ? "lut8-clamp-ok" : "lut8-clamp-neg");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *ring[16];
+      for (unsigned k = 0; k < 8; ++k)
+         ring[k] = load_byte(&b, src, nir_imm_int(&b, k));
+
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, -2), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_ige_imm(&b, i, 12));
+         nir_def *idx =
+            nir_imin(&b, nir_imax(&b, i, nir_imm_int(&b, lo_bound)),
+                     nir_imm_int(&b, 7));
+         nir_def *v = ring_tree(&b, idx, ring, 0, 7);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+      nir_intrinsic_set_align(st, 4, 0);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      EXPECT_EQ(agx_nir_opt_pack_byte_lut_select(b.shader), lo_bound == 0);
+      nir_validate_shader(b.shader, "after lut8-clamp");
+      ralloc_free(b.shader);
+   }
+
+   /* Case C: umod(i, 6) -> packs 6 bytes into 2 words. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "lut6-umod");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *ring[16];
+      for (unsigned k = 0; k < 6; ++k)
+         ring[k] = load_byte(&b, src, nir_imm_int(&b, k));
+
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge_imm(&b, i, 18));
+         nir_def *idx = nir_umod(&b, i, nir_imm_int(&b, 6));
+         nir_def *v = ring_tree(&b, idx, ring, 0, 5);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+      nir_intrinsic_set_align(st, 4, 0);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      ASSERT_TRUE(agx_nir_opt_pack_byte_lut_select(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "after lut6-umod");
+      EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_bcsel), 1u);
+      EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_ubitfield_extract), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3ByteLutExtract, PeriodicWordsDeduplicated)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lut8-periodic");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *ring[16];
+   for (unsigned k = 0; k < 4; ++k)
+      ring[k] = ring[k + 4] = load_byte(&b, src, nir_imm_int(&b, k));
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, i, 16));
+      nir_def *idx = nir_iand_imm(&b, i, 7);
+      nir_def *v = ring_tree(&b, idx, ring, 0, 7);
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+   nir_intrinsic_set_align(st, 4, 0);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   ASSERT_TRUE(agx_nir_opt_pack_byte_lut_select(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after lut8-periodic");
+
+   /* Identical word 0 and word 1 collapse to 0 word selects in the loop. */
+   EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_bcsel), 0u);
+   EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_ubitfield_extract), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3ByteLutExtract, LoopWithoutBcselSkipsDominance)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lut-noop-loop");
+   nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, i, 16));
+      nir_def *v = nir_u2u32(&b, load_byte(&b, src, i));
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+   nir_intrinsic_set_align(st, 4, 0);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+
+   nir_metadata_invalidate(b.shader);
+   EXPECT_FALSE(agx_nir_opt_pack_byte_lut_select(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata &
+                (nir_metadata_dominance | nir_metadata_block_index),
+             0u);
+   nir_validate_shader(b.shader, "after lut-noop-loop");
    ralloc_free(b.shader);
 }

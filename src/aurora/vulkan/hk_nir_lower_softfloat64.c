@@ -84,18 +84,23 @@ is_fp64_subgroup_pre_lower_op(const nir_intrinsic_instr *intr,
 }
 
 bool
+hk_nir_instr_uses_float64(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu)
+      return is_fp64_alu_op(nir_instr_as_alu(instr));
+   if (instr->type == nir_instr_type_intrinsic)
+      return is_fp64_subgroup_op(nir_instr_as_intrinsic(instr), NULL);
+   return false;
+}
+
+bool
 hk_nir_uses_float64(const nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_alu) {
-               if (is_fp64_alu_op(nir_instr_as_alu(instr)))
-                  return true;
-            } else if (instr->type == nir_instr_type_intrinsic) {
-               if (is_fp64_subgroup_op(nir_instr_as_intrinsic(instr), NULL))
-                  return true;
-            }
+            if (hk_nir_instr_uses_float64(instr))
+               return true;
          }
       }
    }

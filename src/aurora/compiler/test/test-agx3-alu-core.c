@@ -4208,7 +4208,64 @@ static void test_native_fadd_mixed_half(void)
    assert(!agx3_alu_fadd_mixed_half(
       AGX_ISA_ENCODING_AGX3B, 0, 0, 0, AGX3_ALU_HINT_NONE,
       AGX3_ALU_HINT_NONE, false, 64, bytes, &len));
-   puts("Native f32 plus half add: five exact Apple vectors and bounds PASS");
+
+   /* AGX3C (M5): verify compact ep1 (6-byte, 0/1 wait slot, including exact
+    * reference encodings), ep2 (8-byte, multi-slot waits in 0..5), ep3 (12-byte,
+    * waits touching M5 slots 6..7), odd half / high registers, cache/discard
+    * hints, and argument refusals. */
+   static const struct {
+      uint16_t dest, f32, f16, wait;
+      enum agx3_alu_hint hint32, hint16;
+      bool dest_cache;
+      uint8_t expect_len;
+      const char *expect_hex;
+   } agx3c_cases[] = {
+      /* ep1: no wait and single wait slot, even and odd f16, cache/discard */
+      {0, 4, 2, 0x00, AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE, false, 6, NULL},
+      {0, 4, 2, 0x01, AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_CACHE, true, 6,
+       "098524820020"},
+      {4, 4, 3, 0x00, AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD, true, 6,
+       "29053c021000"},
+      {144, 136, 255, 0x20, AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_CACHE, false,
+       6, NULL},
+      /* ep2: multi-slot wait within slots 0..5 (8-byte form) */
+      {16, 8, 5, 0x05, AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_NONE, false, 8, NULL},
+      {254, 252, 255, 0x3f, AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_DISCARD, true, 8,
+       NULL},
+      /* ep3: waits touching M5 slots 6 and/or 7 (12-byte form) */
+      {0, 0, 4, 0x40, AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD, false, 12,
+       NULL},
+      {2, 6, 7, 0x80, AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_CACHE, true, 12, NULL},
+      {128, 130, 131, 0xc5, AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_DISCARD, true,
+       12, NULL},
+   };
+   for (unsigned i = 0; i < sizeof(agx3c_cases) / sizeof(agx3c_cases[0]); ++i) {
+      assert(agx3_alu_fadd_mixed_half(
+         AGX_ISA_ENCODING_AGX3C, agx3c_cases[i].dest, agx3c_cases[i].f32,
+         agx3c_cases[i].f16, agx3c_cases[i].hint32, agx3c_cases[i].hint16,
+         agx3c_cases[i].dest_cache, agx3c_cases[i].wait, bytes, &len));
+      assert(len == agx3c_cases[i].expect_len);
+      if (agx3c_cases[i].expect_hex)
+         exact(bytes, len, agx3c_cases[i].expect_hex);
+   }
+   /* AGX3C refusals: odd dest/f32, out-of-range regs, invalid hints, >8-bit wait */
+   assert(!agx3_alu_fadd_mixed_half(
+      AGX_ISA_ENCODING_AGX3C, 1, 0, 0, AGX3_ALU_HINT_NONE,
+      AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+   assert(!agx3_alu_fadd_mixed_half(
+      AGX_ISA_ENCODING_AGX3C, 0, 1, 0, AGX3_ALU_HINT_NONE,
+      AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+   assert(!agx3_alu_fadd_mixed_half(
+      AGX_ISA_ENCODING_AGX3C, 0, 0, 256, AGX3_ALU_HINT_NONE,
+      AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+   assert(!agx3_alu_fadd_mixed_half(
+      AGX_ISA_ENCODING_AGX3C, 0, 0, 0, (enum agx3_alu_hint)3,
+      AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+   assert(!agx3_alu_fadd_mixed_half(
+      AGX_ISA_ENCODING_AGX3C, 0, 0, 0, AGX3_ALU_HINT_NONE,
+      AGX3_ALU_HINT_NONE, false, 0x100, bytes, &len));
+
+   puts("Native f32 plus half add: AGX3B and AGX3C vectors and bounds PASS");
 }
 
 static void test_native_half_add(void)

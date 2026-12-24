@@ -57,19 +57,8 @@ count_loops(const nir_shader *s)
 {
    unsigned n = 0;
    nir_foreach_function_impl(impl, s) {
-      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-         if (node->type == nir_cf_node_loop)
-            n++;
-         else if (node->type == nir_cf_node_if) {
-            nir_if *nif = nir_cf_node_as_if(node);
-            foreach_list_typed(nir_cf_node, c, node, &nif->then_list)
-               if (c->type == nir_cf_node_loop)
-                  n++;
-            foreach_list_typed(nir_cf_node, c, node, &nif->else_list)
-               if (c->type == nir_cf_node_loop)
-                  n++;
-         }
-      }
+      nir_foreach_loop(loop, impl)
+         n++;
    }
    return n;
 }
@@ -158,7 +147,9 @@ test_simple_block_tail_merge(void)
 }
 
 static void
-test_nested_if_and_loop_tail_merge(void)
+test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
+                                   bool guarded, bool third_loop,
+                                   bool expect_merge)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "tail_merge_nested_cf");
@@ -186,6 +177,8 @@ test_nested_if_and_loop_tail_merge(void)
       nir_store_var(&b, acc_var, acc_init, 1);
       nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
 
+      if (guarded)
+         nir_push_if(&b, ucond2);
       nir_push_loop(&b);
       {
          nir_def *iv = nir_load_var(&b, i_var);
@@ -199,11 +192,23 @@ test_nested_if_and_loop_tail_merge(void)
          nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
       }
       nir_pop_loop(&b, NULL);
+      if (guarded)
+         nir_pop_if(&b, NULL);
 
       nir_def *after_loop = nir_load_var(&b, acc_var);
       nir_def *nt, *ne;
       nir_push_if(&b, nir_flt_imm(&b, after_loop, 10.0f));
-      nt = nir_fmul(&b, after_loop, ext_a);
+      /* A chain of ALU and preamble loads independent of the loop feeds
+       * the common multiply. Count the uniform uses in the ALU budget.
+       */
+      nir_def *factor = ext_a;
+      for (unsigned i = 0; i < work; ++i) {
+         nir_def *src = i < uniforms
+                           ? nir_load_preamble(&b, 1, 32, .base = 10 + 2 * i)
+                           : ext_a;
+         factor = nir_fadd(&b, factor, src);
+      }
+      nt = nir_fmul(&b, after_loop, factor);
       nir_push_else(&b, NULL);
       ne = nir_fadd(&b, after_loop, ext_a);
       nir_pop_if(&b, NULL);
@@ -230,6 +235,8 @@ test_nested_if_and_loop_tail_merge(void)
       nir_store_var(&b, acc_var, acc_init, 1);
       nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
 
+      if (guarded)
+         nir_push_if(&b, ucond2);
       nir_push_loop(&b);
       {
          nir_def *iv = nir_load_var(&b, i_var);
@@ -243,6 +250,8 @@ test_nested_if_and_loop_tail_merge(void)
          nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
       }
       nir_pop_loop(&b, NULL);
+      if (guarded)
+         nir_pop_if(&b, NULL);
 
       nir_def *after_loop = nir_load_var(&b, acc_var);
       nir_def *nt, *ne;
@@ -258,17 +267,30 @@ test_nested_if_and_loop_tail_merge(void)
    nir_def *out = nir_if_phi(&b, t_out, e_out);
    nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
 
+   if (third_loop) {
+      nir_push_loop(&b);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "before nested cf");
-   CHECK(count_loops(b.shader) == 2);
+   CHECK(count_loops(b.shader) == 2u + third_loop);
 
-   CHECK(agx_nir_opt_tail_merge_if(b.shader));
+   if (work) {
+      CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+      /* A late pass must account for metadata in the preamble too. */
+      nir_shader_get_preamble(b.shader);
+      bool merged = false;
+      NIR_PASS(merged, b.shader, agx_nir_opt_tail_merge_loop_pair);
+      CHECK(merged == expect_merge);
+   } else {
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+   }
    nir_validate_shader(b.shader, "after nested cf");
-
-   /* Both loops merged into 1 loop outside the outer if! */
-   CHECK(count_loops(b.shader) == 1);
-   CHECK(count_alu_op(b.shader, nir_op_ffma) == 12);
+   CHECK(count_loops(b.shader) == 2u + third_loop - expect_merge);
+   CHECK(count_alu_op(b.shader, nir_op_ffma) == (expect_merge ? 12 : 24));
 
    ralloc_free(b.shader);
 }
@@ -1661,6 +1683,338 @@ test_reject_as_uniform_divergent_if(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_hoist_if_common_alu_and_pressure_guard(void)
+{
+   /* Positive: common 6-op chain including frcp preceded by an unmatched op in
+    * the then arm, dying 2 inputs (4h) and exporting 1 output (2h). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "hoist_if_common_alu_pos");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *p = nir_u2u32(&b, nir_load_pixel_coord(&b));
+      nir_def *x = nir_u2f32(&b, nir_channel(&b, p, 0));
+      nir_def *y = nir_u2f32(&b, nir_channel(&b, p, 1));
+      nir_def *cond = nir_flt(&b, nir_imm_float(&b, 4.0f), x);
+
+      nir_def *a = nir_fadd(&b, x, nir_imm_float(&b, 1.0f));
+      nir_def *bb = nir_fadd(&b, y, nir_imm_float(&b, 2.0f));
+
+      nir_def *t_res, *e_res;
+      nir_push_if(&b, cond);
+      {
+         nir_def *extra = nir_fmul(&b, x, nir_imm_float(&b, 3.0f));
+         nir_def *k = nir_load_preamble(&b, 1, 32, .base = 8);
+         nir_def *s1 = nir_ffma(&b, a, bb, k);
+         nir_def *s2 = nir_fabs(&b, s1);
+         nir_def *s3 = nir_fadd(&b, s2, nir_imm_float(&b, 1.0f));
+         nir_def *s4 = nir_frcp(&b, s3);
+         nir_def *s5 = nir_fmul(&b, s4, k);
+         t_res = nir_fadd(&b, s5, extra);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *k = nir_load_preamble(&b, 1, 32, .base = 8);
+         nir_def *s1 = nir_ffma(&b, a, bb, k);
+         nir_def *s2 = nir_fabs(&b, s1);
+         nir_def *s3 = nir_fadd(&b, s2, nir_imm_float(&b, 1.0f));
+         nir_def *s4 = nir_frcp(&b, s3);
+         nir_def *s5 = nir_fmul(&b, s4, k);
+         e_res = nir_fmul(&b, s5, nir_imm_float(&b, 0.5f));
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, t_res, e_res);
+      nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+
+      nir_validate_shader(b.shader, "before hoist_if_common_alu pos");
+      CHECK(agx_nir_opt_hoist_if_common_alu(b.shader));
+      nir_validate_shader(b.shader, "after hoist_if_common_alu pos");
+      CHECK(count_alu_op(b.shader, nir_op_frcp) == 1);
+      CHECK(count_alu_op(b.shader, nir_op_ffma) == 1);
+      CHECK(!agx_nir_opt_hoist_if_common_alu(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: small 4-op chain whose inputs remain live in both arms
+    * (freed_input_halves == 0 < exported_halves == 2) must not hoist. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "hoist_if_common_alu_neg");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *p = nir_u2u32(&b, nir_load_pixel_coord(&b));
+      nir_def *x = nir_u2f32(&b, nir_channel(&b, p, 0));
+      nir_def *y = nir_u2f32(&b, nir_channel(&b, p, 1));
+      nir_def *cond = nir_flt(&b, nir_imm_float(&b, 4.0f), x);
+
+      nir_def *t_res, *e_res;
+      nir_push_if(&b, cond);
+      {
+         nir_def *s1 = nir_fadd(&b, x, y);
+         nir_def *s2 = nir_fmul(&b, s1, s1);
+         nir_def *s3 = nir_fadd(&b, s2, x);
+         nir_def *s4 = nir_fmul(&b, s3, y);
+         t_res = nir_fadd(&b, s4, x);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *s1 = nir_fadd(&b, x, y);
+         nir_def *s2 = nir_fmul(&b, s1, s1);
+         nir_def *s3 = nir_fadd(&b, s2, x);
+         nir_def *s4 = nir_fmul(&b, s3, y);
+         e_res = nir_fadd(&b, s4, y);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, t_res, e_res);
+      nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+
+      nir_validate_shader(b.shader, "before hoist_if_common_alu neg");
+      CHECK(!agx_nir_opt_hoist_if_common_alu(b.shader));
+      nir_validate_shader(b.shader, "after hoist_if_common_alu neg");
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_sink_phi_bcsel_nested_swapped(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "sink_phi_bcsel_nested");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *p = nir_u2u32(&b, nir_load_pixel_coord(&b));
+   nir_def *x = nir_u2f32(&b, nir_channel(&b, p, 0));
+   nir_def *y = nir_u2f32(&b, nir_channel(&b, p, 1));
+   nir_def *center = nir_fadd(&b, x, y);
+   nir_def *in0 = nir_fadd(&b, x, nir_imm_float(&b, 1.0f));
+   nir_def *in1 = nir_fadd(&b, y, nir_imm_float(&b, 2.0f));
+   nir_def *in2 = nir_fmul(&b, x, nir_imm_float(&b, 3.0f));
+   nir_def *outer_c = nir_flt(&b, nir_imm_float(&b, 0.0f), x);
+   nir_def *inner_c = nir_flt(&b, nir_imm_float(&b, 0.0f), y);
+
+   nir_def *o0, *o1, *o2;
+   nir_push_if(&b, outer_c);
+   {
+      nir_def *t0, *t1, *t2, *e0, *e1, *e2;
+      nir_push_if(&b, inner_c);
+      {
+         nir_def *c1 = nir_flt(&b, x, y);
+         t0 = nir_bcsel(&b, c1, center, in0);
+         t1 = nir_bcsel(&b, c1, center, in1);
+         t2 = nir_bcsel(&b, c1, center, in2);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *c2 = nir_fge(&b, x, nir_imm_float(&b, 1.0f));
+         /* Swapped (in_k, center) matching TAA checkerboard arms. */
+         e0 = nir_bcsel(&b, c2, in0, center);
+         e1 = nir_bcsel(&b, c2, in1, center);
+         e2 = nir_bcsel(&b, c2, in2, center);
+      }
+      nir_pop_if(&b, NULL);
+      o0 = nir_if_phi(&b, t0, e0);
+      o1 = nir_if_phi(&b, t1, e1);
+      o2 = nir_if_phi(&b, t2, e2);
+   }
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   nir_def *m0 = nir_if_phi(&b, o0, in0);
+   nir_def *m1 = nir_if_phi(&b, o1, in1);
+   nir_def *m2 = nir_if_phi(&b, o2, in2);
+   nir_def *sum = nir_fadd(&b, m0, nir_fadd(&b, m1, m2));
+   nir_store_global(&b, sum, base, .align_mul = 4, .write_mask = 1);
+
+   nir_validate_shader(b.shader, "before sink_phi_bcsel");
+   CHECK(agx_nir_opt_sink_phi_bcsel(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after sink_phi_bcsel");
+
+   /* 6 arm bcsels + 6 32-bit phis collapse to 3 merge bcsels + 2 1-bit phis. */
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 3);
+   unsigned wide_phis = 0, bool_phis = 0;
+   nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_phi(phi, blk) {
+         if (phi->def.bit_size == 1)
+            bool_phis++;
+         else
+            wide_phis++;
+      }
+   }
+   CHECK(wide_phis == 0);
+   CHECK(bool_phis == 2);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_agx3b_post_preamble_fragment_loop_pair_merge(void)
+{
+   /* Verify that AGX3B runs agx_nir_opt_tail_merge_loop_pair after preamble
+    * formation on fragment shaders identically to AGX3C: the uniform-driven
+    * post-loop ALU prefix in the then-arm exceeds the pre-preamble tail-merge
+    * ALU cap until preamble formation lifts the uniform work, so merging the
+    * dual-branch lighting loops depends on the post-preamble pass. */
+   const enum agx_isa_encoding encs[2] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   const enum agx_chip chips[2] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+
+   for (unsigned e = 0; e < 2; ++e) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_post_preamble_loop_pair");
+      b.shader->info.internal = false;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *ucond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 8), 0);
+      nir_def *ucond2 =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 10), 0);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 12);
+
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, fc, 0);
+      nir_def *y = nir_channel(&b, fc, 1);
+      nir_def *u_bias = nir_load_global_constant(&b, 1, 32, root, .align_mul = 4);
+      nir_def *ext_a = nir_fadd(&b, x, u_bias);
+      nir_def *ext_b = nir_fadd(&b, y, u_bias);
+      nir_def *t_out, *e_out;
+
+      nir_push_if(&b, ucond);
+      {
+         nir_def *p = nir_fmul_imm(&b, x, 2.0f);
+         nir_def *acc_init = nir_fadd(&b, p, ext_a);
+         nir_variable *acc_var =
+            nir_local_variable_create(b.impl, glsl_float_type(), "acc_t");
+         nir_variable *i_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "i_t");
+         nir_store_var(&b, acc_var, acc_init, 1);
+         nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+         nir_push_loop(&b);
+         {
+            nir_def *iv = nir_load_var(&b, i_var);
+            nir_push_if(&b, nir_uge(&b, iv, limit));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *av = nir_load_var(&b, acc_var);
+            av = emit_alu_chain(&b, av, 12, nir_fp_fast_math);
+            nir_store_var(&b, acc_var, av, 1);
+            nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+
+         nir_def *after_loop = nir_load_var(&b, acc_var);
+         nir_def *nt, *ne;
+         nir_push_if(&b, nir_flt_imm(&b, after_loop, 10.0f));
+         /* 8 ALU ops + 4 preamble loads = 12 prefix instrs: exceeds
+          * pre-preamble TAIL_MERGE_MAX_HOIST_PREFIX (8) and merges only via
+          * post-preamble agx_nir_opt_tail_merge_loop_pair (budget 8 + 4).
+          * A memory load keeps the inner if intact across peephole_select. */
+         nir_def *factor = ext_a;
+         for (unsigned k = 0; k < 4; ++k) {
+            nir_def *p_k = nir_load_preamble(&b, 1, 32, .base = 14 + 2 * k);
+            factor = nir_fmax(&b, factor, p_k);
+            factor = nir_fmin(&b, factor, y);
+         }
+         nir_def *t_ld = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+         nt = nir_fmul(&b, nir_fadd(&b, after_loop, t_ld), factor);
+         nir_push_else(&b, NULL);
+         ne = nir_fadd(&b, after_loop, ext_a);
+         nir_pop_if(&b, NULL);
+         t_out = nir_if_phi(&b, nt, ne);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *p1, *p2;
+         nir_push_if(&b, ucond2);
+         p1 = nir_fadd_imm(&b, x, 5.0f);
+         nir_push_else(&b, NULL);
+         p2 = nir_fadd_imm(&b, x, 7.0f);
+         nir_pop_if(&b, NULL);
+         nir_def *p = nir_if_phi(&b, p1, p2);
+
+         nir_def *acc_init = nir_fadd(&b, p, ext_b);
+         nir_variable *acc_var =
+            nir_local_variable_create(b.impl, glsl_float_type(), "acc_e");
+         nir_variable *i_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "i_e");
+         nir_store_var(&b, acc_var, acc_init, 1);
+         nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+         nir_push_loop(&b);
+         {
+            nir_def *iv = nir_load_var(&b, i_var);
+            nir_push_if(&b, nir_uge(&b, iv, limit));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *av = nir_load_var(&b, acc_var);
+            av = emit_alu_chain(&b, av, 12, nir_fp_fast_math);
+            nir_store_var(&b, acc_var, av, 1);
+            nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+
+         nir_def *after_loop = nir_load_var(&b, acc_var);
+         nir_def *nt, *ne;
+         nir_push_if(&b, nir_flt_imm(&b, after_loop, 10.0f));
+         nir_def *e_ld = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+         nt = nir_fmul(&b, nir_fadd(&b, after_loop, e_ld), ext_b);
+         nir_push_else(&b, NULL);
+         ne = nir_fadd(&b, after_loop, ext_b);
+         nir_pop_if(&b, NULL);
+         e_out = nir_if_phi(&b, nt, ne);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *out = nir_if_phi(&b, t_out, e_out);
+      nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
+
+      if (encs[e] == AGX_ISA_ENCODING_AGX3B)
+         agx_preprocess_nir_g17p(b.shader);
+      else
+         agx_preprocess_nir_m5_chip(b.shader, chips[e]);
+
+      nir_shader *nopre_clone = nir_shader_clone(NULL, b.shader);
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = encs[e];
+      key.dev.chip = chips[e];
+      key.reserved_preamble = 24;
+      key.has_scratch = true;
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      CHECK(ok);
+      CHECK(part.binary != NULL);
+      CHECK(part.info.has_preamble);
+      CHECK(part.info.stats.loops == 1);
+
+      /* Without a preamble, post-preamble agx_nir_opt_tail_merge_loop_pair is
+       * skipped and the two loops remain separate. */
+      struct agx_shader_key nopre_key = key;
+      nopre_key.no_preamble = true;
+      struct agx_shader_part nopre_part = {0};
+      bool nopre_ok = agx_compile_shader_nir(nopre_clone, &nopre_key, &nopre_part);
+      CHECK(nopre_ok);
+      CHECK(nopre_part.binary != NULL);
+      CHECK(nopre_part.info.stats.loops == 2);
+
+      free(nopre_part.binary);
+      ralloc_free(nopre_clone);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1673,7 +2027,12 @@ main(int argc, char **argv)
    }
 
    test_simple_block_tail_merge();
-   test_nested_if_and_loop_tail_merge();
+   test_nested_if_and_loop_tail_merge(0, 0, false, false, true);
+   test_nested_if_and_loop_tail_merge(7, 3, true, false, true);
+   test_nested_if_and_loop_tail_merge(8, 4, false, false, true);
+   test_nested_if_and_loop_tail_merge(9, 3, false, false, false);
+   test_nested_if_and_loop_tail_merge(8, 5, false, false, false);
+   test_nested_if_and_loop_tail_merge(8, 4, false, true, false);
    test_const_asymmetry_and_multi_pair_boundary();
    test_reject_mismatched_fp_math_ctrl();
    test_reject_mismatched_memory_access();
@@ -1691,6 +2050,9 @@ main(int argc, char **argv)
    test_reject_demote_samples_and_rt_scs_barrier_agx();
    test_divergent_if_propagates_non_uniform_flags();
    test_reject_as_uniform_divergent_if();
+   test_hoist_if_common_alu_and_pressure_guard();
+   test_sink_phi_bcsel_nested_swapped();
+   test_agx3b_post_preamble_fragment_loop_pair_merge();
 
    glsl_type_singleton_decref();
 

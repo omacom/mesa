@@ -331,9 +331,9 @@ test_tail_fences_follow_stream_flush(void)
       {AGX_CHIP_G14X, 2, false},
       {AGX_CHIP_G14X, 4, false},
       {AGX_CHIP_G14X, 8, false},
-      /* No flush is recorded. */
-      {AGX_CHIP_G18G, 1, false},
-      {AGX_CHIP_G18G, 2, false},
+      /* Standalone strong CDM flush verified on G18G. */
+      {AGX_CHIP_G18G, 1, true},
+      {AGX_CHIP_G18G, 2, true},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {

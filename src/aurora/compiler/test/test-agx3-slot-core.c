@@ -1903,6 +1903,83 @@ int main(void)
       CHECK(!(r[2].wait_mask & (store_bit | r0_bit)));
    }
 
+   /* Back-to-back war_by_carrier static spill stores sharing join_class=3 and
+    * prefer_join coalesce onto a single scoreboard slot so redefining any of
+    * their source registers retires the entire batch on one war_mask carrier.
+    * Once join_limit is reached, the next store opens a separate slot. */
+   {
+      struct agx3_slot_instr s1 = st(8), s2 = st(10), s3 = st(12);
+      s1.is_async = s2.is_async = s3.is_async = true;
+      s1.late_src_mask = s2.late_src_mask = s3.late_src_mask = 1;
+      s1.war_by_carrier = s2.war_by_carrier = s3.war_by_carrier = true;
+      s1.join_class = s2.join_class = s3.join_class = 3;
+      s1.join_limit = s2.join_limit = s3.join_limit = 2;
+      s1.prefer_join = s2.prefer_join = s3.prefer_join = true;
+      struct agx3_slot_instr p[] = {
+         s1, s2, s3, alu(10, 4, 6), alu(8, 4, 6), alu(12, 4, 6),
+      };
+      CHECK(agx3_slot_assign(p, 6, 6, r));
+      CHECK(r[0].slot == r[1].slot);
+      CHECK(r[2].slot != r[0].slot);
+      const uint16_t b0 = (uint16_t)(1u << (r[0].slot - 1));
+      const uint16_t b2 = (uint16_t)(1u << (r[2].slot - 1));
+      /* Redefining r10 retires the joined slot covering both r8 and r10;
+       * redefining r8 afterward needs no second carrier; r12 retires b2. */
+      CHECK(r[3].war_mask == b0 && r[3].wait_mask == 0);
+      CHECK(r[4].war_mask == 0 && r[4].wait_mask == 0);
+      CHECK(r[5].war_mask == b2 && r[5].wait_mask == 0);
+   }
+
+   /* Structured if/else and loop-break joins must preserve carrier_reader_slots
+    * so a war_by_carrier spill store issued in one arm still retires via
+    * war_mask (not wait_mask) after the merge even if the other arm retired
+    * that scoreboard slot. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr spill = st(8);
+      spill.is_async = true;
+      spill.late_src_mask = 1;
+      spill.war_by_carrier = true;
+      spill.join_class = 3;
+      spill.join_limit = 8;
+      spill.prefer_join = true;
+      /* then: spill(r8) -> slot 1 (carrier_reader_slots |= bit0).
+       * else: ld(r10) -> slot 1, alu(r12, r10, r4) waits slot 1 (clearing
+       * carrier_reader_slots bit0 on the else path).
+       * after pop: alu(r8, r4, r6) must still retire slot 1 via war_mask. */
+      struct agx3_slot_instr p[] = {
+         open, spill, other, ld(10), alu(12, 10, 4), close, alu(8, 4, 6),
+      };
+      CHECK(agx3_slot_assign(p, 7, 6, r));
+      const uint16_t sbit = (uint16_t)(1u << (r[1].slot - 1));
+      CHECK((r[6].war_mask & sbit) != 0);
+      CHECK((r[6].wait_mask & sbit) == 0);
+   }
+   {
+      struct agx3_slot_instr push = st(0), brk = st(0), back = st(0),
+                             pop = st(0);
+      push.cf_push = 1;
+      push.cf_loop = true;
+      brk.cf_break = 1;
+      back.cf = AGX3_SLOT_CF_DRAIN;
+      pop.cf_pop = 1;
+      struct agx3_slot_instr spill = st(8);
+      spill.is_async = true;
+      spill.late_src_mask = 1;
+      spill.war_by_carrier = true;
+      struct agx3_slot_instr p[] = {
+         push, spill, brk, back, pop, alu(8, 4, 6),
+      };
+      CHECK(agx3_slot_assign(p, 6, 6, r));
+      const uint16_t sbit = (uint16_t)(1u << (r[1].slot - 1));
+      CHECK((r[5].war_mask & sbit) != 0);
+      CHECK((r[5].wait_mask & sbit) == 0);
+   }
+
    /* Malformed inputs. */
    CHECK(!agx3_slot_assign(NULL, 1, 6, r));
    { struct agx3_slot_instr p=ld(0); CHECK(!agx3_slot_assign(&p,1,0,r)); CHECK(!agx3_slot_assign(&p,1,9,r)); CHECK(!agx3_slot_assign(&p,1,6,NULL)); }

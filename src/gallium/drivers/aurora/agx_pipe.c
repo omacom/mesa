@@ -30,6 +30,7 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/bitscan.h"
+#include "util/cache_ops.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/half_float.h"
@@ -60,6 +61,7 @@
 #include "agx_public.h"
 #include "agx_state.h"
 #include "agx_tilebuffer.h"
+#include "libagx_shaders.h"
 #include "shader_enums.h"
 
 uint64_t agx_best_modifiers[] = {
@@ -192,6 +194,135 @@ agx_resource_set_damage_region(struct pipe_screen *screen,
    (void)rects;
 }
 
+static bool
+agx_video_interchange_supported(const struct agx_device *dev,
+                                enum pipe_format format)
+{
+   if (!dev->libagx_programs)
+      return false;
+
+   if (agx_video_interchange_ax12_format(format))
+      return dev->libagx_programs[LIBAGX_AX12_DECODE_Y] &&
+             dev->libagx_programs[LIBAGX_AX12_DECODE_UV];
+
+   if (agx_video_interchange_ax03_format(format))
+      return dev->libagx_programs[LIBAGX_AX03_DECODE_Y] &&
+             dev->libagx_programs[LIBAGX_AX03_DECODE_UV];
+
+   return false;
+}
+
+static struct pipe_resource *
+agx_resource_from_video_interchange(struct pipe_screen *pscreen,
+                                    const struct pipe_resource *templat,
+                                    struct winsys_handle *whandle)
+{
+   struct agx_device *dev = agx_device(pscreen);
+
+   if (util_format_get_num_planes(templat->format) > 1 ||
+       (whandle->offset & 127) != 0)
+      return NULL;
+
+   if (templat->bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE))
+      return NULL;
+
+   if (!agx_video_interchange_supported(dev, templat->format) ||
+       templat->target != PIPE_TEXTURE_2D || templat->last_level != 0 ||
+       templat->depth0 != 1 || templat->array_size > 1 ||
+       templat->nr_samples > 1 || templat->width0 < 1 ||
+       templat->height0 < 1 || templat->width0 > 16384 ||
+       templat->height0 > 16384)
+      return NULL;
+
+   const bool is_ax12 = agx_video_interchange_ax12_format(templat->format);
+   const bool uv = (templat->format == PIPE_FORMAT_R8G8_UNORM ||
+                    templat->format == PIPE_FORMAT_R16G16_UNORM);
+   const unsigned tile = uv ? 16 : 32;
+   const uint32_t slot_B = agx_video_interchange_slot_B(is_ax12, uv);
+   const uint32_t meta_B = uv ? 8 : 32;
+
+   struct agx_resource *rsc = CALLOC_STRUCT(agx_resource);
+   if (!rsc)
+      return NULL;
+
+   rsc->desc_generation = 1;
+   rsc->modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+
+   struct pipe_resource *prsc = &rsc->base.b;
+   *prsc = *templat;
+   pipe_reference_init(&prsc->reference, 1);
+   prsc->screen = pscreen;
+   prsc->bind |= PIPE_BIND_SHARED;
+
+   struct agx_interchange_video *iv = &rsc->interchange;
+   iv->enabled = true;
+   iv->is_ax12 = is_ax12;
+   iv->uv = uv;
+   iv->out_w = templat->width0;
+   iv->out_h = templat->height0;
+   iv->cols = DIV_ROUND_UP(iv->out_w, tile);
+   iv->rows = DIV_ROUND_UP(iv->out_h, tile);
+   iv->meta_cols = util_next_power_of_two(iv->cols);
+   iv->meta_rows = util_next_power_of_two(iv->rows);
+   iv->data_size_B = align64((uint64_t)iv->cols * iv->rows * slot_B, 128);
+   iv->meta_size_B =
+      align64((uint64_t)iv->meta_cols * iv->meta_rows * meta_B, 128);
+   iv->src_offset_B = whandle->offset;
+   /* Row pitch is nominal for AX12/AX03 (e.g. P030 dense pitch or P010 2*w);
+    * store it for get_handle/GBM queries without rejecting on ail stride. */
+   iv->pitch_B = whandle->stride;
+
+   uint64_t plane_size_B, end_B;
+   if (__builtin_add_overflow(iv->data_size_B, iv->meta_size_B,
+                              &plane_size_B) ||
+       __builtin_add_overflow(iv->src_offset_B, plane_size_B, &end_B)) {
+      FREE(rsc);
+      return NULL;
+   }
+
+   iv->src_bo = agx_bo_import(dev, whandle->handle);
+   if (!iv->src_bo) {
+      FREE(rsc);
+      return NULL;
+   }
+
+   if (end_B > iv->src_bo->size) {
+      agx_bo_unreference(dev, iv->src_bo);
+      FREE(rsc);
+      return NULL;
+   }
+
+   rsc->layout = (struct ail_layout){
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(dev->chip)),
+      .tiling = AIL_TILING_LINEAR,
+      .format = templat->format,
+      .width_px = iv->out_w,
+      .height_px = iv->out_h,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .writeable_image = true,
+   };
+   ail_make_miptree(&rsc->layout);
+
+   rsc->bo = agx_bo_create(dev, align64(rsc->layout.size_B, AIL_PAGESIZE),
+                           AIL_PAGESIZE, AGX_BO_ZERO_ON_REUSE,
+                           is_ax12 ? "AX12 shadow" : "AX03 shadow");
+   if (!rsc->bo) {
+      agx_bo_unreference(dev, iv->src_bo);
+      FREE(rsc);
+      return NULL;
+   }
+
+   threaded_resource_init(prsc, false);
+   rsc->base.is_shared = true;
+   BITSET_SET(rsc->data_valid, 0);
+
+   agx_resource_debug(rsc, "Import (video interchange): ");
+   return prsc;
+}
+
 static struct pipe_resource *
 agx_resource_from_handle(struct pipe_screen *pscreen,
                          const struct pipe_resource *templat,
@@ -202,6 +333,10 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    struct pipe_resource *prsc;
 
    assert(whandle->type == WINSYS_HANDLE_TYPE_FD);
+
+   if (whandle->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+       agx_video_interchange_format(templat->format))
+      return agx_resource_from_video_interchange(pscreen, templat, whandle);
 
    rsc = CALLOC_STRUCT(agx_resource);
    if (!rsc)
@@ -222,7 +357,7 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    }
 
    if (rsc->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
-       (!agx_dmabuf_modifier_supported(
+       (!agx_gallium_dmabuf_modifier_supported(
            dev->chip, (dev->debug & AGX_DBG_NOCOMPRESS) != 0, rsc->modifier,
            templat->format) ||
         templat->target != PIPE_TEXTURE_2D || templat->last_level ||
@@ -335,6 +470,33 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    }
 
    struct agx_resource *rsrc = agx_resource(cur);
+
+   if (rsrc->interchange.enabled) {
+      struct agx_bo *src_bo = rsrc->interchange.src_bo;
+
+      if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
+         if (!agx_bo_make_shared(dev, src_bo))
+            return false;
+         handle->handle = src_bo->handle;
+      } else if (handle->type == WINSYS_HANDLE_TYPE_FD) {
+         int fd = agx_bo_export(dev, src_bo);
+         if (fd < 0)
+            return false;
+         handle->handle = fd;
+      } else {
+         return false;
+      }
+
+      handle->stride = rsrc->interchange.pitch_B
+                          ? rsrc->interchange.pitch_B
+                          : ail_get_linear_stride_B(&rsrc->layout, 0);
+      handle->size =
+         rsrc->interchange.data_size_B + rsrc->interchange.meta_size_B;
+      handle->offset = rsrc->interchange.src_offset_B;
+      handle->format = rsrc->layout.format;
+      handle->modifier = rsrc->modifier;
+      return true;
+   }
 
    if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
       rsrc_debug(rsrc, "Get handle: %p (KMS RO)\n", rsrc);
@@ -831,7 +993,7 @@ agx_interchange_allowed(const struct agx_resource *pres)
 {
    struct agx_device *dev = agx_device(pres->base.b.screen);
 
-   if (!agx_interchange_modifier_supported(dev->chip, pres->base.b.format) ||
+   if (!agx_gallium_interchange_supported(dev->chip, pres->base.b.format) ||
        (dev->debug & AGX_DBG_NOCOMPRESS))
       return false;
    if (pres->base.b.target != PIPE_TEXTURE_2D || pres->base.b.last_level ||
@@ -901,6 +1063,43 @@ agx_select_best_modifier(const struct agx_resource *pres)
       return DRM_FORMAT_MOD_LINEAR;
    else
       return DRM_FORMAT_MOD_INVALID;
+}
+
+/* On Gen9 (G15/G16/G17P), zeroed compression metadata (0x00) does not decode
+ * as zero; for 4-byte colour formats such as RGBA8, the texture unit decodes
+ * 0x00 metadata as the #FF00FF error sentinel. Recycled BOs from the BO cache
+ * can likewise hold 0x00 or mismatched-format metadata from a prior owner.
+ *
+ * Initialize the contiguous metadata region [metadata_offset_B .. size_B) of
+ * every newly allocated or discarded Gen9 compressed resource to the format's
+ * uncompressed subtile mode (ail_subtile_uncompressed_mode()). Untouched tiles
+ * then read cleanly from the body buffer (zeros on a fresh kernel BO) instead
+ * of decoding invalid metadata, while any subsequent render-pass EOT store,
+ * fast clear, or compressed PBE upload recompresses written tiles normally.
+ * Gen10 (M5/G18G) decodes zeroed metadata as zero natively, so it needs no
+ * initialization.
+ */
+static void
+agx_init_gen9_compressed_metadata(const struct agx_device *dev,
+                                  const struct ail_layout *layout,
+                                  struct agx_bo *bo)
+{
+   if (agx_chip_descriptor_generation(dev->chip) !=
+          AGX_DESCRIPTOR_GENERATION_9 ||
+       !layout->compressed || !layout->metadata_offset_B ||
+       layout->size_B <= layout->metadata_offset_B || !bo ||
+       layout->size_B > bo->size)
+      return;
+
+   uint8_t *map = agx_bo_map(bo);
+   if (!map)
+      return;
+
+   const size_t meta_size = (size_t)(layout->size_B - layout->metadata_offset_B);
+   uint8_t *meta = map + layout->metadata_offset_B;
+   memset(meta, ail_subtile_uncompressed_mode(layout->format), meta_size);
+   if ((bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
+      util_flush_range(meta, meta_size);
 }
 
 static struct pipe_resource *
@@ -1018,6 +1217,8 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       return NULL;
    }
 
+   agx_init_gen9_compressed_metadata(dev, &nresource->layout, nresource->bo);
+
    threaded_resource_init(&nresource->base.b, false);
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
       nresource->base.is_shared = true;
@@ -1051,6 +1252,9 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
 
    if (rsrc->scanout)
       renderonly_scanout_destroy(rsrc->scanout, agx_screen->dev.ro);
+
+   if (rsrc->interchange.src_bo)
+      agx_bo_unreference(&agx_screen->dev, rsrc->interchange.src_bo);
 
    agx_bo_unreference(&agx_screen->dev, rsrc->bo);
    threaded_resource_deinit(&rsrc->base.b);
@@ -1151,6 +1355,8 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
       agx_resource_debug(rsrc, "Shadowed: ");
 
       memcpy(agx_bo_map(new_), agx_bo_map(old), size);
+   } else {
+      agx_init_gen9_compressed_metadata(dev, &rsrc->layout, new_);
    }
 
    /* Swap the pointers, dropping a reference */
@@ -1602,6 +1808,21 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
     */
    bool staging_blit = ail_is_level_logically_compressed(&rsrc->layout, level);
 
+   if (rsrc->interchange.enabled) {
+      if (usage & PIPE_MAP_WRITE)
+         return NULL;
+
+      if ((usage & PIPE_MAP_READ) &&
+          !(usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE |
+                     PIPE_MAP_UNSYNCHRONIZED))) {
+         struct agx_batch *batch = agx_get_compute_batch(ctx);
+         if (batch) {
+            agx_batch_init_state(batch);
+            agx_decode_video_interchange(batch, rsrc, AGX_BARRIER_ALL);
+         }
+      }
+   }
+
    agx_prepare_for_map(ctx, rsrc, level, usage, box, staging_blit);
 
    struct agx_device *dev = agx_device(pctx->screen);
@@ -1730,7 +1951,9 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
 
       return transfer->map;
    } else {
-      assert(rsrc->modifier == DRM_FORMAT_MOD_LINEAR);
+      assert(rsrc->modifier == DRM_FORMAT_MOD_LINEAR ||
+             (rsrc->interchange.enabled &&
+              rsrc->layout.tiling == AIL_TILING_LINEAR));
 
       transfer->base.b.stride = ail_get_linear_stride_B(&rsrc->layout, level);
       transfer->base.b.layer_stride = rsrc->layout.layer_stride_B;
@@ -1742,7 +1965,8 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          agx_resource_set_valid(rsrc, level);
       }
 
-      uint32_t offset =
+      uint64_t offset =
+         rsrc->layout.level_offsets_B[0] +
          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
 
       return ((uint8_t *)agx_bo_map(rsrc->bo)) + offset;
@@ -2067,6 +2291,19 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 {
    struct agx_resource *rsrc = agx_resource(pres);
 
+   /* Imported AVD Interchange planes keep their shared dma-buf in
+    * rsrc->interchange.src_bo while rsrc->bo is a private linear decode
+    * shadow. Skip transition_resource() on rsrc->bo, but still flush any
+    * pending decode/writer work and submit pending batches.
+    */
+   if (rsrc->interchange.enabled) {
+      struct agx_context *ctx = agx_context(pctx);
+      agx_flush_writer(ctx, rsrc, "flush_resource");
+      agx_submit_pending(ctx);
+      ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+      return;
+   }
+
    /* flush_resource is used to prepare resources for sharing, so if this is not
     * already a shareabe resource, make it so
     */
@@ -2132,9 +2369,6 @@ agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
    return ((pages - 1) << 14) | 1;
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
-                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
-
 static bool
 agx_render_has_color_attachments(const struct pipe_framebuffer_state *fb,
                                  const struct agx_tilebuffer_layout *tib)
@@ -2174,10 +2408,6 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
     * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
-      return;
-
-   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B. */
-   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
@@ -3365,7 +3595,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    pctx->blit = agx_blit;
    if (screen->caps.generate_mipmap)
       pctx->generate_mipmap = agx_generate_mipmap;
-   if (agx_chip_native_agx3(agx_device(screen)->chip))
+   if (agx_chip_agx3bc_path(agx_device(screen)->chip))
       pctx->image_copy_buffer = agx_image_copy_buffer;
    pctx->flush_resource = agx_flush_resource;
 
@@ -3539,7 +3769,7 @@ agx_init_shader_caps(struct pipe_screen *pscreen)
        * texel-fetch entry, so native graphics and compute can expose
        * Gallium's complete API table without the legacy heap. Geometry
        * shaders use the same table through their lowered compute programs. */
-      if (agx_chip_native_agx3(agx_device(pscreen)->chip) &&
+      if (agx_chip_agx3bc_path(agx_device(pscreen)->chip) &&
           (i == MESA_SHADER_VERTEX || i == MESA_SHADER_FRAGMENT ||
            i == MESA_SHADER_GEOMETRY || i == MESA_SHADER_COMPUTE))
          caps->max_texture_samplers = PIPE_MAX_SAMPLERS;
@@ -3983,14 +4213,22 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 }
 
 static bool
-agx_dmabuf_modifier_external_only(struct pipe_screen *screen, uint64_t modifier)
+agx_dmabuf_modifier_external_only(struct pipe_screen *screen, uint64_t modifier,
+                                  enum pipe_format format)
 {
+   if (modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+       util_format_is_yuv(format) &&
+       agx_video_interchange_format(format))
+      return true;
+
    return agx_gallium_dmabuf_modifier_external_only(
       agx_chip_descriptor_generation(agx_device(screen)->chip), modifier);
 }
 
 /* The modifiers of agx_best_modifiers the device can use for this format.
- * Interchange is only offered where agx_interchange_allowed() could pick it.
+ * RGB Interchange is only offered where agx_interchange_allowed() could pick
+ * it; video Interchange (AX12/AX03) is import-only (external_only = true for
+ * multi-planar YUV formats).
  */
 static bool
 agx_dmabuf_modifier_usable(struct pipe_screen *screen, uint64_t modifier,
@@ -3998,7 +4236,15 @@ agx_dmabuf_modifier_usable(struct pipe_screen *screen, uint64_t modifier,
 {
    const struct agx_device *dev = agx_device(screen);
 
-   return agx_dmabuf_modifier_supported(
+   if (format == PIPE_FORMAT_P030)
+      return modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+             agx_video_interchange_supported(dev, format);
+
+   if (modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+       agx_video_interchange_format(format))
+      return agx_video_interchange_supported(dev, format);
+
+   return agx_gallium_dmabuf_modifier_supported(
       dev->chip, (dev->debug & AGX_DBG_NOCOMPRESS) != 0, modifier, format);
 }
 
@@ -4019,7 +4265,7 @@ agx_query_dmabuf_modifiers(struct pipe_screen *screen, enum pipe_format format,
 
          if (external_only)
             external_only[n] = agx_dmabuf_modifier_external_only(
-               screen, agx_best_modifiers[i]);
+               screen, agx_best_modifiers[i], format);
 
          modifiers[n] = agx_best_modifiers[i];
       }
@@ -4040,7 +4286,7 @@ agx_is_dmabuf_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
           agx_dmabuf_modifier_usable(screen, modifier, format)) {
          if (external_only)
             *external_only =
-               agx_dmabuf_modifier_external_only(screen, modifier);
+               agx_dmabuf_modifier_external_only(screen, modifier, format);
 
          return true;
       }

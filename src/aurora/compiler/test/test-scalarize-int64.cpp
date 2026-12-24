@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include <array>
+#include <cstring>
+#include <type_traits>
 #include <gtest/gtest.h>
 #include "agx_test.h"
 extern "C" {
+#include "agx_debug.h"
 #include "agx_nir.h"
 }
 
@@ -29,7 +32,7 @@ make_program(nir_op op, uint32_t a_mask, uint32_t b_mask, unsigned form = 0)
    if (form == 4)
       wide_c = nir_b2i64(&b, nir_ieq_imm(&b, c, 0));
    nir_def *result = nir_build_alu(&b, op, wide_a, wide_c, NULL, NULL);
-   nir_store_global(&b, result, nir_imm_int64(&b, 0), .align_mul = 8);
+   nir_store_global(&b, result, nir_imm_int64(&b, 0));
    nir_validate_shader(b.shader, "before integer narrowing");
    return b.shader;
 }
@@ -187,7 +190,7 @@ TEST(ScalarizeInt64, PreservesConstantVectorsAndFullWidthValues)
             nir_channel(&b, nir_build_imm(&b, 4, 64, raw), component);
          nir_def *count = agx_test_load_preamble(&b, 1, 32, 2);
          nir_def *result = nir_build_alu(&b, op, value, count, NULL, NULL);
-         nir_store_global(&b, result, nir_imm_int64(&b, 0), .align_mul = 8);
+         nir_store_global(&b, result, nir_imm_int64(&b, 0));
          EXPECT_EQ(agx_nir_scalarize_int64(b.shader), component < 2);
          nir_validate_shader(b.shader, "wide constant narrowing");
          for (uint32_t n = 0; n < 128; ++n) {
@@ -196,6 +199,82 @@ TEST(ScalarizeInt64, PreservesConstantVectorsAndFullWidthValues)
                       reference(op, constants[component], n));
             ralloc_free(copy);
          }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(ScalarizeInt64, NoOpPreservesMetadata)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "scalarize_int64_noop");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      if (mode == 0) {
+         nir_store_global(&b, nir_iadd_imm(&b, x, 1), nir_imm_int64(&b, 0));
+      } else {
+         nir_def *wide = agx_test_load_preamble(&b, 1, 64, 2);
+         nir_def *res = nir_iand_imm(&b, wide, UINT64_C(0x100000001));
+         nir_store_global(&b, res, nir_imm_int64(&b, 0));
+      }
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_scalarize_int64(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "scalarize_int64 noop");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Leave bcsel64 for instruction selection, as if a late optimization had
+ * reintroduced it after nir_lower_int64.
+ */
+TEST(ScalarizeInt64, LateWideSelect)
+{
+   nir_shader_compiler_options options = agx_nir_options;
+   /* The complemented mask in agx_nir_options includes bits outside the
+    * C++ enum range. Edit its underlying bits without an enum load.
+    */
+   std::underlying_type_t<nir_lower_int64_options> mask;
+   std::memcpy(&mask, &options.lower_int64_options, sizeof(mask));
+   mask &= ~nir_lower_bcsel64;
+   std::memcpy(&options.lower_int64_options, &mask, sizeof(mask));
+
+   for (agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G17S, AGX_CHIP_G18G,
+                         AGX_CHIP_G13G}) {
+      SCOPED_TRACE(chip);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.reserved_preamble = 8;
+
+      for (unsigned arms = 0; arms < 4; ++arms) {
+         SCOPED_TRACE(arms);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &options, "late wide select");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *lane = nir_load_local_invocation_index(&b);
+         nir_def *addr = nir_iadd_imm(
+            &b, nir_u2u64(&b, nir_imul_imm(&b, lane, 8)), 0x2000);
+         nir_def *flag = nir_load_global(&b, 1, 16, addr);
+         nir_def *cond = nir_ine_imm(&b, flag, 0);
+         nir_def *x = arms == 1 ? nir_imm_int64(&b, 0)
+                                : agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *y = arms == 0 ? nir_imm_int64(&b, 0)
+                                : agx_test_load_preamble(&b, 1, 64, 4);
+         if (arms == 3)
+            y = nir_imm_int64(&b, INT64_C(0x12345678abcdef01));
+
+         nir_store_global(&b, nir_bcsel(&b, cond, x, y), addr);
+         agx_preprocess_nir_native(b.shader, chip);
+
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_NE(part.binary, nullptr);
+         free(part.binary);
          ralloc_free(b.shader);
       }
    }

@@ -420,7 +420,8 @@ test_wait_submitted(void)
    dev->dev.fd = -1;
    list_inithead(&dev->vk.queues);
 
-   struct hk_queue queues[5] = {0};
+   static struct hk_queue queues[5];
+   memset(queues, 0, sizeof(queues));
    const uint32_t syncobjs[5] = {0, 10, 20, 30, 40};
    for (unsigned i = 0; i < ARRAY_SIZE(queues); ++i) {
       queues[i].drm.syncobj = syncobjs[i];

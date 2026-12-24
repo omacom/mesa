@@ -707,6 +707,12 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
    drmDevicePtr render_dev, preferred_dev;
    bool debug = debug_get_bool_option("DRI_PRIME_DEBUG", false);
 
+   /* Without offloading the caller keeps its fd, which may be a KMS-only
+    * display node, and the display GPU is the render GPU.
+    */
+   if (original_fd)
+      *original_fd = *fd_render_gpu;
+
    if (drmGetDevice2(*fd_render_gpu, 0, &render_dev) != 0)
       return false;
    if (drmGetDevice2(*fd_render_gpu, 0, &preferred_dev) != 0) {
@@ -715,25 +721,25 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
    };
    is_render_and_display_gpu_diff = loader_get_user_preferred_device(
       render_dev, &preferred_dev);
+   if (!is_render_and_display_gpu_diff) {
+      drmFreeDevice(&render_dev);
+      drmFreeDevice(&preferred_dev);
+      return false;
+   }
+
    fd = loader_open_device(preferred_dev->nodes[DRM_NODE_RENDER]);
 
    if (fd < 0) {
       log_(debug ? _LOADER_WARNING : _LOADER_INFO,
            "DRI_PRIME: failed to open '%s'\n",
-           render_dev->nodes[DRM_NODE_RENDER]);
+           preferred_dev->nodes[DRM_NODE_RENDER]);
       drmFreeDevice(&render_dev);
       drmFreeDevice(&preferred_dev);
       return false;
    }
 
    if (original_fd) {
-      if (is_render_and_display_gpu_diff) {
-         *original_fd = *fd_render_gpu;
-         *fd_render_gpu = fd;
-      } else {
-         *original_fd = *fd_render_gpu;
-         close(fd);
-      }
+      *fd_render_gpu = fd;
    } else {
       close(*fd_render_gpu);
       *fd_render_gpu = fd;

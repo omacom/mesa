@@ -779,138 +779,6 @@ test_g17p_fragment_resource_program(void)
    return 0;
 }
 
-
-static int
-test_g17s_minimal_compute_program(void)
-{
-   static const uint8_t expected[] = {
-      0x2c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x3c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0xcc, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0xdc, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0xec, 0xa0, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00,
-      0xfc, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0xaf, 0x04, 0x03, 0x00, 0xa8, 0x0c, 0x00, 0x40,
-      0xcf, 0x18, 0x03, 0x00, 0x88, 0x04, 0x00, 0xc0,
-      0x01, 0x00, 0x00, 0x00, 0x00, 0x80,
-      0xef, 0x1c, 0x03, 0x00, 0xc8, 0x0c, 0x00, 0x40,
-      0x07, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00,
-      0xc7, 0x06, 0x40, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-      0x07, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x1c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x34, 0x81, 0x01, 0x00, 0x20, 0x00, 0xa0, 0x02,
-      0x0c, 0x80, 0x02, 0x00, 0x08, 0x00, 0x00, 0x00,
-      0x27, 0x04, 0x04, 0x1a, 0x21, 0x00, 0xa3, 0x02,
-      0x88, 0x80, 0x00, 0x00,
-      0x1c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0x27, 0x04, 0x04, 0x00, 0x30, 0x00, 0xa4, 0x12,
-      0x2b, 0x00, 0x01, 0x04, 0x3b, 0x00, 0x01, 0x04,
-      0x0b, 0x14, 0x09, 0x44, 0x1b, 0x16, 0x09, 0x04,
-      0x4b, 0x18, 0x09, 0x04, 0x5b, 0x1c, 0x09, 0x04,
-      0x6b, 0x1e, 0x09, 0x04, 0x7b, 0x20, 0x09, 0x04,
-      0x0e, 0x00, 0x00, 0x00,
-   };
-   CHECK(sizeof(expected) == AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE);
-
-   uint8_t output[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE + 1];
-   memset(output, 0xa5, sizeof(output));
-   size_t written = 0;
-   CHECK(agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), output,
-      sizeof(output), &written));
-   CHECK(written == sizeof(expected));
-   CHECK(memcmp(output, expected, sizeof(expected)) == 0);
-   CHECK(output[sizeof(expected)] == 0xa5);
-
-   const struct agx_ioto_g17s_minimal_compute_resources resources = {
-      .gather_buffer_va = UINT64_C(0x100000e1ba0),
-      .user_compute_argument_gpu_va_1 = UINT64_C(0x10000030100),
-      .absolute_uniform_data_va =
-         AGX_IOTO_G17S_MINIMAL_COMPUTE_WITNESS_ABSOLUTE_VA,
-   };
-   static const uint8_t expected_live_resources[48] = {
-      0x2c, 0xa0, 0x02, 0x00, 0x0e, 0x0c, 0x70, 0x00,
-      0x3c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0xcc, 0x80, 0x02, 0x00, 0x04, 0x00, 0x1c, 0x00,
-      0xdc, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0xec, 0xa0, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00,
-      0xfc, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-   };
-   uint8_t live[sizeof(output)];
-   memset(live, 0x3c, sizeof(live));
-   size_t live_written = SIZE_MAX;
-   CHECK(agx_ioto_g17s_minimal_compute_program_compose_resources(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), &resources, live,
-      sizeof(live), &live_written));
-   CHECK(live_written == sizeof(expected));
-   CHECK(memcmp(live, expected_live_resources,
-                sizeof(expected_live_resources)) == 0);
-   CHECK(memcmp(live + sizeof(expected_live_resources),
-                expected + sizeof(expected_live_resources),
-                sizeof(expected) - sizeof(expected_live_resources)) == 0);
-   CHECK(live[live_written] == 0x3c);
-
-   struct agx_ioto_g17s_minimal_compute_resources alternate_resources =
-      resources;
-   alternate_resources.absolute_uniform_data_va = UINT64_C(0x10000018030);
-   CHECK(agx_ioto_g17s_minimal_compute_program_compose_resources(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0),
-      &alternate_resources, live, sizeof(live), &live_written));
-   CHECK(live[32] == 0xec && live[33] == 0xb0);
-   CHECK(memcmp(live, expected_live_resources, 32) == 0);
-   CHECK(memcmp(live + 48, expected + 48, sizeof(expected) - 48) == 0);
-
-   uint8_t live_before[sizeof(live)];
-   memcpy(live_before, live, sizeof(live));
-   struct agx_ioto_g17s_minimal_compute_resources invalid_resources =
-      resources;
-   invalid_resources.absolute_uniform_data_va = 0;
-   live_written = 23;
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose_resources(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), &invalid_resources,
-      live, sizeof(live), &live_written));
-   CHECK(memcmp(live, live_before, sizeof(live)) == 0 && live_written == 23);
-   invalid_resources = resources;
-   invalid_resources.gather_buffer_va = 0;
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose_resources(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), &invalid_resources,
-      live, sizeof(live), &live_written));
-   CHECK(memcmp(live, live_before, sizeof(live)) == 0 && live_written == 23);
-   invalid_resources = resources;
-   invalid_resources.user_compute_argument_gpu_va_1 = 0;
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose_resources(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), &invalid_resources,
-      live, sizeof(live), &live_written));
-   CHECK(memcmp(live, live_before, sizeof(live)) == 0 && live_written == 23);
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose_resources(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), NULL, live,
-      sizeof(live), &live_written));
-   CHECK(memcmp(live, live_before, sizeof(live)) == 0 && live_written == 23);
-
-   uint8_t before[sizeof(output)];
-   memcpy(before, output, sizeof(output));
-   written = 29;
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0x100000041), UINT64_C(0x100000006c0), output,
-      sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 29);
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c1), output,
-      sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 29);
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), output,
-      sizeof(expected) - 1, &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 29);
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), NULL,
-      sizeof(output), &written));
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0x100000040), UINT64_C(0x100000006c0), output,
-      sizeof(output), NULL));
-   return 0;
-}
-
 static int
 test_g17g_graphics_no_resource_programs(void)
 {
@@ -1207,9 +1075,6 @@ test_g17p_aliasing_va_bounds_and_copy_offsets(void)
    CHECK(agx_ioto_g17p_resource_program_compose_trusted(
       UINT64_C(0xffffffffff40), pre_copy, sizeof(pre_copy), copies,
       sizeof(copies), &tail, out, sizeof(out), &written));
-   CHECK(agx_ioto_g17s_minimal_compute_program_compose(
-      UINT64_C(0xffffffffff00), UINT64_C(0x100000006c0), out, sizeof(out),
-      &written));
 
    memset(out, 0x5a, sizeof(out));
    memcpy(before, out, sizeof(out));
@@ -1223,9 +1088,6 @@ test_g17p_aliasing_va_bounds_and_copy_offsets(void)
    CHECK(!agx_ioto_g17p_resource_program_compose_trusted(
       g17p_wrap_va, pre_copy, sizeof(pre_copy), copies, sizeof(copies), &tail,
       out, sizeof(out), &written));
-   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
-   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
-      g17p_wrap_va, UINT64_C(0x100000006c0), out, sizeof(out), &written));
    CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
 
    const struct agx_ioto_state_tail g17g_tail =
@@ -1299,7 +1161,6 @@ main(void)
    CHECK(test_g17p_fragment_no_resource_program() == 0);
    CHECK(test_g17p_resource_program() == 0);
    CHECK(test_g17p_fragment_resource_program() == 0);
-   CHECK(test_g17s_minimal_compute_program() == 0);
    CHECK(test_g17g_graphics_no_resource_programs() == 0);
    CHECK(test_m5_profile_loader_table_base() == 0);
    printf("agx_ioto_program_core: %llu checks passed\n",

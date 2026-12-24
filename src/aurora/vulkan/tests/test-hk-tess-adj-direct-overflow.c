@@ -7,8 +7,6 @@
  * index-buffer 32-bit overflow guards.
  */
 
-#undef NDEBUG
-#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

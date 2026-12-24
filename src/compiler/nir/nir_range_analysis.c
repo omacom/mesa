@@ -1488,7 +1488,11 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
 {
    call_once(&fp_class_tables_once, init_fp_class_tables);
 
-   if (unlikely(!fp_state->bitset)) {
+   if (unlikely(fp_state->impl->ssa_alloc > fp_state->size)) {
+      free(fp_state->bitset);
+      free(fp_state->arr);
+      fp_state->max = -1;
+
       /* Over-allocate, so that we can keep using the allocated table memory
        * even when new SSA values are added. */
       fp_state->size = fp_state->impl->ssa_alloc + fp_state->impl->ssa_alloc / 4u;
@@ -1578,20 +1582,56 @@ nir_create_fp_analysis_state(nir_function_impl *impl)
 void
 nir_invalidate_fp_analysis_state(nir_fp_analysis_state *state)
 {
-   if (!state->bitset)
+   if (state->max >= 0)
+      memset(state->bitset, 0, BITSET_BYTES(state->max + 1));
+   state->max = -1;
+}
+
+/* Call before rewriting def's uses. Algebraic visits instructions in reverse
+ * order, so clearing the whole cache after each replacement can re-analyze
+ * the same long chain of operands quadratically.
+ *
+ * process_fp_query only follows ALU sources and caches every queried def.
+ * A missing cache entry therefore cuts off the walk, with one exception:
+ * fdot compares both sources (including a possible fneg) for equality or
+ * negation, but only queries the first source's class. Visit direct users
+ * even if def is uncached and follow uncached fneg instructions too.
+ */
+void
+nir_invalidate_fp_analysis_uses(nir_fp_analysis_state *state, nir_def *def)
+{
+   if (state->max < 0)
       return;
 
-   if (state->impl->ssa_alloc > state->size) {
-      state->size = state->impl->ssa_alloc + state->impl->ssa_alloc / 4u;
+   /* Bound the cost even for high fan-out and reconverging use chains. */
+   nir_def *stack[64];
+   unsigned count = 0, budget = ARRAY_SIZE(stack);
+   stack[count++] = def;
+   while (count) {
+      nir_def *current = stack[--count];
+      nir_foreach_use(use, current) {
+         if (budget == 0) {
+            nir_invalidate_fp_analysis_state(state);
+            return;
+         }
 
-      free(state->arr);
-      free(state->bitset);
-      state->arr = malloc(state->size * sizeof(uint16_t));
-      state->bitset = calloc(BITSET_BYTES(state->size), 1);
-   } else if (state->max >= 0) {
-      memset(state->bitset, 0, BITSET_BYTES(state->max + 1));
+         budget--;
+
+         nir_instr *instr = nir_src_use_instr(use);
+         if (instr->type != nir_instr_type_alu)
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         unsigned index = alu->def.index;
+         if (index < state->size && BITSET_TEST(state->bitset, index)) {
+            BITSET_CLEAR(state->bitset, index);
+         } else if (alu->op != nir_op_fneg) {
+            continue;
+         }
+
+         stack[count++] = &alu->def;
+      }
    }
-   state->max = -1;
 }
 
 void

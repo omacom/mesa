@@ -392,10 +392,6 @@ main(void)
     * without setting cmd->uses_heap, while larger buffers, point lists,
     * simultaneous-use CBs, and exhausted CB budgets fall back to the heap. */
    {
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
-      assert(hk_robust_idx_unshatter_enabled());
-
       static const enum agx_chip inline_chips[] = {
          AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C,
          AGX_CHIP_G18G,
@@ -472,48 +468,15 @@ main(void)
       assert(!hk_robust_index_inline_eligible(
          &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
 
-      /* HK_ROBUST_IDX_UNSHATTER=0 retains agx_chip_agx3_path() admission and
-       * restores only the original 4 KiB / 64 KiB inline scratch budgets. */
-      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-      hk_robust_idx_unshatter_reset_cache();
-      assert(!hk_robust_idx_unshatter_enabled());
-
-      struct agx_draw over_4k = agx_draw_indexed_indirect(
-         UINT64_C(0x200000000), UINT64_C(0x100000000), 4098,
-         AGX_INDEX_SIZE_U16, false);
-      for (unsigned c = 0; c < ARRAY_SIZE(inline_chips); ++c) {
-         init_cmd(&dev, &cmd, inline_chips[c], true);
-         uint32_t alloc_B = 0;
-         assert(hk_robust_index_inline_eligible(
-            &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
-         assert(!hk_robust_index_inline_eligible(
-            &cmd, &over_4k, AGX_PRIMITIVE_TRIANGLES, NULL));
-
-         cmd.robust_index_inline_used_B = (64u * 1024u) - alloc_B;
-         assert(hk_robust_index_inline_eligible(
-            &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
-         cmd.robust_index_inline_used_B = (64u * 1024u) - alloc_B + 1;
-         assert(!hk_robust_index_inline_eligible(
-            &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
-      }
-
       init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
       assert(!hk_robust_index_inline_eligible(
          &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
-
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
-      assert(hk_robust_idx_unshatter_enabled());
    }
 
-   /* Verify HK_ROBUST_IDX_BATCH toggle and hk_cdm_end_stream_flush() behavior
-    * for pure robust-index pre_gfx streams (no alias site recorded; pending
-    * overlapping-launch weak barrier upgraded to strong at stream close). */
+   /* Verify hk_cdm_end_stream_flush() behavior for pure robust-index pre_gfx
+    * streams (no alias site recorded; pending overlapping-launch weak barrier
+    * upgraded to strong at stream close). */
    {
-      unsetenv("HK_ROBUST_IDX_BATCH");
-      hk_robust_idx_batch_reset_cache();
-      assert(hk_robust_idx_batch_enabled());
-
       struct hk_device dev;
       struct hk_cmd_buffer cmd;
       init_cmd(&dev, &cmd, AGX_CHIP_G17P, true);
@@ -540,13 +503,6 @@ main(void)
       assert(cs.weak_barrier_end == NULL);
       assert(cs.alias_sites == 0);
       assert(cs.memory_flush_end == NULL);
-
-      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
-      hk_robust_idx_batch_reset_cache();
-      assert(!hk_robust_idx_batch_enabled());
-      unsetenv("HK_ROBUST_IDX_BATCH");
-      hk_robust_idx_batch_reset_cache();
-      assert(hk_robust_idx_batch_enabled());
    }
 
    /* Sub-element range truncation, dedicated odd-U16 zero-tail bounds,

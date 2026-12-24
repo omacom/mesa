@@ -678,6 +678,46 @@ wsi_drm_supported_modifiers_match(const struct wsi_image_info *info,
    return supported_count == current_num_modifiers;
 }
 
+/* An Xwayland window can advertise scanout modifiers which the server
+ * cannot import as DRI3 pixmaps. Keep the window order among modifiers
+ * usable by both the screen and the device. With no overlap, prefer
+ * LINEAR for scanout, then any usable screen layout. If the screen has
+ * no usable layout at all, retain the original window selection.
+ */
+static uint32_t
+xwayland_filter_modifiers(const struct wsi_drm_image_params *params,
+                          const struct wsi_image_info *info,
+                          uint64_t *window, uint32_t count)
+{
+   const uint64_t *screen = params->modifiers[1];
+   const uint32_t screen_count = params->num_modifiers[1];
+   uint32_t kept = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      for (uint32_t j = 0; j < screen_count; j++) {
+         if (window[i] == screen[j]) {
+            window[kept++] = window[i];
+            break;
+         }
+      }
+   }
+   if (kept)
+      return kept;
+
+   for (uint32_t j = 0; j < screen_count; j++) {
+      if (!get_modifier_props(info, screen[j]))
+         continue;
+
+      if (screen[j] == DRM_FORMAT_MOD_LINEAR) {
+         window[0] = DRM_FORMAT_MOD_LINEAR;
+         return 1;
+      }
+      window[kept++] = screen[j];
+   }
+
+   return kept ? kept : count;
+}
+
 static VkResult
 wsi_create_native_image_mem(const struct wsi_swapchain *chain,
                             const struct wsi_image_info *info,
@@ -815,6 +855,13 @@ wsi_configure_native_image(const struct wsi_swapchain *chain,
                image_modifiers[image_modifier_count++] = selected_modifiers[i];
          }
       }
+
+      /* image_modifiers has room for the larger of the two lists. */
+      if (params->xwayland && params->num_modifier_lists == 2 &&
+          selected_modifiers == params->modifiers[0])
+         image_modifier_count = xwayland_filter_modifiers(params, info,
+                                                           image_modifiers,
+                                                           image_modifier_count);
 
       if (image_modifier_count > 0) {
          info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;

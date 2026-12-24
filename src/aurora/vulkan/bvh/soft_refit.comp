@@ -1,0 +1,272 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * In-place bottom-up refit for Borealis software-traversal acceleration
+ * structures (hk_bvh.h).
+ *
+ * When HK_SOFT_REFIT_TRI is defined, each invocation reads one triangle
+ * directly from the application's vertex/index/transform buffers, updates its
+ * hk_bvh_triangle_node in place, and walks up the stored parent table with a
+ * device-scoped atomic arrival counter to update ancestor hk_bvh_box_node
+ * bounds all the way to hk_bvh_header.bounds.
+ *
+ * Without HK_SOFT_REFIT_TRI, each invocation consumes one refreshed IR leaf
+ * produced by vk_cmd_build_as_leaves() (covering AABB geometries and indirect
+ * triangle updates) and executes the same bottom-up propagation.
+ */
+
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+
+#include "hk_build_interface.h"
+
+#ifdef HK_SOFT_REFIT_TRI
+#define SpvCapabilitySignedZeroInfNanPreserve 4466
+#define SpvExecutionModeSignedZeroInfNanPreserve 4461
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
+                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
+                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, buffer_reference_align = 4, scalar) coherent buffer hk_soft_u32_ref {
+   uint32_t value[];
+};
+
+#ifdef HK_SOFT_REFIT_TRI
+layout(push_constant) uniform CONSTS {
+   hk_soft_refit_tri_args args;
+};
+#else
+layout(push_constant) uniform CONSTS {
+   hk_soft_refit_ir_args args;
+};
+#endif
+
+vk_aabb
+inflate_box(vk_aabb box)
+{
+   vec3 lo = box.min - max(abs(box.min), vec3(1.0)) * 1.19209290e-7;
+   vec3 hi = box.max + max(abs(box.max), vec3(1.0)) * 1.19209290e-7;
+   box.min = lo;
+   box.max = hi;
+   return box;
+}
+
+vk_aabb
+merge_box(vk_aabb a, bool a_active, vk_aabb b, bool b_active)
+{
+   if (!a_active)
+      return b;
+   if (!b_active)
+      return a;
+   vk_aabb out_box;
+   out_box.min = min(a.min, b.min);
+   out_box.max = max(a.max, b.max);
+   return out_box;
+}
+
+void
+store_box_atomic(VOID_REF box_addr, vk_aabb box)
+{
+   hk_soft_u32_ref words = hk_soft_u32_ref(box_addr);
+   atomicExchange(words.value[0], floatBitsToUint(box.min.x));
+   atomicExchange(words.value[1], floatBitsToUint(box.min.y));
+   atomicExchange(words.value[2], floatBitsToUint(box.min.z));
+   atomicExchange(words.value[3], floatBitsToUint(box.max.x));
+   atomicExchange(words.value[4], floatBitsToUint(box.max.y));
+   atomicExchange(words.value[5], floatBitsToUint(box.max.z));
+}
+
+vk_aabb
+load_box_atomic(VOID_REF box_addr)
+{
+   hk_soft_u32_ref words = hk_soft_u32_ref(box_addr);
+   vk_aabb box;
+   box.min.x = uintBitsToFloat(atomicOr(words.value[0], 0u));
+   box.min.y = uintBitsToFloat(atomicOr(words.value[1], 0u));
+   box.min.z = uintBitsToFloat(atomicOr(words.value[2], 0u));
+   box.max.x = uintBitsToFloat(atomicOr(words.value[3], 0u));
+   box.max.y = uintBitsToFloat(atomicOr(words.value[4], 0u));
+   box.max.z = uintBitsToFloat(atomicOr(words.value[5], 0u));
+   return box;
+}
+
+void
+propagate_up(VOID_REF bvh, REF(uint32_t) counters, uint32_t internal_count,
+             uint32_t parent_table_offset, uint32_t leaf_index,
+             vk_aabb cur_aabb, bool cur_active)
+{
+   VOID_REF parents = OFFSET(bvh, parent_table_offset);
+   uint32_t p = DEREF(INDEX(uint32_t, parents, internal_count + leaf_index));
+   uint32_t max_steps = min(internal_count, 8192u);
+
+   for (uint32_t steps = 0; p != 0xFFFFFFFFu && steps < max_steps; ++steps) {
+      uint32_t parent_idx = p >> 1;
+      if (parent_idx >= internal_count)
+         return;
+      uint32_t child_slot = p & 1u;
+
+      VOID_REF node_addr =
+         OFFSET(bvh, SIZEOF(hk_bvh_header) + parent_idx * SIZEOF(hk_bvh_box_node));
+      REF(hk_bvh_box_node) static_node = REF(hk_bvh_box_node)(node_addr);
+      /* hk_bvh_box_node starts with bounds[2] at offset 0, followed by children[2]. */
+      uint32_t child_box_off = child_slot * SIZEOF(vk_aabb);
+      uint32_t sib_box_off = (1u - child_slot) * SIZEOF(vk_aabb);
+
+      vk_aabb stored_box = cur_active ? inflate_box(cur_aabb) : cur_aabb;
+      /* Write and read sibling bounds through L2-coherent 32-bit atomics so
+       * cross-core propagation stays coherent in the shared L2/SLC without
+       * emitting full-device L1/L2 cache-flush barriers on every tree level. */
+      store_box_atomic(OFFSET(node_addr, child_box_off), stored_box);
+
+      uint32_t sib_ref = DEREF(static_node).children[1u - child_slot];
+
+      if (sib_ref != HK_BVH_INVALID_NODE) {
+         memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
+                       gl_SemanticsRelease);
+         uint32_t arrived =
+            atomicAdd(DEREF(INDEX(uint32_t, counters, parent_idx)), 1u);
+         if (arrived == 0u)
+            return;
+
+         memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
+                       gl_SemanticsAcquire);
+         vk_aabb sib = load_box_atomic(OFFSET(node_addr, sib_box_off));
+         bool sib_active = !isnan(sib.min.x);
+         cur_aabb = merge_box(cur_aabb, cur_active, sib, sib_active);
+         cur_active = cur_active || sib_active;
+      }
+
+      uint32_t next_p = DEREF(INDEX(uint32_t, parents, parent_idx));
+      if (next_p == 0xFFFFFFFFu) {
+         REF(hk_bvh_header) header = REF(hk_bvh_header)(bvh);
+         if (!cur_active) {
+            cur_aabb.min = vec3(0.0);
+            cur_aabb.max = vec3(0.0);
+         }
+         DEREF(header).bounds = cur_aabb;
+         return;
+      }
+      if (next_p == p)
+         return;
+      p = next_p;
+   }
+}
+
+void
+main()
+{
+   uint32_t id = gl_GlobalInvocationID.x;
+   REF(hk_bvh_header) header = REF(hk_bvh_header)(args.output_bvh);
+   uint32_t leaf_nodes_offset = DEREF(header).leaf_nodes_offset;
+   uint32_t parent_table_offset = DEREF(header).parent_table_offset;
+   uint32_t internal_count = DEREF(header).internal_node_count;
+
+   if (parent_table_offset == 0u || internal_count == 0u)
+      return;
+
+#ifdef HK_SOFT_REFIT_TRI
+   if (id >= args.primitive_count)
+      return;
+
+   vk_bvh_geometry_data geom = args.geometry;
+   triangle_vertices vertices =
+      load_vertices(geom.data, load_indices(geom.indices, geom.index_format, id),
+                    geom.vertex_format, geom.stride);
+   if (geom.transform != 0ul) {
+      mat4 transform = mat4(1.0);
+      for (uint32_t col = 0; col < 4; col++)
+         for (uint32_t row = 0; row < 3; row++)
+            transform[col][row] = DEREF(INDEX(float, geom.transform, col + row * 4));
+      for (uint32_t i = 0; i < 3; i++)
+         vertices.vertex[i] = transform * vertices.vertex[i];
+   }
+
+   bool is_active = !(any(isnan(vertices.vertex[0])) ||
+                      any(isnan(vertices.vertex[1])) ||
+                      any(isnan(vertices.vertex[2])));
+
+   vec3 v0 = is_active ? vertices.vertex[0].xyz : vec3(0.0);
+   vec3 v1 = is_active ? vertices.vertex[1].xyz : vec3(0.0);
+   vec3 v2 = is_active ? vertices.vertex[2].xyz : vec3(0.0);
+
+   uint32_t leaf_index = geom.first_id + id;
+   REF(hk_bvh_triangle_node) dst = REF(hk_bvh_triangle_node)(
+      OFFSET(args.output_bvh,
+             leaf_nodes_offset + leaf_index * SIZEOF(hk_bvh_triangle_node)));
+   DEREF(dst).coords[0][0] = v0.x;
+   DEREF(dst).coords[0][1] = v0.y;
+   DEREF(dst).coords[0][2] = v0.z;
+   DEREF(dst).coords[1][0] = v1.x;
+   DEREF(dst).coords[1][1] = v1.y;
+   DEREF(dst).coords[1][2] = v1.z;
+   DEREF(dst).coords[2][0] = v2.x;
+   DEREF(dst).coords[2][1] = v2.y;
+   DEREF(dst).coords[2][2] = v2.z;
+   DEREF(dst).padding = 0u;
+   DEREF(dst).primitive_id = id;
+   DEREF(dst).geometry_id_and_flags = geom.geometry_id;
+
+   vk_aabb box;
+   if (is_active) {
+      box.min = min(min(v0, v1), v2);
+      box.max = max(max(v0, v1), v2);
+   } else {
+      box.min = vec3(0.0 / 0.0);
+      box.max = vec3(0.0 / 0.0);
+   }
+
+   propagate_up(args.output_bvh, args.counters, internal_count,
+                parent_table_offset, leaf_index, box, is_active);
+#else
+   uint32_t leaf_count = min(DEREF(args.header).active_leaf_count,
+                             args.leaf_node_bound);
+   if (id >= leaf_count)
+      return;
+
+   vk_aabb box;
+   bool is_active = true;
+
+   if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(
+         OFFSET(args.intermediate_bvh, id * SIZEOF(vk_ir_triangle_node)));
+      REF(hk_bvh_triangle_node) dst = REF(hk_bvh_triangle_node)(
+         OFFSET(args.output_bvh,
+                leaf_nodes_offset + id * SIZEOF(hk_bvh_triangle_node)));
+      for (uint32_t i = 0; i < 3; i++)
+         for (uint32_t j = 0; j < 3; j++)
+            DEREF(dst).coords[i][j] = DEREF(src).coords[i][j];
+      DEREF(dst).padding = 0u;
+      DEREF(dst).primitive_id = DEREF(src).triangle_id;
+      DEREF(dst).geometry_id_and_flags = DEREF(src).geometry_id_and_flags;
+      box = DEREF(src).base.aabb;
+      is_active = !isnan(box.min.x);
+   } else {
+      REF(vk_ir_aabb_node) src = REF(vk_ir_aabb_node)(
+         OFFSET(args.intermediate_bvh, id * SIZEOF(vk_ir_aabb_node)));
+      REF(hk_bvh_aabb_node) dst = REF(hk_bvh_aabb_node)(
+         OFFSET(args.output_bvh,
+                leaf_nodes_offset + id * SIZEOF(hk_bvh_aabb_node)));
+      box = DEREF(src).base.aabb;
+      DEREF(dst).bounds = box;
+      DEREF(dst).primitive_id = DEREF(src).primitive_id;
+      DEREF(dst).geometry_id_and_flags = DEREF(src).geometry_id_and_flags;
+      is_active = !isnan(box.min.x);
+   }
+
+   propagate_up(args.output_bvh, args.counters, internal_count,
+                parent_table_offset, id, box, is_active);
+#endif
+}

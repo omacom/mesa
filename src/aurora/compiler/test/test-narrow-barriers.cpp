@@ -383,3 +383,38 @@ TEST(NarrowBarriers, Subgroup0VectorComparisonKeepsScope)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NarrowBarriers, Wave7FastOutsSkipUnneededMetadata)
+{
+   nir_builder b = compute_shader("wave7-fastout", 64);
+   b.shader->info.internal = false;
+   b.shader->info.shared_size = 256;
+   nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *addr = nir_u2u16(&b, nir_ishl_imm(&b, t, 2));
+   store_shared_word(&b, t, addr);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_narrow_subgroup0_barriers(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata & nir_metadata_divergence, 0u);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata &
+                (nir_metadata_dominance | nir_metadata_block_index),
+             0u);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_lower_address(b.shader, true, true, true));
+   EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_fold_agx_byte_offsets(b.shader, true, true));
+   EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_lower_subgroups(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+
+   nir_validate_shader(b.shader, "wave7-fastout");
+   ralloc_free(b.shader);
+}

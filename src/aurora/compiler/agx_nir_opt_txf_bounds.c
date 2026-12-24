@@ -50,6 +50,14 @@
 #define AGX_TXF_BBOX_MAX_SCAN_GAP     64u
 #define AGX_TXF_BBOX_MAX_CLUSTERS     16u
 #define AGX_TXF_BBOX_DECOMPOSE_DEPTH  8u
+#define AGX_TXF_BBOX_MAX_BASE_TERMS   4u
+
+struct txf_axis_base {
+   nir_scalar terms[AGX_TXF_BBOX_MAX_BASE_TERMS];
+   uint8_t shift[AGX_TXF_BBOX_MAX_BASE_TERMS];
+   bool neg[AGX_TXF_BBOX_MAX_BASE_TERMS];
+   unsigned num_terms;
+};
 
 struct txf_key {
    enum glsl_sampler_dim sampler_dim;
@@ -60,7 +68,7 @@ struct txf_key {
    nir_src handle_src;
    nir_scalar lod;
    nir_scalar layer;
-   nir_scalar base[3];
+   struct txf_axis_base base[3];
 };
 
 static bool
@@ -142,19 +150,19 @@ txf_source_equal(nir_src a, nir_src b)
    return txf_value_equal(ai->src[0], bi->src[0]);
 }
 
-/* Decompose a 32-bit coordinate scalar into (base, delta) such that
- * value == (uint32_t)(base + delta) in 32-bit modular arithmetic.
- * A constant coordinate yields base.def == NULL with delta = (int32_t)const.
+/* Peel constant additive offsets and provably disjoint-bit ior offsets from a
+ * 32-bit scalar such that value == (uint32_t)(*base_out + *delta_out) in
+ * 32-bit modular arithmetic. A constant yields base_out->def == NULL.
  */
 static void
-decompose_coord_scalar(nir_scalar s, nir_scalar *base_out, int64_t *delta_out)
+peel_const_offset(nir_scalar s, nir_scalar *base_out, int64_t *delta_out)
 {
    s = nir_scalar_chase_movs(s);
    int64_t delta = 0;
 
    for (unsigned step = 0; step < AGX_TXF_BBOX_DECOMPOSE_DEPTH; ++step) {
       if (nir_scalar_is_const(s)) {
-         delta += (int32_t)nir_scalar_as_int(s);
+         delta += (int64_t)(int32_t)nir_scalar_as_int(s);
          *base_out = (nir_scalar){NULL, 0};
          *delta_out = delta;
          return;
@@ -168,12 +176,12 @@ decompose_coord_scalar(nir_scalar s, nir_scalar *base_out, int64_t *delta_out)
          nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
          nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
          if (nir_scalar_is_const(s1)) {
-            delta += (int32_t)nir_scalar_as_int(s1);
+            delta += (int64_t)(int32_t)nir_scalar_as_int(s1);
             s = s0;
             continue;
          }
          if (nir_scalar_is_const(s0)) {
-            delta += (int32_t)nir_scalar_as_int(s0);
+            delta += (int64_t)(int32_t)nir_scalar_as_int(s0);
             s = s1;
             continue;
          }
@@ -182,7 +190,7 @@ decompose_coord_scalar(nir_scalar s, nir_scalar *base_out, int64_t *delta_out)
          nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
          nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
          if (nir_scalar_is_const(s1)) {
-            delta -= (int32_t)nir_scalar_as_int(s1);
+            delta -= (int64_t)(int32_t)nir_scalar_as_int(s1);
             s = s0;
             continue;
          }
@@ -205,7 +213,7 @@ decompose_coord_scalar(nir_scalar s, nir_scalar *base_out, int64_t *delta_out)
          }
 
          uint32_t k = (uint32_t)nir_scalar_as_uint(cs);
-         if (k > AGX_TXF_BBOX_MAX_SPAN || !nir_scalar_is_alu(other))
+         if (k > (uint32_t)INT32_MAX || !nir_scalar_is_alu(other))
             break;
 
          bool disjoint = false;
@@ -244,14 +252,184 @@ decompose_coord_scalar(nir_scalar s, nir_scalar *base_out, int64_t *delta_out)
    *delta_out = delta;
 }
 
+static void
+txf_axis_base_add_term(struct txf_axis_base *base, nir_scalar val,
+                       uint8_t shift, bool neg)
+{
+   for (unsigned i = 0; i < base->num_terms; ++i) {
+      if (base->shift[i] == shift && base->neg[i] != neg &&
+          txf_scalar_equal(base->terms[i], val)) {
+         /* Opposite-sign identical terms cancel in 32-bit modular arithmetic. */
+         base->num_terms--;
+         base->terms[i] = base->terms[base->num_terms];
+         base->shift[i] = base->shift[base->num_terms];
+         base->neg[i] = base->neg[base->num_terms];
+         return;
+      }
+   }
+
+   assert(base->num_terms < AGX_TXF_BBOX_MAX_BASE_TERMS);
+   unsigned idx = base->num_terms++;
+   base->terms[idx] = val;
+   base->shift[idx] = shift;
+   base->neg[idx] = neg;
+}
+
+struct txf_work_item {
+   nir_scalar val;
+   uint8_t shift;
+   bool neg;
+};
+
+/* Decompose a 32-bit coordinate scalar into a canonicalized multi-term linear
+ * base (sum of +/-(term_i << shift_i)) and constant offset such that
+ * value == (uint32_t)(base + delta) in 32-bit modular arithmetic.
+ * A constant coordinate yields base_out->num_terms == 0.
+ */
+static void
+decompose_coord_scalar(nir_scalar s, struct txf_axis_base *base_out,
+                       int64_t *delta_out)
+{
+   memset(base_out, 0, sizeof(*base_out));
+
+   struct txf_work_item queue[1 + 2 * AGX_TXF_BBOX_DECOMPOSE_DEPTH];
+   unsigned head = 0, tail = 0;
+   unsigned splits = 0;
+   int64_t delta = 0;
+
+   queue[tail++] = (struct txf_work_item){
+      .val = s,
+      .shift = 0,
+      .neg = false,
+   };
+
+   while (head < tail) {
+      struct txf_work_item item = queue[head++];
+      nir_scalar cur;
+      int64_t local_delta = 0;
+      peel_const_offset(item.val, &cur, &local_delta);
+
+      if (local_delta != 0) {
+         int64_t scaled =
+            (int64_t)(int32_t)((uint32_t)local_delta << item.shift);
+         if (item.neg)
+            delta -= scaled;
+         else
+            delta += scaled;
+      }
+
+      if (cur.def == NULL)
+         continue;
+
+      unsigned pending = tail - head;
+      bool can_unary = splits < AGX_TXF_BBOX_DECOMPOSE_DEPTH;
+      bool can_binary =
+         can_unary &&
+         (base_out->num_terms + pending + 2 <= AGX_TXF_BBOX_MAX_BASE_TERMS);
+
+      if (nir_scalar_is_alu(cur)) {
+         nir_op op = nir_scalar_alu_op(cur);
+         if (op == nir_op_iadd && can_binary) {
+            queue[tail++] = (struct txf_work_item){
+               .val = nir_scalar_chase_alu_src(cur, 0),
+               .shift = item.shift,
+               .neg = item.neg,
+            };
+            queue[tail++] = (struct txf_work_item){
+               .val = nir_scalar_chase_alu_src(cur, 1),
+               .shift = item.shift,
+               .neg = item.neg,
+            };
+            splits++;
+            continue;
+         } else if (op == nir_op_isub && can_binary) {
+            queue[tail++] = (struct txf_work_item){
+               .val = nir_scalar_chase_alu_src(cur, 0),
+               .shift = item.shift,
+               .neg = item.neg,
+            };
+            queue[tail++] = (struct txf_work_item){
+               .val = nir_scalar_chase_alu_src(cur, 1),
+               .shift = item.shift,
+               .neg = !item.neg,
+            };
+            splits++;
+            continue;
+         } else if (op == nir_op_ineg && can_unary) {
+            queue[tail++] = (struct txf_work_item){
+               .val = nir_scalar_chase_alu_src(cur, 0),
+               .shift = item.shift,
+               .neg = !item.neg,
+            };
+            splits++;
+            continue;
+         } else if (op == nir_op_ishl && can_unary) {
+            nir_scalar sh =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(cur, 1));
+            if (nir_scalar_is_const(sh)) {
+               unsigned sh_amt = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+               if (item.shift + sh_amt >= 32u) {
+                  /* Shifting left by >= 32 total bits yields constant 0. */
+                  continue;
+               }
+               queue[tail++] = (struct txf_work_item){
+                  .val = nir_scalar_chase_alu_src(cur, 0),
+                  .shift = (uint8_t)(item.shift + sh_amt),
+                  .neg = item.neg,
+               };
+               splits++;
+               continue;
+            }
+         }
+      }
+
+      txf_axis_base_add_term(base_out, cur, item.shift, item.neg);
+   }
+
+   *delta_out = (int64_t)(int32_t)(uint32_t)delta;
+}
+
+static bool
+txf_axis_base_equal(const struct txf_axis_base *a,
+                    const struct txf_axis_base *b)
+{
+   if (a->num_terms != b->num_terms)
+      return false;
+
+   uint8_t used = 0;
+   for (unsigned i = 0; i < a->num_terms; ++i) {
+      bool found = false;
+      for (unsigned j = 0; j < b->num_terms; ++j) {
+         if (used & (1u << j))
+            continue;
+         if (a->shift[i] == b->shift[j] && a->neg[i] == b->neg[j] &&
+             txf_scalar_equal(a->terms[i], b->terms[j])) {
+            used |= (1u << j);
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+txf_is_basic_candidate(const nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_txf &&
+          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+           tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
+          !tex->is_sparse && !tex->is_shadow &&
+          !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP);
+}
+
 static bool
 txf_parse(const nir_tex_instr *tex, struct txf_key *key, int64_t deltas[3])
 {
-   if (tex->op != nir_texop_txf ||
-       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
-       tex->is_sparse || tex->is_shadow ||
-       (tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP))
+   if (!txf_is_basic_candidate(tex))
       return false;
 
    int coord_idx = -1;
@@ -289,21 +467,6 @@ txf_parse(const nir_tex_instr *tex, struct txf_key *key, int64_t deltas[3])
 
    const bool nonzero_lod = txf_has_nonzero_lod(tex);
 
-   /* Skip fetches where every coordinate component is constant zero and
-    * lod == 0: lower_regular_texture() already handles them with zero checks.
-    */
-   if (!nonzero_lod) {
-      bool all_zero = true;
-      for (unsigned c = 0; c < tex->coord_components; ++c) {
-         if (!nir_scalar_is_zero(nir_scalar_resolved(coord, c))) {
-            all_zero = false;
-            break;
-         }
-      }
-      if (all_zero)
-         return false;
-   }
-
    memset(key, 0, sizeof(*key));
    key->sampler_dim = tex->sampler_dim;
    key->spatial_dims = spatial_dims;
@@ -319,6 +482,22 @@ txf_parse(const nir_tex_instr *tex, struct txf_key *key, int64_t deltas[3])
    for (unsigned c = 0; c < spatial_dims; ++c) {
       decompose_coord_scalar(nir_get_scalar(coord, c), &key->base[c],
                              &deltas[c]);
+   }
+
+   /* Skip fetches where every coordinate component is provably zero and
+    * lod == 0: lower_regular_texture() already handles them with zero checks,
+    * and skipping here guarantees a non-empty interior predicate.
+    */
+   if (!nonzero_lod && (!tex->is_array || nir_scalar_is_zero(key->layer))) {
+      bool all_zero = true;
+      for (unsigned c = 0; c < spatial_dims; ++c) {
+         if (key->base[c].num_terms != 0 || deltas[c] != 0) {
+            all_zero = false;
+            break;
+         }
+      }
+      if (all_zero)
+         return false;
    }
 
    return true;
@@ -342,7 +521,7 @@ txf_keys_match(const struct txf_key *a, const struct txf_key *b)
       return false;
 
    for (unsigned c = 0; c < a->spatial_dims; ++c) {
-      if (!txf_scalar_equal(a->base[c], b->base[c]))
+      if (!txf_axis_base_equal(&a->base[c], &b->base[c]))
          return false;
    }
 
@@ -487,14 +666,17 @@ try_version_cluster(nir_shader *shader, nir_tex_instr *first,
                     struct set *removed)
 {
    struct txf_key key;
+   int64_t first_delta[3] = {0, 0, 0};
    int64_t min_delta[3] = {0, 0, 0};
    int64_t max_delta[3] = {0, 0, 0};
 
-   if (!txf_parse(first, &key, min_delta))
+   if (!txf_parse(first, &key, first_delta))
       return false;
 
-   for (unsigned c = 0; c < key.spatial_dims; ++c)
-      max_delta[c] = min_delta[c];
+   for (unsigned c = 0; c < key.spatial_dims; ++c) {
+      min_delta[c] = first_delta[c];
+      max_delta[c] = first_delta[c];
+   }
 
    nir_tex_instr *cluster[AGX_TXF_BBOX_MAX_TAPS];
    unsigned count = 0;
@@ -502,9 +684,8 @@ try_version_cluster(nir_shader *shader, nir_tex_instr *first,
    unsigned live_scalars = txf_live_scalars(first);
    nir_instr *last = &first->instr;
 
-   struct set *seen_since_first = _mesa_pointer_set_create(NULL);
-   struct set *to_hoist = _mesa_pointer_set_create(NULL);
-   _mesa_set_add(seen_since_first, &first->instr);
+   struct set *seen_since_first = NULL;
+   struct set *to_hoist = NULL;
 
    unsigned gap = 0;
    for (nir_instr *instr = nir_instr_next(&first->instr); instr;
@@ -534,22 +715,32 @@ try_version_cluster(nir_shader *shader, nir_tex_instr *first,
             unsigned cand_scalars = txf_live_scalars(cand);
             if (span_ok &&
                 (live_scalars + cand_scalars <= AGX_TXF_BBOX_MAX_LIVE_SCALARS ||
-                 count < AGX_TXF_BBOX_MIN_TAPS) &&
-                collect_hoist_deps(cand, seen_since_first, to_hoist)) {
-               for (unsigned c = 0; c < key.spatial_dims; ++c) {
-                  min_delta[c] = next_min[c];
-                  max_delta[c] = next_max[c];
+                 count < AGX_TXF_BBOX_MIN_TAPS)) {
+               if (!seen_since_first) {
+                  seen_since_first = _mesa_pointer_set_create(NULL);
+                  to_hoist = _mesa_pointer_set_create(NULL);
+                  for (nir_instr *s = &first->instr; s != instr;
+                       s = nir_instr_next(s))
+                     _mesa_set_add(seen_since_first, s);
                }
-               cluster[count++] = cand;
-               live_scalars += cand_scalars;
-               last = instr;
-               gap = 0;
-               added = true;
+
+               if (collect_hoist_deps(cand, seen_since_first, to_hoist)) {
+                  for (unsigned c = 0; c < key.spatial_dims; ++c) {
+                     min_delta[c] = next_min[c];
+                     max_delta[c] = next_max[c];
+                  }
+                  cluster[count++] = cand;
+                  live_scalars += cand_scalars;
+                  last = instr;
+                  gap = 0;
+                  added = true;
+               }
             }
          }
       }
 
-      _mesa_set_add(seen_since_first, instr);
+      if (seen_since_first)
+         _mesa_set_add(seen_since_first, instr);
 
       if (!added) {
          if (++gap > AGX_TXF_BBOX_MAX_SCAN_GAP)
@@ -563,10 +754,14 @@ try_version_cluster(nir_shader *shader, nir_tex_instr *first,
    }
 
    if (count < AGX_TXF_BBOX_MIN_TAPS) {
-      _mesa_set_destroy(seen_since_first, NULL);
-      _mesa_set_destroy(to_hoist, NULL);
+      if (seen_since_first) {
+         _mesa_set_destroy(seen_since_first, NULL);
+         _mesa_set_destroy(to_hoist, NULL);
+      }
       return false;
    }
+
+   assert(seen_since_first && to_hoist);
 
    /* Hoist pure coordinate/handle dependencies of cluster[1..count-1] before
     * `first`, preserving original program order.
@@ -588,12 +783,15 @@ try_version_cluster(nir_shader *shader, nir_tex_instr *first,
 
    /* Build the single interior bounding-box guard before `first`. */
    nir_builder b = nir_builder_at(nir_before_instr(&first->instr));
+   int first_coord_idx = nir_tex_instr_src_index(first, nir_tex_src_coord);
+   assert(first_coord_idx >= 0);
+   nir_def *first_coord = first->src[first_coord_idx].src.ssa;
 
    bool check_axis[3] = {false, false, false};
    bool need_size = false;
    for (unsigned c = 0; c < key.spatial_dims; ++c) {
       const bool const_zero =
-         key.base[c].def == NULL && min_delta[c] == 0 && max_delta[c] == 0;
+         key.base[c].num_terms == 0 && min_delta[c] == 0 && max_delta[c] == 0;
       if (!const_zero) {
          check_axis[c] = true;
          need_size = true;
@@ -613,13 +811,24 @@ try_version_cluster(nir_shader *shader, nir_tex_instr *first,
 
       const uint32_t span = (uint32_t)(max_delta[c] - min_delta[c]);
       nir_def *u_min;
-      if (key.base[c].def == NULL) {
+      if (key.base[c].num_terms == 0) {
          u_min = nir_imm_int(&b, (int32_t)(uint32_t)min_delta[c]);
-      } else {
-         nir_def *bv = nir_channel(&b, key.base[c].def, key.base[c].comp);
+      } else if (min_delta[c] == first_delta[c]) {
+         u_min = nir_channel(&b, first_coord, c);
+      } else if (key.base[c].num_terms == 1 && !key.base[c].neg[0] &&
+                 key.base[c].shift[0] == 0) {
+         nir_def *bv =
+            nir_channel(&b, key.base[c].terms[0].def, key.base[c].terms[0].comp);
          u_min = (min_delta[c] == 0)
                     ? bv
                     : nir_iadd_imm(&b, bv, (int32_t)(uint32_t)min_delta[c]);
+      } else {
+         /* first_coord[c] == base + first_delta[c] (mod 2^32), so adding
+          * (min_delta[c] - first_delta[c]) yields base + min_delta[c] with at
+          * most one iadd and without recomputing multi-term/shifted bases. */
+         nir_def *fc = nir_channel(&b, first_coord, c);
+         u_min = nir_iadd_imm(
+            &b, fc, (int32_t)(uint32_t)(min_delta[c] - first_delta[c]));
       }
 
       nir_def *dim = nir_channel(&b, size, c);
@@ -687,14 +896,35 @@ agx_nir_opt_txf_bounds(nir_shader *shader)
       util_dynarray_init(&candidates, NULL);
 
       nir_foreach_block(block, impl) {
+         nir_tex_instr *seg_head[AGX_TXF_BBOX_MIN_TAPS - 1];
+         unsigned seg_count = 0;
+
          nir_foreach_instr(instr, block) {
+            if (instr_stops_scan(instr)) {
+               seg_count = 0;
+               continue;
+            }
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!txf_is_basic_candidate(tex))
+               continue;
+
             struct txf_key dummy_key;
             int64_t dummy_deltas[3];
-            if (txf_parse(tex, &dummy_key, dummy_deltas))
+            if (!txf_parse(tex, &dummy_key, dummy_deltas))
+               continue;
+
+            if (seg_count < AGX_TXF_BBOX_MIN_TAPS - 1) {
+               seg_head[seg_count++] = tex;
+            } else {
+               if (seg_count == AGX_TXF_BBOX_MIN_TAPS - 1) {
+                  for (unsigned i = 0; i < AGX_TXF_BBOX_MIN_TAPS - 1; ++i)
+                     util_dynarray_append(&candidates, seg_head[i]);
+               }
                util_dynarray_append(&candidates, tex);
+               seg_count++;
+            }
          }
       }
 

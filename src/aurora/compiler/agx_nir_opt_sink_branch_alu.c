@@ -143,6 +143,13 @@ compare_order(const void *a, const void *b)
 }
 
 static bool
+dest_covered(const struct cone *c, nir_block *to)
+{
+   return nir_block_dominates(c->to[0], to) ||
+          (c->to[1] && nir_block_dominates(c->to[1], to));
+}
+
+static bool
 can_absorb(const struct cone *c, nir_def *start)
 {
    nir_alu_instr *seed = nir_def_as_alu_or_null(start);
@@ -173,7 +180,7 @@ can_absorb(const struct cone *c, nir_def *start)
             }
          } else {
             nir_block *to = destination(c->from, use);
-            if (!to || (to != c->to[0] && to != c->to[1]))
+            if (!to || !dest_covered(c, to))
                return false;
          }
       }
@@ -184,13 +191,21 @@ can_absorb(const struct cone *c, nir_def *start)
 static bool
 add_extra(struct cone *c, nir_def *def)
 {
-   /* Allow a dominating ALU value with an external use to stay in place as an
-    * input when its total size does not exceed the sunk root (zero net live
+   /* Allow a dominating non-cross-lane value to stay in place as an input
+    * when its total size does not exceed the sunk root (zero net live
     * pressure increase across intervening blocks).
     */
-   if (nir_def_instr(def)->type != nir_instr_type_alu ||
-       !nir_block_dominates(nir_def_block(def), c->from))
+   nir_instr *instr = nir_def_instr(def);
+   if (!nir_block_dominates(instr->block, c->from))
       return false;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_semantic(
+             intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP) ||
+          intr->intrinsic == nir_intrinsic_quad_ballot_agx)
+         return false;
+   }
 
    for (unsigned i = 0; i < c->extra_count; i++) {
       if (c->extra[i] == def)
@@ -207,23 +222,70 @@ add_extra(struct cone *c, nir_def *def)
 }
 
 static bool
-collect(struct cone *c, nir_def *root)
+pick_destinations(struct cone *c, nir_def *root)
 {
-   c->root_halves = halves(root);
+   nir_block *all_lca = NULL;
    nir_foreach_use_including_if(use, root) {
       nir_block *to = destination(c->from, use);
       if (!to)
          return false;
-      if (!c->to[0] || c->to[0] == to)
-         c->to[0] = to;
-      else if (!c->to[1] || c->to[1] == to)
-         c->to[1] = to;
-      else
+      all_lca = nir_dominance_lca(all_lca, to);
+   }
+
+   if (!all_lca)
+      return false;
+
+   /* If all uses share a common dominator strictly below c->from, sink once
+    * to that dominator with zero code duplication. */
+   if (all_lca != c->from) {
+      if (!nir_block_dominates(c->from, all_lca) || is_empty_else_arm(all_lca))
+         return false;
+      c->to[0] = all_lca;
+      return true;
+   }
+
+   /* Uses diverge immediately after c->from: partition them into two mutually
+    * exclusive subtrees, taking each side's dominator LCA so arms containing
+    * nested control flow still split cleanly. */
+   nir_block *sides[2] = {NULL, NULL};
+   nir_foreach_use_including_if(use, root) {
+      nir_block *to = destination(c->from, use);
+      if (!to)
+         return false;
+
+      bool placed = false;
+      for (unsigned s = 0; s < 2; s++) {
+         if (!sides[s]) {
+            sides[s] = to;
+            placed = true;
+            break;
+         }
+         nir_block *merged = nir_dominance_lca(sides[s], to);
+         if (merged && merged != c->from &&
+             nir_block_dominates(c->from, merged)) {
+            sides[s] = merged;
+            placed = true;
+            break;
+         }
+      }
+      if (!placed)
          return false;
    }
 
-   if (!c->to[0] || (c->to[1] && !exclusive(c->to[0], c->to[1])) ||
-       !add_op(c, root))
+   if (!sides[0] || !sides[1] || !exclusive(sides[0], sides[1]) ||
+       is_empty_else_arm(sides[0]) || is_empty_else_arm(sides[1]))
+      return false;
+
+   c->to[0] = sides[0];
+   c->to[1] = sides[1];
+   return true;
+}
+
+static bool
+collect(struct cone *c, nir_def *root)
+{
+   c->root_halves = halves(root);
+   if (!pick_destinations(c, root) || !add_op(c, root))
       return false;
 
    /* Close over shared intermediates too, e.g. the components of a
@@ -255,7 +317,7 @@ collect(struct cone *c, nir_def *root)
                return false;
          } else {
             nir_block *to = destination(c->from, use);
-            if (!to || (to != c->to[0] && to != c->to[1]))
+            if (!to || !dest_covered(c, to))
                return false;
          }
       }
@@ -345,16 +407,42 @@ sink(nir_shader *shader, struct cone *c)
       nir_instr_move(nir_before_block_after_phis(c->to[0]), &c->ops[i]->instr);
 }
 
+static bool
+impl_has_cross_block_alu_root(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         bool has_use = false;
+         bool has_same_block = false;
+         nir_foreach_use_including_if(use, def) {
+            has_use = true;
+            if (nir_src_get_block(use) == block) {
+               has_same_block = true;
+               break;
+            }
+         }
+         if (has_use && !has_same_block)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
-agx_nir_opt_sink_branch_alu(nir_shader *shader)
+agx_nir_opt_sink_branch_alu(nir_shader *shader, bool keep_light_phi)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   if (!impl->structured || exec_list_is_singular(&impl->body))
+   if (!impl->structured || exec_list_is_singular(&impl->body) ||
+       !impl_has_cross_block_alu_root(impl))
       return nir_no_progress(impl);
 
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_dominance |
-                           nir_metadata_live_defs | nir_metadata_instr_index);
+                           nir_metadata_dominance_lca | nir_metadata_live_defs |
+                           nir_metadata_instr_index);
    uint8_t *sizes = calloc(impl->ssa_alloc, sizeof(*sizes));
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -394,6 +482,19 @@ agx_nir_opt_sink_branch_alu(nir_shader *shader)
          if (!fits(&c, c.to[0], peak, sizes) ||
              (c.to[1] && !fits(&c, c.to[1], peak, sizes)))
             continue;
+
+         /* In the lighting shaders, extending a scalar phi's
+          * lifetime to sink these short expressions prevents flattening
+          * the intervening branch. Keep the add and multiply trees together.
+          */
+         if (keep_light_phi && !c.to[1] && c.extra_count == 1 &&
+             c.extra[0]->bit_size == 32 && c.extra[0]->num_components == 1 &&
+             nir_def_instr(c.extra[0])->type == nir_instr_type_phi) {
+            nir_op op = nir_def_as_alu_or_null(*root)->op;
+            if ((op == nir_op_fadd && c.count == 3) ||
+                (op == nir_op_fmul && c.count == 2))
+               continue;
+         }
 
          sink(shader, &c);
          if (c.to[1])

@@ -1685,6 +1685,26 @@ collect_loops_outer_first(struct exec_list *list, struct util_dynarray *loops)
    }
 }
 
+static bool
+cf_list_has_nested_loop(struct exec_list *cf_list, unsigned loop_depth)
+{
+   foreach_list_typed(nir_cf_node, cf, node, cf_list) {
+      if (cf->type == nir_cf_node_loop) {
+         if (loop_depth >= 1)
+            return true;
+         if (cf_list_has_nested_loop(&nir_cf_node_as_loop(cf)->body,
+                                     loop_depth + 1))
+            return true;
+      } else if (cf->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(cf);
+         if (cf_list_has_nested_loop(&nif->then_list, loop_depth) ||
+             cf_list_has_nested_loop(&nif->else_list, loop_depth))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_unroll_and_jam(nir_shader *shader, unsigned factor, unsigned *widest)
 {
@@ -1692,6 +1712,11 @@ agx_nir_unroll_and_jam(nir_shader *shader, unsigned factor, unsigned *widest)
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_nested_loop(&impl->body, 0)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       bool impl_progress = false;
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance);
@@ -1895,21 +1920,23 @@ emit_balanced_fadd_tree(nir_builder *b, nir_def **vals, unsigned n)
 static bool
 opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
 {
-   struct util_dynarray chains;
-   util_dynarray_init(&chains, NULL);
-   struct set *visited = _mesa_pointer_set_create(NULL);
+   struct util_dynarray chains = UTIL_DYNARRAY_INIT;
+   struct set *visited = NULL;
 
    nir_foreach_instr_reverse(instr, block) {
       if (instr->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (_mesa_set_search(visited, alu))
+      if (visited && _mesa_set_search(visited, alu))
          continue;
 
       nir_scalar prev;
       nir_def *a, *b;
       if (!is_absdiff_add(alu, block, &prev, &a, &b))
          continue;
+
+      if (!visited)
+         visited = _mesa_pointer_set_create(NULL);
 
       struct sad_chain ch = {.end = alu};
       nir_alu_instr *cur = alu;
@@ -1936,7 +1963,8 @@ opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
       if (ch.len >= 4)
          util_dynarray_append(&chains, ch);
    }
-   _mesa_set_destroy(visited, NULL);
+   if (visited)
+      _mesa_set_destroy(visited, NULL);
 
    if (util_dynarray_num_elements(&chains, struct sad_chain) == 0) {
       util_dynarray_fini(&chains);

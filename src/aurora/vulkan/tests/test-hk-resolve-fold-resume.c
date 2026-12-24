@@ -1061,6 +1061,8 @@ test_stencil_only_zls_precise(void)
       f.cmd.current_cs.gfx = &f.cs;
       render->zls_first_cs = &f.cs;
       render->flags = 0;
+      render->g17p_zls_touched = VK_IMAGE_ASPECT_STENCIL_BIT;
+      render->g17p_zls_written = VK_IMAGE_ASPECT_STENCIL_BIT;
 
       hk_CmdEndRendering2KHR(cb, &end);
       agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, agx2_zls);
@@ -1110,7 +1112,11 @@ test_stencil_only_zls_precise(void)
          CHECK(agx_chip_has_separate_ds_attachment_access(chip));
          CHECK(!agx_chip_agx3bc_path(chip));
 
-         for (unsigned i = 0; i < ARRAY_SIZE(ds_cases); ++i) {
+         /* r = 1: this command buffer's portion of a resumed pass that
+          * suspends again. It has no zls_first_cs; elision starts at the
+          * first stream its draws opened. */
+         for (unsigned n = 0; n < 2 * ARRAY_SIZE(ds_cases); ++n) {
+            const unsigned i = n % ARRAY_SIZE(ds_cases), r = n / ARRAY_SIZE(ds_cases);
             struct test_fixture f;
             fixture_init(&f);
             f.dev.dev.chip = chip;
@@ -1123,7 +1129,13 @@ test_stencil_only_zls_precise(void)
                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
             render->g17p_zls_touched = ds_cases[i].touched;
             render->g17p_zls_written = ds_cases[i].written;
-            render->zls_first_cs = &f.cs;
+            if (r) {
+               render->flags =
+                  VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+               render->zls_resume_cs = &f.cs;
+            } else {
+               render->zls_first_cs = &f.cs;
+            }
 
             agx_pack(&f.cs.cr.zls_control, ZLS_CONTROL, cfg) {
                cfg.z_load = true;
@@ -1192,6 +1204,8 @@ test_stencil_only_zls_precise(void)
       f.cmd.current_cs.gfx = &f.cs;
       render->zls_first_cs = &f.cs;
       render->flags = 0;
+      render->g17p_zls_touched = VK_IMAGE_ASPECT_STENCIL_BIT;
+      render->g17p_zls_written = VK_IMAGE_ASPECT_STENCIL_BIT;
 
       hk_CmdEndRendering2KHR(cb, &end);
       agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, g18_zls);

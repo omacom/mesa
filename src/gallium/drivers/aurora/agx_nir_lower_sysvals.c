@@ -304,6 +304,8 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
    }
    case nir_intrinsic_load_is_first_fan_agx:
       return nir_ieq_imm(b, load_provoking_vtx(b), 1);
+   case nir_intrinsic_load_is_point_agx:
+      return nir_imm_false(b);
    case nir_intrinsic_load_provoking_last:
       return nir_b2b32(b, nir_ieq_imm(b, load_provoking_vtx(b), 2));
    default:

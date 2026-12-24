@@ -231,7 +231,8 @@ vk_pipeline_cache_object_serialize(struct vk_pipeline_cache *cache,
     * common case where a bunch of our objects were loaded from a previous
     * cache or where we've already serialized the cache once.
     */
-   if (blob->data == NULL && blob->fixed_allocation) {
+   if (blob->data == NULL && blob->fixed_allocation &&
+       !object->variable_data_size) {
       *data_size = p_atomic_read(&object->data_size);
       if (*data_size > 0) {
          blob_write_bytes(blob, NULL, *data_size);

@@ -44,6 +44,11 @@ struct hk_buffer {
 
    /* True when bound to an fd/dma-buf imported VkDeviceMemory (alias_fd_mem). */
    bool alias_fd;
+
+   /* True when bound to a non-sparse backing BO mapped with
+    * DRM_AURORA_VM_PROT_CACHED (GPU L2 + SLC write-back) on drm/aurora. */
+   bool gpu_cached;
+
    struct hk_device_memory *alias_fd_mem;
 
    /** Reserved VA for sparse buffers, NULL otherwise. */
@@ -75,7 +80,32 @@ struct hk_buffer {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+   struct hk_fa_cover_reject *cover_reject;
 };
+
+/* Tracked direct bindings keep their memory link until destruction/free.
+ * An untracked or alternate VA poisons the entire allocation at bind time. */
+static inline void
+hk_cover_buffer_write_range(const struct hk_buffer *buffer, uint64_t offset,
+                            uint64_t size, enum hk_cover_write_cause cause)
+{
+   if (!buffer || !buffer->va_bind_mem)
+      return;
+   struct hk_device_memory *mem = buffer->va_bind_mem;
+   if (offset >= buffer->vk.size || offset > UINT64_MAX - buffer->va_bind_lo) {
+      hk_cover_note_write(mem, cause);
+      return;
+   }
+   if (size == VK_WHOLE_SIZE)
+      size = buffer->vk.size - offset;
+   hk_cover_note_range(mem, buffer->va_bind_lo + offset, size, cause);
+}
+
+static inline void
+hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause cause)
+{
+   hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
+}
 
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
@@ -202,9 +232,9 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
 /* Chips that lazily specialize sparse-buffer shader guards until the first
  * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
  * M5 (AGX3C) defers physical BDA loads, SSBO store/atomic guards, and
- * texel-buffer residency checks; G17P defers SSBO store/atomic guards (when
- * soft faults leave unbound pages unmapped) and texel-buffer residency checks;
- * Classic AGX3B chips (G15G/S/C, G16G) and AGX3D (G18G) defer texel-buffer
+ * texel-buffer residency checks; G17P and AGX3D (G18G) defer SSBO store/atomic
+ * guards (when soft faults leave unbound pages unmapped) and texel-buffer
+ * residency checks; Classic AGX3B chips (G15G/S/C, G16G) defer texel-buffer
  * residency checks (leaving unmapped-VA SSBO guards and physical_sparse_map
  * off, matching the Classic kernel contract). */
 static inline bool

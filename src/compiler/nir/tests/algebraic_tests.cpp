@@ -449,6 +449,27 @@ record_filter_eligible(const nir_alu_instr *instr)
    return true;
 }
 
+TEST_F(nir_opt_algebraic_test, shared_replacement_updates_all_new_users)
+{
+   nir_def *input = nir_load_local_invocation_index(b);
+   nir_def *inverted = nir_inot(b, input);
+   std::vector<nir_intrinsic_instr *> stores;
+
+   /* Each double negation folds to the same value. Both users then
+    * become double inversions, eligible in this same pass.
+    */
+   for (unsigned i = 0; i < 512; ++i) {
+      nir_def *v = nir_ineg(b, nir_ineg(b, inverted));
+      stores.push_back(filter_store(b, nir_inot(b, v)));
+      stores.push_back(filter_store(b, nir_inot(b, v)));
+   }
+
+   ASSERT_TRUE(nir_opt_algebraic(b->shader));
+   for (auto *store : stores)
+      EXPECT_EQ(store->src[0].ssa, input);
+   nir_validate_shader(b->shader, "shared algebraic replacement");
+}
+
 TEST_F(nir_opt_algebraic_test, newly_eligible_users_remain_queued)
 {
    nir_def *input = nir_load_local_invocation_index(b);

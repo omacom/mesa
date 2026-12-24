@@ -316,6 +316,52 @@ test_subgroup_loop_preserved_before_preprocess(const nir_shader *lib)
    ralloc_free(b.shader);
 }
 
+/* Exercise the compute kernel produced by RT lowering. Keep all components
+ * live across traversal and bound expansion by shader size, independent of
+ * the speed or load of the test host.
+ */
+static void
+test_clustered_rt_compile(const nir_shader *lib, nir_op op, unsigned width)
+{
+   const struct target_spec target = {
+      "G17P", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B
+   };
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "clustered_fp64_rt");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *addr = nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = 0),
+                            nir_u2u64(&b, nir_ishl_imm(&b, lane, 5)));
+   nir_def *v = nir_load_global(&b, width, 64, addr, .align_mul = 8);
+   nir_def *result = nir_reduce(&b, v, .reduction_op = op, .cluster_size = 32);
+   nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                              nir_load_preamble(&b, 1, 64, .base = 12),
+                              lane, nir_imm_int(&b, 0), .base = 123);
+   nir_store_global(&b, result, addr, .write_mask = BITFIELD_MASK(width),
+                    .align_mul = 8);
+
+   CHECK(hk_nir_lower_fp64_subgroups(b.shader));
+   preprocess_for_target(b.shader, &target);
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(!hk_nir_uses_float64(b.shader));
+   nir_validate_shader(b.shader, "clustered_fp64_rt");
+
+   struct agx_shader_key key = {0};
+   key.dev.chip = target.chip;
+   key.dev.encoding = target.enc;
+   key.has_scratch = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   CHECK(out.info.uses_ray_traversal);
+   CHECK(out.info.binary_size > 0);
+   CHECK(out.info.stats.instrs > 0 && out.info.stats.instrs < 1024 * width);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
 static void
 test_full_ops_and_compile(const nir_shader *lib, const struct target_spec *t,
                           bool print_stats)
@@ -436,6 +482,8 @@ main(void)
    test_f64_to_f16_single_rounding(lib);
    test_f64_to_f32_rtz(lib);
    test_subgroup_loop_preserved_before_preprocess(lib);
+   test_clustered_rt_compile(lib, nir_op_fadd, 4);
+   test_clustered_rt_compile(lib, nir_op_fmul, 3);
 
    static const struct target_spec targets[] = {
       {"G13G-AGX2", AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},

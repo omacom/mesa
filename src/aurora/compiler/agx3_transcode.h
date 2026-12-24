@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "util/u_dynarray.h"
 
 /*
@@ -73,18 +74,47 @@ bool agx3_transcode_agx3d_ioto_with_offsets(struct util_dynarray *binary,
 int agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
                               uint16_t *out_offset);
 
-#define AGX3D_IOTO_PATCH_MAX_RANGES 8u
+/* Classify a decoded agx3d ldimm instruction at byte offset instr_off and
+ * verify its immediate equals expected_imm. On success, *imm_bytes_out is:
+ *  - 0 for the 2-byte zero form (0x01, expected_imm == 0),
+ *  - 2 for the 4-byte 16-bit verbatim form (0x41, expected_imm <= 0xffff),
+ *  - 4 for the 6- or 10-byte 32-bit verbatim form (0x11 / 0x51),
+ * and *imm_off_out receives the immediate byte offset (0 when imm_bytes == 0). */
+bool agx3d_ioto_classify_ldimm(const uint8_t *code, size_t len,
+                               unsigned instr_off, uint32_t expected_imm,
+                               uint16_t *imm_off_out, uint8_t *imm_bytes_out);
 
-/* Low-32-bit patch plan for a cached agx3d Ioto program. Each uniform range
+#define AGX3D_IOTO_PATCH_MAX_RANGES 19u
+#define AGX3D_IOTO_PATCH_MAX_SITES  64u
+
+struct agx_ioto_load_relocation;
+
+struct agx3d_ioto_patch_site {
+   uint16_t lo_off;
+   uint16_t delta_B;
+   uint8_t range;
+};
+
+/* Low-32-bit patch plan for a cached agx3d Ioto program.
+ *
+ * When reloc_mode == 0 (agx3d_ioto_build_range_patch()), each uniform range
  * either has its own unique ldimm immediate at lo_off[r] (has_lo[r] == 1) or
  * reuses an earlier range's base register at a fixed delta <= INT16_MAX
- * (has_lo[r] == 0, base_range[r] < r, base_delta[r]). */
+ * (has_lo[r] == 0, base_range[r] < r, base_delta[r]).
+ *
+ * When reloc_mode == 1 (agx3d_ioto_build_reloc_patch()), the program was
+ * generated with independent ranges (desc->patchable = true) and sites[0..site_count)
+ * record every relocated low-32-bit ldimm immediate, including multi-round
+ * rollovers at non-zero delta_B within a range. */
 struct agx3d_ioto_range_patch {
    uint8_t range_count;
+   uint8_t reloc_mode;
+   uint8_t site_count;
    uint8_t has_lo[AGX3D_IOTO_PATCH_MAX_RANGES];
    uint8_t base_range[AGX3D_IOTO_PATCH_MAX_RANGES];
    uint16_t lo_off[AGX3D_IOTO_PATCH_MAX_RANGES];
    uint16_t base_delta[AGX3D_IOTO_PATCH_MAX_RANGES];
+   struct agx3d_ioto_patch_site sites[AGX3D_IOTO_PATCH_MAX_SITES];
 };
 
 bool agx3d_ioto_ranges_patch_eligible(const uint64_t *addrs,
@@ -97,9 +127,57 @@ bool agx3d_ioto_build_range_patch(const uint8_t *code, size_t len,
                                   size_t range_count,
                                   struct agx3d_ioto_range_patch *out);
 
-bool agx3d_ioto_ranges_match_patch(const struct agx3d_ioto_range_patch *patch,
-                                   const uint64_t *addrs, size_t range_count);
+bool agx3d_ioto_build_reloc_patch(const uint8_t *code, size_t len,
+                                  const unsigned *agx3d_offsets,
+                                  const struct agx_ioto_load_relocation *relocs,
+                                  size_t reloc_count, const uint64_t *addrs,
+                                  const uint16_t *size_halfs,
+                                  size_t range_count,
+                                  struct agx3d_ioto_range_patch *out);
 
-void agx3d_ioto_apply_range_patch(uint8_t *dst,
-                                  const struct agx3d_ioto_range_patch *patch,
-                                  const uint64_t *addrs);
+static inline bool
+agx3d_ioto_ranges_match_patch(const struct agx3d_ioto_range_patch *patch,
+                              const uint64_t *addrs, size_t range_count)
+{
+   if (!patch || patch->range_count != range_count ||
+       range_count > AGX3D_IOTO_PATCH_MAX_RANGES)
+      return false;
+   if (range_count && !addrs)
+      return false;
+
+   if (patch->reloc_mode)
+      return patch->site_count <= AGX3D_IOTO_PATCH_MAX_SITES;
+
+   for (size_t r = 0; r < range_count; ++r) {
+      if (patch->has_lo[r])
+         continue;
+      const uint8_t base = patch->base_range[r];
+      if (base >= r || !patch->has_lo[base])
+         return false;
+      if (addrs[r] < addrs[base] ||
+          addrs[r] - addrs[base] != (uint64_t)patch->base_delta[r])
+         return false;
+   }
+   return true;
+}
+
+static inline void
+agx3d_ioto_apply_range_patch(uint8_t *dst,
+                             const struct agx3d_ioto_range_patch *patch,
+                             const uint64_t *addrs)
+{
+   if (patch->reloc_mode) {
+      for (size_t k = 0; k < patch->site_count; ++k) {
+         const struct agx3d_ioto_patch_site *s = &patch->sites[k];
+         const uint32_t lo = (uint32_t)addrs[s->range] + s->delta_B;
+         memcpy(dst + s->lo_off, &lo, sizeof(lo));
+      }
+      return;
+   }
+   for (size_t r = 0; r < patch->range_count; ++r) {
+      if (!patch->has_lo[r])
+         continue;
+      const uint32_t lo = (uint32_t)addrs[r];
+      memcpy(dst + patch->lo_off[r], &lo, sizeof(lo));
+   }
+}

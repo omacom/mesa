@@ -251,6 +251,12 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
+   if (raw_kind) {
+      struct hk_physical_device *pdev = hk_device_physical(device);
+      if (!p_atomic_read(&pdev->long_texel_buffer) &&
+          p_atomic_cmpxchg(&pdev->long_texel_buffer, 0, 1) == 0)
+         hk_long_texel_buffer_remember(pdev);
+   }
    /* A raw view's texture only stands in for the hardware descriptor. */
    const uint32_t height =
       MIN2(MAX2(DIV_ROUND_UP(view->vk.elements + tail_offset_el,
@@ -611,6 +617,21 @@ hk_texel_windows_finish(struct hk_device *dev)
    dev->texel_windows = NULL;
 }
 
+static inline bool
+hk_texel_window_is_written(const struct hk_texel_windows *w, uint32_t slot)
+{
+   return (__atomic_load_n(&w->written[BITSET_BITWORD(slot)],
+                           __ATOMIC_ACQUIRE) &
+           BITSET_BIT(slot)) != 0;
+}
+
+static inline void
+hk_texel_window_mark_written(struct hk_texel_windows *w, uint32_t slot)
+{
+   __atomic_fetch_or(&w->written[BITSET_BITWORD(slot)], BITSET_BIT(slot),
+                     __ATOMIC_RELEASE);
+}
+
 /* The heap texture for a view at `address` of `elements` texels, and the
  * texel offset of the view in it. A view the shader reads as memory (raw)
  * takes its format's first window at the exact address, as RGB32 does. */
@@ -629,32 +650,32 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
    const uint32_t first = w->format_first[format];
    bool ok = true;
 
-   simple_mtx_lock(&w->lock);
-
    if (first != UINT32_MAX && rgb32) {
       /* RGB32 reads 4-byte components; a raw view reads whole texels as
        * memory, up to what the 32-bit metadata element count holds. */
       if (address % (raw ? blocksize_B : 4) != 0 ||
-          !hk_texel_view_fits(elements, raw, 0)) {
-         simple_mtx_unlock(&w->lock);
+          !hk_texel_view_fits(elements, raw, 0))
          return false;
-      }
 
       /* Read in bounds at the exact address, see above. */
       *base = address;
       *offset_el = 0;
       *index = w->first_index + first;
       void *entry = hk_descriptor_table_entry(&dev->sampled_images, *index);
-      if (!entry) {
-         simple_mtx_unlock(&w->lock);
+      if (!entry)
          return false;
+      if (likely(hk_texel_window_is_written(w, first))) {
+         memcpy(tex, entry, sizeof(*tex));
+         return true;
       }
-      if (!BITSET_TEST(w->written, first)) {
+
+      simple_mtx_lock(&w->lock);
+      if (!hk_texel_window_is_written(w, first)) {
          ok = hk_pack_texel_window(dev, format, w->heap_base,
                                    AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
          if (ok) {
             memcpy(entry, tex, sizeof(*tex));
-            BITSET_SET(w->written, first);
+            hk_texel_window_mark_written(w, first);
          }
       }
       if (ok)
@@ -678,16 +699,20 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
          assert(*offset_el + elements <= HK_TEXEL_WINDOW_EL);
 
          void *entry = hk_descriptor_table_entry(&dev->sampled_images, *index);
-         if (!entry) {
-            simple_mtx_unlock(&w->lock);
+         if (!entry)
             return false;
+         if (likely(hk_texel_window_is_written(w, slot))) {
+            memcpy(tex, entry, sizeof(*tex));
+            return true;
          }
-         if (!BITSET_TEST(w->written, slot)) {
+
+         simple_mtx_lock(&w->lock);
+         if (!hk_texel_window_is_written(w, slot)) {
             ok = hk_pack_texel_window(dev, format, window_base,
                                       AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
             if (ok) {
                memcpy(entry, tex, sizeof(*tex));
-               BITSET_SET(w->written, slot);
+               hk_texel_window_mark_written(w, slot);
             }
          }
          if (ok)
@@ -698,19 +723,15 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
    }
 
    /* The raw and RGB32 paths need their window (above). */
-   if (rgb32) {
-      simple_mtx_unlock(&w->lock);
+   if (rgb32)
       return false;
-   }
 
    /* A texture of its own, as hk_CreateBufferView() would build it. */
    *base = address & ~UINT64_C(0xf);
    *offset_el = (address & 0xf) / blocksize_B;
    if ((address & 0xf) % blocksize_B ||
-       !hk_texel_view_fits(elements, false, *offset_el)) {
-      simple_mtx_unlock(&w->lock);
+       !hk_texel_view_fits(elements, false, *offset_el))
       return false;
-   }
    const uint64_t height =
       DIV_ROUND_UP(elements + *offset_el, AGX_TEXTURE_BUFFER_WIDTH);
    assert(height <= AGX_TEXTURE_BUFFER_MAX_HEIGHT);
@@ -721,11 +742,14 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
       .format = format,
    };
    ok = hk_pack_texel_window(dev, format, key.base, key.height, tex);
-   struct hash_entry *ent = ok ? _mesa_hash_table_search(w->dedicated, &key)
-                               : NULL;
+   if (!ok)
+      return false;
+
+   simple_mtx_lock(&w->lock);
+   struct hash_entry *ent = _mesa_hash_table_search(w->dedicated, &key);
    if (ent) {
       *index = (uintptr_t)ent->data;
-   } else if (ok) {
+   } else {
       struct hk_texel_window_key *k =
          ralloc(w->dedicated, struct hk_texel_window_key);
       ok = k && hk_descriptor_table_add(dev, &dev->sampled_images, tex,
@@ -915,6 +939,13 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
              AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE -
                 AGX_G17P_STORAGE_HEAP_INDEX_OFFSET);
       return;
+   }
+
+   if (raw_kind) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->long_texel_buffer) &&
+          p_atomic_cmpxchg(&pdev->long_texel_buffer, 0, 1) == 0)
+         hk_long_texel_buffer_remember(pdev);
    }
 
    if (storage && !hk_texel_rgb32(format)) {

@@ -37,7 +37,7 @@ struct field {
 };
 
 static bool
-match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
+match_field(nir_shader *shader, struct hash_table **ranges, nir_scalar v,
             struct field *f)
 {
    if (!nir_scalar_is_alu(v))
@@ -88,14 +88,24 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
    }
 
    case nir_op_ushr: {
-      if (!nir_scalar_is_const(src1) ||
-          (!narrow &&
-           nir_unsigned_upper_bound(shader, ranges, src0) >= (1u << 23)))
+      if (!nir_scalar_is_const(src1))
          return false;
+      if (!narrow) {
+         if (!*ranges)
+            *ranges = _mesa_pointer_hash_table_create(NULL);
+         if (nir_unsigned_upper_bound(shader, *ranges, src0) >= (1u << 23))
+            return false;
+      }
       const unsigned raw_shift = nir_scalar_as_uint(src1);
       unsigned shift = raw_shift & (narrow ? 15 : 31);
       if (shift >= 23)
          return false;
+      if (!narrow) {
+         if (!*ranges)
+            *ranges = _mesa_pointer_hash_table_create(NULL);
+         if (nir_unsigned_upper_bound(shader, *ranges, src0) >= (1u << 23))
+            return false;
+      }
       const uint32_t top = narrow ? BITFIELD_MASK(16) : BITFIELD_MASK(23);
       *f = (struct field){NULL, src0, top & ~BITFIELD_MASK(shift), shift,
                           narrow && raw_shift == 8};
@@ -167,7 +177,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       return false;
 
    struct field f;
-   if (!match_field(b->shader, ctx->ranges,
+   if (!match_field(b->shader, &ctx->ranges,
                     nir_get_scalar(alu->src[0].src.ssa,
                                    alu->src[0].swizzle[0]),
                     &f))
@@ -227,12 +237,13 @@ agx_nir_lower_bitfield_u2f(nir_shader *shader, bool keep_u8_bytes)
    bool progress = false;
    nir_foreach_function_impl(impl, shader) {
       struct bitfield_u2f_ctx ctx = {
-         .ranges = _mesa_pointer_hash_table_create(NULL),
+         .ranges = NULL,
          .keep_u8_bytes = keep_u8_bytes,
       };
       progress |= nir_function_instructions_pass(
          impl, lower, nir_metadata_control_flow, &ctx);
-      _mesa_hash_table_destroy(ctx.ranges, NULL);
+      if (ctx.ranges)
+         _mesa_hash_table_destroy(ctx.ranges, NULL);
    }
    return progress;
 }

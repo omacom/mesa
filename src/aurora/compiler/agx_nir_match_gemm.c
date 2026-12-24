@@ -2318,6 +2318,31 @@ agx_nir_match_gemm(nir_shader *shader, struct agx_gemm_match *result)
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool has_fence_pair = false;
+   nir_foreach_block(block, impl) {
+      nir_loop *loop = innermost_loop(block);
+      if (!loop || nir_loop_has_continue_construct(loop) ||
+          innermost_loop(nir_loop_predecessor_block(loop)))
+         continue;
+      nir_instr *previous = NULL;
+      nir_foreach_instr(ins, block) {
+         if (ins->type != nir_instr_type_intrinsic ||
+             !fence(nir_instr_as_intrinsic(ins)))
+            continue;
+         if (previous &&
+             nir_intrinsic_memory_scope(nir_instr_as_intrinsic(previous)) ==
+                nir_intrinsic_memory_scope(nir_instr_as_intrinsic(ins))) {
+            has_fence_pair = true;
+            break;
+         }
+         previous = ins;
+      }
+      if (has_fence_pair)
+         break;
+   }
+   if (!has_fence_pair)
+      return false;
+
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_divergence |
                               nir_metadata_dominance);
    nir_foreach_block(block, impl) {

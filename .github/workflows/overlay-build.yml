@@ -37,7 +37,10 @@ permissions:
 jobs:
   mesa:
     runs-on: >-
-      ${{ github.repository == 'aurora-silicon/mesa' &&
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/mesa' &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/mesa' &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     # fc44 reuses the asahi.yml CI image (build deps preinstalled).
     container: ${{ inputs.fedora == '45' && 'registry.fedoraproject.org/fedora:45' || 'ghcr.io/aurora-silicon/mesa-ci:fedora44' }}
@@ -70,7 +73,7 @@ jobs:
           EXTRA: ${{ inputs.extra }}
           REL: ${{ inputs.fedora }}
           LABEL: ${{ inputs.label }}
-          RUNNER_LABEL: ${{ github.repository == 'aurora-silicon/mesa' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+          RUNNER_LABEL: ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' && github.repository == 'aurora-silicon/mesa' && 'ubicloud-standard-30-arm' || github.repository == 'aurora-silicon/mesa' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$PWD/src"

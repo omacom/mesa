@@ -35,6 +35,9 @@ struct hk_image_view {
    bool is_rgba4;
    /* Precomputed Gen9 custom-border swizzle word (bit 31 set when valid). */
    uint32_t border_swizzle_word;
+   /* Lazily allocated M5 dev->sampled_images heap index for HK_DESC_USAGE_FS2CS
+    * destination reads (0 = unallocated; freed in hk_DestroyImageView). */
+   uint32_t fs2cs_tex_heap_index;
    struct {
       uint8_t image_plane;
       uint32_t sampled_heap_index;

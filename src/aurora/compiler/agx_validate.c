@@ -223,8 +223,7 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
        */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !agx_is_g18g(&ctx->key->dev))) &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
           agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&
@@ -369,6 +368,12 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
               (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
                 I->dim == AGX_DIM_3D))));
+      /* AIR uses a 16-bit literal even for a full-word zero publication. */
+      if (s == 7 && I->src[s].type == AGX_INDEX_IMMEDIATE) {
+         assert(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                agx3_tex_zero_layer(I));
+         return 1;
+      }
       return 2;
    }
 

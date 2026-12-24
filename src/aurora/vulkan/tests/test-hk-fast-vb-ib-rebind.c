@@ -25,6 +25,7 @@
 
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_helpers.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
@@ -357,11 +358,54 @@ test_ib_rebinds(void)
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    CHECK(f.cs.current == before);
 
-   /* 5. Index type switch (U16 -> U32) declines. */
-   gfx->index.buffer = ib1;
+   /* 5. Index type switch (U16 -> U32): misaligned 2B IB still declines,
+    *    aligned 4B IB with restart disabled stays on fast path (emits 8B
+    *    restart State Update + 28B draw), subsequent U32 draw omits restart
+    *    record, and restart-enabled size switch declines. */
+   gfx->index.buffer = ib1; /* 0x20000002: misaligned for U32 */
    gfx->index.size = AGX_INDEX_SIZE_U32;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    CHECK(f.cs.current == before);
+
+   struct hk_addr_range ib32 = {.addr = UINT64_C(0x28000000), .range = 256};
+   gfx->index.buffer = ib32;
+   gfx->index.size = AGX_INDEX_SIZE_U32;
+   vk_cmd_set_index_buffer_type(&cmd->vk, VK_INDEX_TYPE_UINT32);
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 1, 2, 3, 0));
+   CHECK((uint8_t *)f.cs.current - before == 36);
+   CHECK(fast->index_size == AGX_INDEX_SIZE_U32);
+   CHECK(fast->restart_index == UINT32_MAX);
+   CHECK(f.cs.restart_index_set && f.cs.restart_index == UINT32_MAX);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+   uint32_t w9[9];
+   memcpy(w9, before, sizeof(w9));
+   CHECK(w9[0] == UINT32_C(0x40000001) && w9[1] == UINT32_MAX);
+   CHECK(w9[2] == (fast->draw_header_word | (uint32_t)(((ib32.addr + 8u) >> 32) & 0xff)));
+   CHECK(w9[3] == (uint32_t)(ib32.addr + 8u));
+   CHECK(w9[4] == 6u && w9[5] == 1u && w9[6] == 3u);
+
+   /* Subsequent U32 draw needs no restart State Update (28B). */
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 1, 4, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == 28);
+
+   /* Size switch back to U16 with primitive restart enabled declines cleanly. */
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable = true;
+   gfx->index.buffer = ib0;
+   gfx->index.size = AGX_INDEX_SIZE_U16;
+   before = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.current == before);
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable = false;
+
+   /* Size switch back to U16 with restart disabled stays on fast path (36B). */
+   vk_cmd_set_index_buffer_type(&cmd->vk, VK_INDEX_TYPE_UINT16);
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == 36);
+   CHECK(fast->index_size == AGX_INDEX_SIZE_U16);
+   CHECK(f.cs.restart_index == UINT16_MAX);
 
    /* 6. Valid UINT32 IB rebind (4-byte aligned succeeds, 2-byte aligned declines). */
    arm_fast_for_test(&f, AGX_INDEX_SIZE_U32,
@@ -387,14 +431,79 @@ test_ib_rebinds(void)
    CHECK(f.cs.current == before);
    cmd->sync.xfer_write_count = 0;
 
-   /* 8. Non-native M5 declines IB rebind while unchanged IB still works. */
+   /* 8. M5 (G17S) IB rebind + U16->U32 index-type switch stay on fast path
+    *    and match agx_vdm_draw() byte-for-byte; misaligned/restart-on decline. */
+   f.pdev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.chip = AGX_CHIP_G17S;
+   f.cs.m5_ppp_emitted_valid = true;
    struct hk_addr_range m5_ib = {.addr = UINT64_C(0x40000000), .range = 256};
    arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, m5_ib, false);
+
+   struct hk_addr_range m5_ib2 = {.addr = UINT64_C(0x40000100), .range = 256};
+   gfx->index.buffer = m5_ib2;
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 2, 4, 5, 0));
+   uint32_t m5_ref[12] = {0};
+   struct agx_draw m5_exp_draw = agx_draw_indexed(
+      6, 2, 4, 5, 0, m5_ib2.addr, m5_ib2.range, AGX_INDEX_SIZE_U16, false);
+   uint32_t *m5_ref_end = agx_vdm_draw(
+      m5_ref, agx_vdm_index_list_record_chip(AGX_CHIP_G17S), m5_exp_draw,
+      AGX_PRIMITIVE_TRIANGLES, UINT16_MAX);
+   const size_t m5_exp_bytes = (size_t)((uint8_t *)m5_ref_end - (uint8_t *)m5_ref);
+   CHECK((size_t)((uint8_t *)f.cs.current - before) == m5_exp_bytes);
+   CHECK(memcmp(before, m5_ref, m5_exp_bytes) == 0);
+   CHECK(fast->index_buffer.addr == m5_ib2.addr &&
+         fast->index_buffer.range == m5_ib2.range);
+
+   /* M5 U16 -> U32 index-type switch via vk_cmd_set_index_buffer_type(). */
+   struct hk_addr_range m5_ib32 = {.addr = UINT64_C(0x40000400), .range = 512};
+   gfx->index.buffer = m5_ib32;
+   gfx->index.size = AGX_INDEX_SIZE_U32;
+   vk_cmd_set_index_buffer_type(&cmd->vk, VK_INDEX_TYPE_UINT32);
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 9, 1, 2, -3, 0));
+   CHECK(fast->index_size == AGX_INDEX_SIZE_U32);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+   struct agx_draw m5_exp_draw32 = agx_draw_indexed(
+      9, 1, 2, -3, 0, m5_ib32.addr, m5_ib32.range, AGX_INDEX_SIZE_U32, false);
+   uint32_t *m5_ref32_end = agx_vdm_draw(
+      m5_ref, agx_vdm_index_list_record_chip(AGX_CHIP_G17S), m5_exp_draw32,
+      AGX_PRIMITIVE_TRIANGLES, UINT32_MAX);
+   const size_t m5_exp32_bytes =
+      (size_t)((uint8_t *)m5_ref32_end - (uint8_t *)m5_ref);
+   CHECK((size_t)((uint8_t *)f.cs.current - before) == m5_exp32_bytes);
+   CHECK(memcmp(before, m5_ref, m5_exp32_bytes) == 0);
+
+   /* M5 misaligned U32 IB declines cleanly. */
    gfx->index.buffer =
-      (struct hk_addr_range){.addr = UINT64_C(0x40000100), .range = 256};
+      (struct hk_addr_range){.addr = UINT64_C(0x40000402), .range = 512};
    before = f.cs.current;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    CHECK(f.cs.current == before);
+
+   /* 9. Identical hk_CmdBindIndexBuffer2KHR rebind is a no-op (does not bump
+    *    dyn->generation or dirty IA_PRIMITIVE_RESTART_INDEX). */
+   struct hk_buffer dummy_ib = {0};
+   vk_object_base_init(&f.dev.vk, &dummy_ib.vk.base, VK_OBJECT_TYPE_BUFFER);
+   dummy_ib.vk.size = 512;
+   dummy_ib.vk.device_address = UINT64_C(0x50000000);
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&dummy_ib), 0, 512,
+                             VK_INDEX_TYPE_UINT16);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   const uint32_t gen_before = cmd->vk.dynamic_graphics_state.generation;
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&dummy_ib), 0, 512,
+                             VK_INDEX_TYPE_UINT16);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == gen_before);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+   /* Custom restart index must still be invalidated on same-buffer rebind. */
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_index = 0x1234u;
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&dummy_ib), 0, 512,
+                             VK_INDEX_TYPE_UINT16);
+   CHECK(cmd->vk.dynamic_graphics_state.ia.primitive_restart_index == UINT16_MAX);
+   vk_object_base_finish(&dummy_ib.vk.base);
 
    fixture_fini(&f);
    printf("PASS test_ib_rebinds\n");

@@ -525,7 +525,8 @@ agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo)
          alias = util_vma_heap_alloc(&dev->g17p_vdm_alias_heap, bo->size,
                                      AIL_PAGESIZE);
          if (alias) {
-            const uint32_t flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+            const uint32_t flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                                   agx_aurora_bind_cache_flags(dev, bo);
             if (!agx_g17p_vdm_alias_range_valid(alias, bo->size) ||
                 agx_bo_bind(dev, bo, alias, bo->size, 0, flags)) {
                util_vma_heap_free(&dev->g17p_vdm_alias_heap, alias, bo->size);
@@ -1817,7 +1818,13 @@ agx_open_device(void *memctx, struct agx_device *dev)
       }
       vm_create.kernel_start = layout.driver_start;
       vm_create.kernel_end = layout.driver_end;
-      raw_user_start = layout.data_start;
+      /* Keep main_heap and its sparse RO shadow in [data_start, data_end),
+       * while exposing [driver_end, data_start) (160 GiB at the default
+       * 32 GiB driver reservation) to extra_heap for ordinary non-sparse BOs.
+       * Every address in [driver_end, data_start) stays inside the M5 compact
+       * VDM aperture and below 1 << 39, and clears sparse_ro_offset outside
+       * main_heap. */
+      raw_user_start = layout.driver_end;
       user_start = layout.data_start;
    }
    const uint64_t user_limit =
@@ -1840,6 +1847,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    util_sparse_array_init(&dev->bo_map, sizeof(struct agx_bo), 512);
    simple_mtx_init(&dev->bo_map_lock, mtx_plain);
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
+
+   uint64_t total_ram_B = 0;
+   if (os_get_total_physical_memory(&total_ram_B))
+      dev->total_ram_B = total_ram_B;
 
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    list_inithead(&dev->bo_cache.lru);
@@ -1971,23 +1982,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->libagx_programs = libagx_g13x;
       else
          dev->libagx_programs = libagx_g13g;
-   } else if (dev->chip == AGX_CHIP_G17P) {
-      dev->libagx_programs = libagx_g17p;
    } else if (agx_chip_is_agx3d(dev->chip)) {
       /* Compiled as G17G and re-encoded as agx3d (asahi_clc), launched
        * through the M5 compute profile (agx_launch_precomp). */
       dev->libagx_programs = libagx_g18g;
-   } else if (dev->chip == AGX_CHIP_G15G) {
-      /* Its own build: G15G needs the scheduling stalls G15S does not. */
-      dev->libagx_programs = libagx_g15g;
-   } else if (dev->chip == AGX_CHIP_G15S || dev->chip == AGX_CHIP_G15C) {
-      /* G15C executes the same AGX3B encoding as G15S with no extra
-       * scheduling rules, so it runs the G15S build of the programs. */
-      dev->libagx_programs = libagx_g15s;
-   } else if (dev->chip == AGX_CHIP_G16G) {
-      dev->libagx_programs = libagx_g16g;
    } else if (agx_chip_g17_m5(dev->chip)) {
       dev->libagx_programs = libagx_g17g;
+   } else if (agx_chip_native_g15(dev->chip)) {
+      /* Scheduling-stalls parts need the stalled build; the rest share the
+       * unstalled G15 AGX3B build. */
+      dev->libagx_programs = agx_chip_needs_scheduling_stalls(dev->chip)
+                                ? libagx_g15g
+                                : libagx_g15s;
+   } else if (agx_chip_native_hal200(dev->chip)) {
+      dev->libagx_programs =
+         agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL
+            ? libagx_g17p
+            : libagx_g16g;
    } else {
       dev->libagx_programs = NULL;
    }

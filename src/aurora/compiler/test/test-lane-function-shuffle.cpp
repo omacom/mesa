@@ -19,6 +19,8 @@ enum target_kind {
    UNIFORM,        /* ufind_msb(ballot(true)) */
    LOADED,         /* an index read from memory */
    BROADCAST_LANE, /* read_invocation(loaded, l): a per-lane broadcast index */
+   FIRST_OR_OWN,   /* ballot != 0 ? ufind_msb(ballot) : l (waterfall read) */
+   LOADED_OR_OWN,  /* loaded != 0 ? loaded : l: one arm needs the quad reads */
 };
 
 /* store(shuffle(data, target)) */
@@ -46,6 +48,16 @@ shuffle_shader(target_kind kind)
    case BROADCAST_LANE:
       t = nir_read_invocation(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4)), l);
       break;
+   case FIRST_OR_OWN: {
+      nir_def *ballot = nir_ballot(&b, 1, 32, nir_ieq_imm(&b, data, 7));
+      t = nir_bcsel(&b, nir_ine_imm(&b, ballot, 0), nir_ufind_msb(&b, ballot), l);
+      break;
+   }
+   case LOADED_OR_OWN: {
+      nir_def *x = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4));
+      t = nir_bcsel(&b, nir_ine_imm(&b, x, 0), x, l);
+      break;
+   }
    default: t = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4)); break;
    }
    nir_store_global(&b, nir_shuffle(&b, data, t), addr);
@@ -114,9 +126,19 @@ TEST(LaneFunctionShuffle, UniformIndexReadsOneInvocation)
    ralloc_free(s);
 }
 
+/* A select between indices that each take one operation selects between
+ * the two shuffles: the own-lane arm is the data itself. */
+TEST(LaneFunctionShuffle, SelectedIndexSelectsTheShuffles)
+{
+   nir_shader *s = lowered(FIRST_OR_OWN);
+   EXPECT_EQ(count(s, nir_intrinsic_read_invocation), 1u);
+   EXPECT_EQ(count(s, nir_intrinsic_quad_broadcast), 0u);
+   ralloc_free(s);
+}
+
 TEST(LaneFunctionShuffle, OtherIndicesKeepThePerQuadReads)
 {
-   for (target_kind kind : {LOADED, BROADCAST_LANE}) {
+   for (target_kind kind : {LOADED, BROADCAST_LANE, LOADED_OR_OWN}) {
       nir_shader *s = lowered(kind);
       EXPECT_EQ(count(s, nir_intrinsic_read_invocation),
                 kind == BROADCAST_LANE ? 5u : 4u);

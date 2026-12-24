@@ -745,4 +745,50 @@ TEST(nir_constant_expressions_test, float_to_int_range)
    }
 }
 
+TEST_F(nir_core_test, agx_intrinsics_divergence)
+{
+   nir_def *u32 = nir_imm_int(b, 1);
+   nir_def *u16 = nir_imm_intN_t(b, 1, 16);
+   nir_def *d32 = nir_load_subgroup_invocation(b);
+   nir_def *d16 = nir_u2u16(b, d32);
+
+   nir_def *uvs = nir_load_uvs_index_agx(b);
+   nir_def *smp_u = nir_load_sampler_handle_agx(b, u32);
+   nir_def *smp_d = nir_load_sampler_handle_agx(b, d32);
+   nir_def *tex_w_u = nir_load_texture_descriptor_word_agx(b, u32);
+   nir_def *tex_w_d = nir_load_texture_descriptor_word_agx(b, d32);
+   nir_def *img_w_u = nir_load_image_descriptor_word_agx(b, u32);
+   nir_def *img_w_d = nir_load_image_descriptor_word_agx(b, d32);
+   nir_def *img_bs_u = nir_load_image_block_size_agx(b, u32);
+   nir_def *img_bs_d = nir_load_image_block_size_agx(b, d32);
+   nir_def *vbo_u = nir_load_vbo_stride_agx(b, u32);
+   nir_def *vbo_d = nir_load_vbo_stride_agx(b, d32);
+   nir_def *stip_u = nir_load_polygon_stipple_agx(b, u32);
+   nir_def *stip_d = nir_load_polygon_stipple_agx(b, d32);
+   nir_def *border_u = nir_hk_border_sampler_agx(b, u16, u16, u16);
+   nir_def *border_d0 = nir_hk_border_sampler_agx(b, d16, u16, u16);
+   nir_def *border_d1 = nir_hk_border_sampler_agx(b, u16, d16, u16);
+   nir_def *border_d2 = nir_hk_border_sampler_agx(b, u16, u16, d16);
+
+   nir_divergence_analysis(b->shader);
+
+   EXPECT_FALSE(uvs->divergent);
+   EXPECT_FALSE(smp_u->divergent);
+   EXPECT_TRUE(smp_d->divergent);
+   EXPECT_FALSE(tex_w_u->divergent);
+   EXPECT_TRUE(tex_w_d->divergent);
+   EXPECT_FALSE(img_w_u->divergent);
+   EXPECT_TRUE(img_w_d->divergent);
+   EXPECT_FALSE(img_bs_u->divergent);
+   EXPECT_TRUE(img_bs_d->divergent);
+   EXPECT_FALSE(vbo_u->divergent);
+   EXPECT_TRUE(vbo_d->divergent);
+   EXPECT_FALSE(stip_u->divergent);
+   EXPECT_TRUE(stip_d->divergent);
+   EXPECT_FALSE(border_u->divergent);
+   EXPECT_TRUE(border_d0->divergent);
+   EXPECT_TRUE(border_d1->divergent);
+   EXPECT_TRUE(border_d2->divergent);
+}
+
 }

@@ -409,19 +409,6 @@ main(void)
    assert(!hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_3D, 2, 0));
    assert(!hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_3D, 2, 1));
 
-   /* HK_3D_RT_COMPRESS env override parsing. */
-   assert(hk_3d_rt_compress_parse_opt(NULL));
-   assert(hk_3d_rt_compress_parse_opt(""));
-   assert(hk_3d_rt_compress_parse_opt("1"));
-   assert(hk_3d_rt_compress_parse_opt("true"));
-   assert(hk_3d_rt_compress_parse_opt("yes"));
-   assert(!hk_3d_rt_compress_parse_opt("0"));
-   assert(!hk_3d_rt_compress_parse_opt("false"));
-   assert(!hk_3d_rt_compress_parse_opt("FALSE"));
-   assert(!hk_3d_rt_compress_parse_opt("no"));
-   assert(!hk_3d_rt_compress_parse_opt("off"));
-   assert(!hk_3d_rt_compress_parse_opt("Off"));
-
    /* Single-level 64x64x64 RGBA16F 3D color RT on G17P: AIL lays out each Z
     * slice identically to a 2D array layer (page-aligned 32 KiB slices + 128 B
     * per-slice metadata), so both 3D sampled views and 2D/2D_ARRAY slice views

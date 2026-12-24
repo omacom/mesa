@@ -256,9 +256,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
 
    const nir_shader *builtin_nir = get_builtin_nir(info);
    if (builtin_nir != NULL) {
-      /* Internal NIR module: serialize and hash the NIR shader.
-       * We don't need to hash other info fields since they should match the
-       * NIR data.
+      /* Internal NIR is still subject to effective pipeline robustness
+       * during driver lowering, just like a SPIR-V module.
        */
       struct blob blob;
       struct mesa_blake3 ctx;
@@ -269,6 +268,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
       _mesa_blake3_init(&ctx);
       _mesa_blake3_update(&ctx, blob.data, blob.size);
       _mesa_blake3_update(&ctx, &internal_flags, sizeof(internal_flags));
+      if (rstate)
+         _mesa_blake3_update(&ctx, rstate, sizeof(*rstate));
       _mesa_blake3_final(&ctx, stage_blake3);
       blob_finish(&blob);
       return;
@@ -284,7 +285,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
    _mesa_blake3_init(&ctx);
 
    /* Hash pipeline flags that might affect compilation */
-   pipeline_flags &= VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
+   pipeline_flags &= (VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR |
+                      VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT);
    _mesa_blake3_update(&ctx, &pipeline_flags, sizeof(pipeline_flags));
 
    _mesa_blake3_update(&ctx, &info->flags, sizeof(info->flags));
@@ -537,6 +539,7 @@ vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
                                  &pipeline_shader_cache_ops,
                                  &shader->pipeline.cache_key,
                                  sizeof(shader->pipeline.cache_key));
+   shader->pipeline.cache_obj.variable_data_size = shader->variable_binary_size;
 }
 
 static struct vk_pipeline_cache_object *
@@ -919,6 +922,9 @@ struct vk_pipeline_stage {
    /* Whether the shader was imported from a library (Gfx pipelines only) */
    bool imported:1;
 
+   /* Retained when a graphics library drops the borrowed create info. */
+   uint32_t type_hints;
+
    /* Hash used to lookup the precomp */
    blake3_hash precomp_key;
 
@@ -933,6 +939,66 @@ struct vk_pipeline_stage {
    const VkPipelineShaderStageCreateInfo *create_info;
 };
 
+/* Types are declared before the first function. Inspect only that prefix,
+ * without translating SPIR-V on a cache hit. Never infer absence from a
+ * missing module, malformed instruction or incomplete declaration section.
+ */
+uint32_t
+vk_spirv_type_hints(const uint32_t *code, size_t size)
+{
+   if (!code || size < 20 || size % 4 || code[0] != SpvMagicNumber)
+      return 0;
+
+   uint32_t hints = VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
+                    VK_SHADER_HASH_STATE_NO_IMAGE_BIT;
+   const size_t words = size / 4;
+   for (size_t i = 5; i < words;) {
+      const uint32_t count = code[i] >> SpvWordCountShift;
+      if (count == 0 || count > words - i)
+         return 0;
+
+      switch (code[i] & SpvOpCodeMask) {
+      case SpvOpTypeRayQueryKHR:
+         if (count != 2)
+            return 0;
+         hints &= ~VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT;
+         break;
+      case SpvOpTypeImage:
+         if (count < 9)
+            return 0;
+         hints &= ~VK_SHADER_HASH_STATE_NO_IMAGE_BIT;
+         break;
+      case SpvOpFunction:
+         return count == 5 ? hints : 0;
+      }
+      i += count;
+   }
+   return 0;
+}
+
+static uint32_t
+vk_pipeline_stage_type_hints(const VkPipelineShaderStageCreateInfo *info)
+{
+   if (get_builtin_nir(info))
+      return 0;
+
+   VK_FROM_HANDLE(vk_shader_module, module, info->module);
+   if (module) {
+      const uint32_t initialized = BITFIELD_BIT(31);
+      uint32_t cached = p_atomic_read_relaxed(&module->spirv_type_hints);
+      if (!cached) {
+         cached = initialized | vk_spirv_type_hints(
+            (const uint32_t *)module->data, module->size);
+         p_atomic_set(&module->spirv_type_hints, cached);
+      }
+      return cached & ~initialized;
+   }
+
+   const VkShaderModuleCreateInfo *minfo =
+      vk_find_struct_const(info->pNext, SHADER_MODULE_CREATE_INFO);
+   return minfo ? vk_spirv_type_hints(minfo->pCode, minfo->codeSize) : 0;
+}
+
 static void
 vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
                                       VkPipelineCreateFlags2KHR pipeline_flags,
@@ -943,9 +1009,14 @@ vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
    struct vk_pipeline_robustness_state rs;
    vk_pipeline_robustness_state_fill(&device->robustness_state, &rs,
                                      pipeline_info_pNext, info->pNext);
+   rs.shader_64bit_indexing =
+      (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT) != 0;
 
    vk_pipeline_hash_shader_stage(pipeline_flags, info,
                                  &rs, stage->precomp_key);
+   if (stage->stage < MESA_SHADER_MESH_STAGES &&
+       device->shader_ops->hash_state_with_hints)
+      stage->type_hints = vk_pipeline_stage_type_hints(info);
 }
 
 static VkResult
@@ -962,6 +1033,8 @@ vk_pipeline_shader_stage_to_precomp_nir(struct vk_device *device,
 
    vk_pipeline_robustness_state_fill(&device->robustness_state, rs_out,
                                      pipeline_info_pNext, info->pNext);
+   rs_out->shader_64bit_indexing =
+      (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT) != 0;
 
    const struct nir_shader_compiler_options *nir_options =
       ops->get_nir_options(device->physical, stage, rs_out);
@@ -1190,6 +1263,20 @@ get_push_range_for_stage(struct vk_pipeline_layout *pipeline_layout,
 struct vk_graphics_pipeline {
    struct vk_pipeline base;
 
+   /* Hot bind-path fields kept right after base before the ~2.4 KB union so
+    * vk_graphics_pipeline_cmd_bind() stays in the first two cache lines and
+    * never writes to the immutable pipeline. */
+   uint32_t stage_count;
+   /* Copy of linked.dynamic.set for fast static-state-changed checks. */
+   BITSET_DECLARE(dynamic_set, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   /* Canonical per-device ID shared by linked pipelines with byte-identical
+    * dynamic state, plus the 64-bit hash fallback when a representative was
+    * evicted or destroyed. */
+   uint64_t dynamic_state_id;
+   uint64_t dynamic_hash;
+   /* Direct stage -> shader map indexed by mesa_shader_stage. */
+   struct vk_shader *stage_shaders[MESA_SHADER_MESH_STAGES];
+
    union {
       struct {
          struct vk_graphics_pipeline_all_state all_state;
@@ -1200,16 +1287,41 @@ struct vk_graphics_pipeline {
          struct vk_vertex_input_state _dynamic_vi;
          struct vk_sample_locations_state _dynamic_sl;
          struct vk_dynamic_graphics_state dynamic;
-         uint64_t dynamic_hash;
+         /* 1-based slot index in device->dynamic_state_ids.reps[], or 0 if
+          * not currently registered as a representative. */
+         uint16_t dynamic_id_slot_plus1;
       } linked;
    };
 
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *set_layouts[MESA_VK_MAX_DESCRIPTOR_SETS];
 
-   uint32_t stage_count;
    struct vk_pipeline_stage stages[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
 };
+
+static void
+vk_graphics_pipeline_unregister_dynamic_state_id(struct vk_device *device,
+                                                 struct vk_graphics_pipeline *p)
+{
+   if (p->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
+      return;
+
+   if (__atomic_load_n(&p->linked.dynamic_id_slot_plus1,
+                       __ATOMIC_ACQUIRE) == 0)
+      return;
+
+   simple_mtx_lock(&device->dynamic_state_ids.lock);
+   const uint16_t slot_plus1 =
+      __atomic_load_n(&p->linked.dynamic_id_slot_plus1, __ATOMIC_RELAXED);
+   if (slot_plus1 != 0) {
+      const uint32_t slot = slot_plus1 - 1;
+      assert(slot < VK_DYNAMIC_STATE_ID_TABLE_SIZE);
+      assert(device->dynamic_state_ids.reps[slot] == p);
+      device->dynamic_state_ids.reps[slot] = NULL;
+      __atomic_store_n(&p->linked.dynamic_id_slot_plus1, 0, __ATOMIC_RELAXED);
+   }
+   simple_mtx_unlock(&device->dynamic_state_ids.lock);
+}
 
 static void
 vk_graphics_pipeline_destroy(struct vk_device *device,
@@ -1218,6 +1330,8 @@ vk_graphics_pipeline_destroy(struct vk_device *device,
 {
    struct vk_graphics_pipeline *gfx_pipeline =
       container_of(pipeline, struct vk_graphics_pipeline, base);
+
+   vk_graphics_pipeline_unregister_dynamic_state_id(device, gfx_pipeline);
 
    for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++)
       vk_pipeline_stage_finish(device, &gfx_pipeline->stages[i]);
@@ -1230,40 +1344,46 @@ vk_graphics_pipeline_destroy(struct vk_device *device,
    vk_pipeline_free(device, pAllocator, pipeline);
 }
 
+static_assert(VK_SHADER_STAGE_VERTEX_BIT == BITFIELD_BIT(MESA_SHADER_VERTEX), "");
+static_assert(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT == BITFIELD_BIT(MESA_SHADER_TESS_CTRL), "");
+static_assert(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT == BITFIELD_BIT(MESA_SHADER_TESS_EVAL), "");
+static_assert(VK_SHADER_STAGE_GEOMETRY_BIT == BITFIELD_BIT(MESA_SHADER_GEOMETRY), "");
+static_assert(VK_SHADER_STAGE_FRAGMENT_BIT == BITFIELD_BIT(MESA_SHADER_FRAGMENT), "");
+static_assert(VK_SHADER_STAGE_TASK_BIT_EXT == BITFIELD_BIT(MESA_SHADER_TASK), "");
+static_assert(VK_SHADER_STAGE_MESH_BIT_EXT == BITFIELD_BIT(MESA_SHADER_MESH), "");
+
+static inline VkShaderStageFlags
+vk_device_supported_gfx_stages(const struct vk_device *device)
+{
+   if (likely(device->supported_gfx_stages != 0))
+      return device->supported_gfx_stages;
+
+   const struct vk_features *features = &device->physical->supported_features;
+   VkShaderStageFlags stages =
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+   if (features->tessellationShader) {
+      stages |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+   }
+   if (features->geometryShader)
+      stages |= VK_SHADER_STAGE_GEOMETRY_BIT;
+   if (features->taskShader)
+      stages |= VK_SHADER_STAGE_TASK_BIT_EXT;
+   if (features->meshShader)
+      stages |= VK_SHADER_STAGE_MESH_BIT_EXT;
+   return stages;
+}
+
 static bool
 vk_device_supports_stage(struct vk_device *device,
                          mesa_shader_stage stage)
 {
-   const struct vk_features *features = &device->physical->supported_features;
-
-   switch (stage) {
-   case MESA_SHADER_VERTEX:
-   case MESA_SHADER_FRAGMENT:
-   case MESA_SHADER_COMPUTE:
+   if (stage == MESA_SHADER_COMPUTE)
       return true;
-   case MESA_SHADER_TESS_CTRL:
-   case MESA_SHADER_TESS_EVAL:
-      return features->tessellationShader;
-   case MESA_SHADER_GEOMETRY:
-      return features->geometryShader;
-   case MESA_SHADER_TASK:
-      return features->taskShader;
-   case MESA_SHADER_MESH:
-      return features->meshShader;
-   default:
-      return false;
-   }
+   if ((unsigned)stage < MESA_SHADER_MESH_STAGES)
+      return (vk_device_supported_gfx_stages(device) & BITFIELD_BIT(stage)) != 0;
+   return false;
 }
-
-static const mesa_shader_stage all_gfx_stages[] = {
-   MESA_SHADER_VERTEX,
-   MESA_SHADER_TESS_CTRL,
-   MESA_SHADER_TESS_EVAL,
-   MESA_SHADER_GEOMETRY,
-   MESA_SHADER_TASK,
-   MESA_SHADER_MESH,
-   MESA_SHADER_FRAGMENT,
-};
 
 static uint64_t
 vk_graphics_pipeline_dynamic_hash(const struct vk_graphics_pipeline *p)
@@ -1318,6 +1438,67 @@ vk_graphics_pipeline_dynamic_equal(const struct vk_graphics_pipeline *a,
    return true;
 }
 
+/* Assign a canonical per-device ID for linked pipelines with byte-identical
+ * dynamic state so vk_graphics_pipeline_cmd_bind() can test equality with a
+ * single read-only 64-bit comparison (no writes or atomic ping-pong on
+ * immutable VkPipeline objects). */
+static void
+vk_graphics_pipeline_assign_dynamic_state_id(struct vk_device *device,
+                                             struct vk_graphics_pipeline *p)
+{
+   const uint32_t mask = VK_DYNAMIC_STATE_ID_TABLE_SIZE - 1;
+   const uint32_t start = (uint32_t)p->dynamic_hash & mask;
+   const uint32_t max_probes = 8;
+
+   simple_mtx_lock(&device->dynamic_state_ids.lock);
+
+   int empty_slot = -1;
+   for (uint32_t i = 0; i < max_probes; i++) {
+      const uint32_t slot = (start + i) & mask;
+      struct vk_graphics_pipeline *rep = device->dynamic_state_ids.reps[slot];
+      if (rep == NULL) {
+         if (empty_slot < 0)
+            empty_slot = (int)slot;
+         continue;
+      }
+      if (rep->dynamic_hash == p->dynamic_hash &&
+          vk_graphics_pipeline_dynamic_equal(rep, p)) {
+         p->dynamic_state_id = rep->dynamic_state_id;
+         simple_mtx_unlock(&device->dynamic_state_ids.lock);
+         return;
+      }
+   }
+
+   p->dynamic_state_id = ++device->dynamic_state_ids.next_id;
+   const uint32_t target = empty_slot >= 0 ? (uint32_t)empty_slot : start;
+   struct vk_graphics_pipeline *evicted = device->dynamic_state_ids.reps[target];
+   device->dynamic_state_ids.reps[target] = p;
+   __atomic_store_n(&p->linked.dynamic_id_slot_plus1,
+                    (uint16_t)(target + 1), __ATOMIC_RELEASE);
+   if (evicted != NULL) {
+      __atomic_store_n(&evicted->linked.dynamic_id_slot_plus1, 0,
+                       __ATOMIC_RELEASE);
+   }
+
+   simple_mtx_unlock(&device->dynamic_state_ids.lock);
+}
+
+static inline bool
+vk_graphics_pipeline_static_state_changed(
+   const struct vk_command_buffer *cmd_buffer,
+   const struct vk_graphics_pipeline *gfx_pipeline)
+{
+   for (unsigned i = 0;
+        i < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+        ++i) {
+      if (cmd_buffer->dynamic_graphics_state
+             .changed_since_pipeline_bind[i] &
+          gfx_pipeline->dynamic_set[i])
+         return true;
+   }
+   return false;
+}
+
 static void
 vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
                               struct vk_pipeline *pipeline)
@@ -1326,7 +1507,13 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
    const struct vk_device_shader_ops *ops = device->shader_ops;
 
    struct vk_graphics_pipeline *gfx_pipeline = NULL;
-   struct vk_shader *stage_shader[MESA_SHADER_MESH_STAGES] = { NULL, };
+
+   /* The pipeline the shader-diff and dynamic-state skip below compare
+    * against.  Read it before cmd_bind_shaders(): a driver may forget the
+    * last pipeline while it binds this one's stages, which says nothing
+    * about the shaders or dynamic state that pipeline left behind. */
+   const struct vk_pipeline *const prev_pipeline =
+      cmd_buffer->last_graphics_pipeline;
    if (pipeline != NULL) {
       assert(pipeline->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
       assert(!(pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
@@ -1336,71 +1523,65 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
        * no intervening command changed state which is static in this
        * pipeline.  Changes to states this pipeline declared dynamic do not
        * require rebinding its shaders or walking its fixed-state snapshot. */
-      if (cmd_buffer->last_graphics_pipeline == pipeline) {
-         bool static_state_changed = false;
-         for (unsigned i = 0;
-              i < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
-              ++i) {
-            if (cmd_buffer->dynamic_graphics_state
-                   .changed_since_pipeline_bind[i] &
-                gfx_pipeline->linked.dynamic.set[i]) {
-               static_state_changed = true;
-               break;
-            }
-         }
-         if (likely(!static_state_changed))
-            return;
-      }
-
-      for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++) {
-         struct vk_shader *shader = gfx_pipeline->stages[i].shader;
-         stage_shader[shader->stage] = shader;
-      }
+      if (prev_pipeline == pipeline &&
+          likely(!vk_graphics_pipeline_static_state_changed(cmd_buffer,
+                                                            gfx_pipeline)))
+         return;
    }
+
+   const VkShaderStageFlags vk_stages =
+      vk_device_supported_gfx_stages(device);
 
    uint32_t stage_count = 0;
-   mesa_shader_stage stages[ARRAY_SIZE(all_gfx_stages)];
-   struct vk_shader *shaders[ARRAY_SIZE(all_gfx_stages)];
+   mesa_shader_stage stages[MESA_SHADER_MESH_STAGES];
+   struct vk_shader *shaders[MESA_SHADER_MESH_STAGES];
 
-   VkShaderStageFlags vk_stages = 0;
-   for (uint32_t i = 0; i < ARRAY_SIZE(all_gfx_stages); i++) {
-      mesa_shader_stage stage = all_gfx_stages[i];
-      if (!vk_device_supports_stage(device, stage)) {
-         assert(stage_shader[stage] == NULL);
-         continue;
+   if (prev_pipeline != NULL && gfx_pipeline != NULL) {
+      const struct vk_graphics_pipeline *prev =
+         container_of(prev_pipeline, struct vk_graphics_pipeline, base);
+      const uint32_t active_mask =
+         prev->base.stages | gfx_pipeline->base.stages;
+      assert((active_mask & ~vk_stages) == 0);
+      u_foreach_bit(stage, active_mask) {
+         struct vk_shader *shader = gfx_pipeline->stage_shaders[stage];
+         if (prev->stage_shaders[stage] != shader) {
+            stages[stage_count] = stage;
+            shaders[stage_count] = shader;
+            stage_count++;
+         }
       }
-
-      vk_stages |= mesa_to_vk_shader_stage(stage);
-
-      stages[stage_count] = stage;
-      shaders[stage_count] = stage_shader[stage];
-      stage_count++;
+      if (stage_count > 0)
+         ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
+   } else {
+      assert(gfx_pipeline == NULL ||
+             (gfx_pipeline->base.stages & ~vk_stages) == 0);
+      u_foreach_bit(stage, vk_stages) {
+         stages[stage_count] = stage;
+         shaders[stage_count] =
+            gfx_pipeline != NULL ? gfx_pipeline->stage_shaders[stage] : NULL;
+         stage_count++;
+      }
+      ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
    }
-   ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
 
    if (gfx_pipeline != NULL) {
       cmd_buffer->pipeline_shader_stages |= vk_stages;
       bool skip_dyn_copy = false;
-      if (cmd_buffer->last_graphics_pipeline != NULL &&
+      if (prev_pipeline != NULL &&
           ops->cmd_set_dynamic_graphics_state ==
              vk_cmd_set_dynamic_graphics_state) {
          const struct vk_graphics_pipeline *prev = container_of(
-            cmd_buffer->last_graphics_pipeline, struct vk_graphics_pipeline, base);
-         if (prev->linked.dynamic_hash == gfx_pipeline->linked.dynamic_hash) {
-            bool static_changed = false;
-            for (unsigned i = 0;
-                 i < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
-                 ++i) {
-               if (cmd_buffer->dynamic_graphics_state
-                      .changed_since_pipeline_bind[i] &
-                   gfx_pipeline->linked.dynamic.set[i]) {
-                  static_changed = true;
-                  break;
-               }
-            }
-            if (likely(!static_changed) &&
-                vk_graphics_pipeline_dynamic_equal(prev, gfx_pipeline))
-               skip_dyn_copy = true;
+            prev_pipeline, struct vk_graphics_pipeline, base);
+         if (prev->dynamic_state_id != 0 &&
+             prev->dynamic_state_id == gfx_pipeline->dynamic_state_id) {
+            skip_dyn_copy = !vk_graphics_pipeline_static_state_changed(
+               cmd_buffer, gfx_pipeline);
+         } else if (unlikely(prev->dynamic_hash ==
+                             gfx_pipeline->dynamic_hash) &&
+                    !vk_graphics_pipeline_static_state_changed(
+                       cmd_buffer, gfx_pipeline) &&
+                    vk_graphics_pipeline_dynamic_equal(prev, gfx_pipeline)) {
+            skip_dyn_copy = true;
          }
       }
       if (!skip_dyn_copy) {
@@ -1443,6 +1624,9 @@ vk_pipeline_to_shader_flags(VkPipelineCreateFlags2KHR pipeline_flags,
    if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
       shader_flags |= VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
    }
+
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT)
+      shader_flags |= VK_SHADER_CREATE_64_BIT_INDEXING_BIT_EXT;
 
    /* Independent sets has no impact on compute shaders since there is only
     * ever one shader in the pipeline.
@@ -1856,7 +2040,10 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
          _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
       }
 
-      uint32_t hash_hints = 0;
+      uint32_t hash_hints = info->stages[info->partition[p]].type_hints;
+      for (uint32_t i = info->partition[p] + 1; i < info->partition[p + 1]; i++)
+         hash_hints &= info->stages[i].type_hints;
+
       if (ops->hash_state_with_hints != NULL &&
           (info->part_stages[p] & VK_SHADER_STAGE_FRAGMENT_BIT)) {
          const struct vk_pipeline_stage *fs_stage =
@@ -2191,6 +2378,7 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
                vk_pipeline_stage_precomp_internal_flags(stage, stage->create_info) |
                internal_flags,
             .next_stage_mask = next_stage,
+            .hash_hints = stage->type_hints,
             .nir = nir,
             .robustness = &stage_rs[i],
             .set_layout_count = compile_info->set_layout_count,
@@ -2407,10 +2595,8 @@ vk_graphics_pipeline_get_shader(struct vk_pipeline *pipeline,
    struct vk_graphics_pipeline *gfx_pipeline =
       container_of(pipeline, struct vk_graphics_pipeline, base);
 
-   for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++) {
-      if (gfx_pipeline->stages[i].stage == stage)
-         return gfx_pipeline->stages[i].shader;
-   }
+   if ((unsigned)stage < ARRAY_SIZE(gfx_pipeline->stage_shaders))
+      return gfx_pipeline->stage_shaders[stage];
 
    return NULL;
 }
@@ -2471,13 +2657,14 @@ vk_create_graphics_pipeline(struct vk_device *device,
       pCreateInfo);
 
    /* For pipeline libraries, the state is stored in the pipeline */
-   if (!(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
+   if (!is_library) {
       pipeline->linked.dynamic.vi = &pipeline->linked._dynamic_vi;
       pipeline->linked.dynamic.ms.sample_locations =
          &pipeline->linked._dynamic_sl;
       vk_dynamic_graphics_state_fill(&pipeline->linked.dynamic, &state_tmp);
-      pipeline->linked.dynamic_hash =
-         vk_graphics_pipeline_dynamic_hash(pipeline);
+      memcpy(pipeline->dynamic_set, pipeline->linked.dynamic.set,
+             sizeof(pipeline->dynamic_set));
+      pipeline->dynamic_hash = vk_graphics_pipeline_dynamic_hash(pipeline);
    }
 
    if (bin_info != NULL && bin_info->binaryCount > 0) {
@@ -2580,9 +2767,18 @@ vk_create_graphics_pipeline(struct vk_device *device,
 
    pipeline->stage_count = compile_info.stage_count;
    for (uint32_t i = 0; i < compile_info.stage_count; i++) {
-      pipeline->base.stages |= mesa_to_vk_shader_stage(compile_info.stages[i].stage);
+      const mesa_shader_stage stage = compile_info.stages[i].stage;
+      pipeline->base.stages |= mesa_to_vk_shader_stage(stage);
       pipeline->stages[i] = vk_pipeline_stage_clone(&compile_info.stages[i]);
+      if (pipeline->stages[i].shader != NULL) {
+         assert(pipeline->stages[i].shader->stage == stage);
+         assert((unsigned)stage < ARRAY_SIZE(pipeline->stage_shaders));
+         pipeline->stage_shaders[stage] = pipeline->stages[i].shader;
+      }
    }
+
+   if (!is_library)
+      vk_graphics_pipeline_assign_dynamic_state_id(device, pipeline);
 
    /* Throw away precompiled shaders unless the client explicitly asks us to
     * keep them.
@@ -2800,9 +2996,15 @@ vk_get_compute_pipeline_compile_info(struct vk_pipeline_stage *stage,
       _mesa_blake3_update(&blake3_ctx, &internal_flags, sizeof(internal_flags));
 
       blake3_hash features_blake3;
-      ops->hash_state(device->physical, NULL /* state */,
-                      &device->enabled_features, VK_SHADER_STAGE_COMPUTE_BIT,
-                      features_blake3);
+      if (ops->hash_state_with_hints) {
+         ops->hash_state_with_hints(device->physical, NULL,
+                                    &device->enabled_features,
+                                    VK_SHADER_STAGE_COMPUTE_BIT,
+                                    stage->type_hints, features_blake3);
+      } else {
+         ops->hash_state(device->physical, NULL, &device->enabled_features,
+                         VK_SHADER_STAGE_COMPUTE_BIT, features_blake3);
+      }
       _mesa_blake3_update(&blake3_ctx, features_blake3, sizeof(features_blake3));
 
       if (pipeline_layout != NULL) {
@@ -2832,7 +3034,10 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
                                   bool *cache_hit)
 {
    VkResult result;
+   struct vk_pipeline_cache *shared = device->mem_cache;
+   const bool claim = cache && shared && shared->object_cache;
 
+lookup:
    if (cache != NULL) {
       struct vk_pipeline_cache_object *cache_obj =
          vk_pipeline_cache_lookup_object(cache, stage->shader_key,
@@ -2849,6 +3054,13 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
       return VK_PIPELINE_COMPILE_REQUIRED;
 
+   /* As for graphics, only wait for a matching key. Retry the lookup after
+    * the compiler publishes the shader or releases a failed claim.
+    */
+   if (claim && !vk_pipeline_cache_begin_compile(shared, stage->shader_key,
+                                                  sizeof(stage->shader_key)))
+      goto lookup;
+
    struct vk_pipeline_robustness_state rs;
    struct vk_sampler_state_array embedded_samplers;
    nir_shader *nir;
@@ -2858,7 +3070,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
                                                     &rs, &embedded_samplers,
                                                     &nir);
    if (result != VK_SUCCESS)
-      return result;
+      goto done;
 
    const VkPushConstantRange *push_range =
       get_push_range_for_stage(pipeline_layout, MESA_SHADER_COMPUTE);
@@ -2880,6 +3092,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
          vk_pipeline_stage_precomp_internal_flags(stage, stage_info) |
          internal_flags,
       .next_stage_mask = 0,
+      .hash_hints = stage->type_hints,
       .nir = nir,
       .robustness = &rs,
       .set_layout_count = pipeline_layout ? pipeline_layout->set_count : 0,
@@ -2896,7 +3109,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
                                &device->alloc, &shader);
    vk_sampler_state_array_finish(&embedded_samplers);
    if (result != VK_SUCCESS)
-      return result;
+      goto done;
 
    vk_shader_init_cache_obj(device, shader, &stage->shader_key,
                             sizeof(stage->shader_key));
@@ -2907,7 +3120,11 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
 
    stage->shader = vk_shader_from_cache_obj(cache_obj);
 
-   return VK_SUCCESS;
+done:
+   if (claim)
+      vk_pipeline_cache_end_compile(shared, stage->shader_key,
+                                    sizeof(stage->shader_key));
+   return result;
 }
 
 static VkResult

@@ -100,3 +100,120 @@ TEST(ShuffleUniformIndex, BallotLeavingWaterfallLoopIsNotUniform)
       ralloc_free(b.shader);
    }
 }
+
+/* A nonmatching lane must retry the same node without observable effects.
+ * Inspect the record index since generic lowering may also remove the
+ * read_first_invocation, replacing it with other subgroup operations.
+ */
+TEST(IndependentWalk, RecordIndex)
+{
+   glsl_type_singleton_init_or_ref();
+   enum variant {
+      Plain, NestedIf, ZeroEntry, Volatile, Mutable, SkipChanges,
+      ExtraRead, ExtraExit, OutsideIndex, CrossLane, VisibleStore, Internal,
+      FixedTex, VaryTex, HoistedTex, ExplicitTex, FixedBuffer, VaryBuffer,
+      VaryReindex, ExplicitBuffer
+   };
+   for (int v = Plain; v <= ExplicitBuffer; ++v) {
+      SCOPED_TRACE(int(v));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "record index");
+      b.shader->info.internal = v == Internal;
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_imm_int(&b, 0);
+      nir_def *init = nir_imm_int(&b, v == ZeroEntry ? 0 : 1);
+
+      /* The equality guard groups lanes by descriptor. Both the selector
+       * and the entire dereference can have been hoisted out of the loop.
+       */
+      nir_def *selector = nir_iand_imm(&b, lane, 1);
+      nir_deref_instr *array = nullptr, *sampler = nullptr;
+      if (v >= FixedTex && v <= ExplicitTex) {
+         auto *st = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+         auto *var = nir_variable_create(b.shader, nir_var_uniform,
+                                         glsl_array_type(st, 2, 0), "samplers");
+         array = nir_build_deref_var(&b, var);
+         if (v == HoistedTex)
+            sampler = nir_build_deref_array(&b, array, selector);
+      } else if (v >= FixedBuffer) {
+         auto type = nir_descriptor_type_storage_buffer;
+         nir_def *idx = v == FixedBuffer || v == VaryReindex ? base : selector;
+         nir_def *res = nir_vulkan_resource_index(&b, 1, 32, idx, 0, 0, type,
+            nir_resource_type_read_only_storage_buffer);
+         if (v == VaryReindex)
+            res = nir_vulkan_resource_reindex(&b, 32, res, selector, type);
+         base = nir_load_vulkan_descriptor(&b, 1, 32, res, type);
+      }
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, pre, init);
+      nir_block *header = nir_cursor_current_block(b.cursor);
+      nir_def *key = v >= FixedTex ? selector : nir_ixor(&b, lane, &phi->def);
+      nir_def *pick = nir_read_first_invocation(&b, key);
+      nir_def *cond = nir_ieq(&b, key, pick);
+      nir_def *skip = v == SkipChanges ? lane : &phi->def;
+      nir_deref_instr *ptr = nir_build_deref_cast(
+         &b, base, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_deref_instr *index = NULL;
+      if (v == OutsideIndex)
+         index = nir_build_deref_ptr_as_array(&b, ptr, pick);
+      nir_if *guard = nir_push_if(&b, cond);
+      if (!index)
+         index = nir_build_deref_ptr_as_array(&b, ptr, pick);
+      unsigned access = v == Mutable ? 0 : ACCESS_NON_WRITEABLE;
+      if (v == ExplicitBuffer)
+         access |= ACCESS_NON_UNIFORM;
+      if (v == Volatile)
+         access |= ACCESS_VOLATILE;
+      nir_def *step = nir_load_deref_with_access(
+         &b, index, (enum gl_access_qualifier)access);
+      if (array) {
+         if (!sampler)
+            sampler = nir_build_deref_array(&b, array, v == FixedTex ? base : selector);
+         auto *t = nir_tex_instr_create(b.shader, 4);
+         t->op = nir_texop_txl;
+         t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         t->dest_type = nir_type_float32;
+         t->coord_components = 2;
+         t->texture_non_uniform = t->sampler_non_uniform = v == ExplicitTex;
+         t->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &sampler->def);
+         t->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &sampler->def);
+         t->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.5f, 0.5f));
+         t->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&t->instr, &t->def, 4, 32);
+         nir_builder_instr_insert(&b, &t->instr);
+         step = nir_iand(&b, step, nir_channel(&b, &t->def, 0));
+      }
+      if (v == CrossLane)
+         step = nir_read_first_invocation(&b, step);
+      if (v == ExtraRead)
+         step = nir_ixor(&b, step, pick);
+      if (v == VisibleStore)
+         nir_store_deref(&b, ptr, step, 1);
+      if (v == ExtraExit)
+         nir_break_if(&b, nir_ieq_imm(&b, step, 1));
+      if (v == NestedIf) {
+         nir_if *nested = nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+         nir_def *alt = nir_iand_imm(&b, step, 3);
+         nir_pop_if(&b, nested);
+         step = nir_if_phi(&b, alt, step);
+      }
+      nir_pop_if(&b, guard);
+      nir_def *next = nir_if_phi(&b, step, skip);
+      nir_break_if(&b, nir_ieq_imm(&b, next, 0));
+      nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(header), &phi->instr);
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "before record walk");
+      NIR_PASS(_, b.shader, agx_nir_lower_subgroups_for_target, false, true, false);
+      nir_validate_shader(b.shader, "after record walk");
+      EXPECT_EQ(index->arr.index.ssa == key,
+                v == Plain || v == NestedIf || v == FixedTex || v == ExplicitTex ||
+                v == FixedBuffer || v == ExplicitBuffer);
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}

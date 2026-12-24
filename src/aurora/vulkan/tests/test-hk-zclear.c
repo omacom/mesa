@@ -426,7 +426,7 @@ test_set_guards_events_duplicates_and_sparse(void)
    hk_zclear_resolve_mode(&f.dev, large, 20, true);
    assert(!pass.zclear.start_from_value);
 
-   /* Enabled on all native AGX3 and M5 chips; AGX2 and G18G stay disabled. */
+   /* Enabled on all AGX3 path chips (native AGX3, M5, and G18G); AGX2 stays disabled. */
    f.dev.dev.chip = AGX_CHIP_G15G;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G15S;
@@ -435,8 +435,6 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17P;
    assert(hk_zclear_device_enabled(&f.dev));
-   f.dev.dev.chip = AGX_CHIP_G18G;
-   assert(!hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G13G;
    assert(!hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17G;
@@ -447,6 +445,21 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17D;
    assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   assert(hk_zclear_device_enabled(&f.dev));
+
+   /* Mid-recording deferred-clear flushes stay excluded from hk_zclear_set(),
+    * while flushes at vkEndCommandBuffer() (deferred_clear_flushing_at_end)
+    * record the layer for cross-CB passes in the same submission. */
+   struct hk_cmd_buffer cb_defer;
+   init_cmd(&cb_defer, &f.dev, true);
+   cb_defer.state.deferred_clear_flushing = true;
+   record_fast_clear(&cb_defer, &f.img, 0, 1, 0x3f800000u);
+   assert(cb_defer.zclear.layer_count == 0);
+   cb_defer.state.deferred_clear_flushing_at_end = true;
+   record_fast_clear(&cb_defer, &f.img, 0, 1, 0x3f800000u);
+   assert(cb_defer.zclear.layer_count == 1);
+   assert(cb_defer.zclear.layers[0].value == 0x3f800000u);
 }
 
 static void

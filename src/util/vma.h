@@ -28,6 +28,7 @@
 #include <stdio.h>
 
 #include "list.h"
+#include "rb_tree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,7 @@ extern "C" {
 
 struct util_vma_heap {
    struct list_head holes;
+   struct rb_tree holes_tree;
 
    /** Total size of free memory. */
    uint64_t free_size;

@@ -722,5 +722,55 @@ main(void)
       ralloc_free(s);
    }
 
+   /* Straight-line integer compute shader: dw_conv_3x3, hoist_fanin_alu,
+    * narrow_subword_loads, and uniform_matmul must all fast-out without
+    * computing dominance/divergence/block_index metadata. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave4_fastouts_straight");
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_store_global(&b, nir_iadd(&b, x, y), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 4);
+      nir_validate_shader(b.shader, "before wave4 straight fastouts");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      CHECK(!agx_nir_opt_dw_conv_3x3(b.shader));
+      CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      CHECK(!agx_nir_opt_hoist_fanin_alu(b.shader));
+      CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      CHECK(!agx_nir_opt_narrow_subword_loads(b.shader));
+      CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      CHECK(!agx_nir_opt_uniform_matmul(b.shader, false));
+      CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Single-loop compute shader (no nested loop): dw_conv_3x3 must fast-out
+    * without computing dominance/divergence/block_index metadata. */
+   {
+      nir_builder bl = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave4_fastouts_single_loop");
+      nir_def *a = nir_load_preamble(&bl, 1, 32, .base = 0);
+      nir_loop *loop = nir_push_loop(&bl);
+      nir_store_global(&bl, a, nir_imm_int64(&bl, 0x1000), .align_mul = 4);
+      nir_jump(&bl, nir_jump_break);
+      nir_pop_loop(&bl, loop);
+      nir_validate_shader(bl.shader, "before wave4 single-loop fastouts");
+
+      bl.impl->valid_metadata = nir_metadata_none;
+      CHECK(!agx_nir_opt_dw_conv_3x3(bl.shader));
+      CHECK(bl.impl->valid_metadata == nir_metadata_none);
+
+      ralloc_free(bl.shader);
+   }
+
    return failures ? 1 : 0;
 }

@@ -93,10 +93,11 @@ already_flushed(struct set *flushed, nir_def *def)
 }
 
 static void
-mark_flushed(struct set *flushed, nir_def *def)
+mark_flushed(struct set **flushed, nir_def *def)
 {
-   if (flushed)
-      _mesa_set_add(flushed, def);
+   if (!*flushed)
+      *flushed = _mesa_pointer_set_create(NULL);
+   _mesa_set_add(*flushed, def);
 }
 
 static bool
@@ -189,7 +190,7 @@ agx_nir_lower_fp16_ftz_early(nir_shader *nir)
 static bool
 agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   struct set *flushed = data;
+   struct set **flushed = data;
    bool progress = false;
 
    if (instr->type == nir_instr_type_alu) {
@@ -200,7 +201,7 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
          b->cursor = nir_before_instr(&alu->instr);
          nir_def *src = nir_mov_alu(b, alu->src[0], alu->def.num_components);
          nir_def *res =
-            already_flushed(flushed, alu->src[0].src.ssa)
+            already_flushed(*flushed, alu->src[0].src.ssa)
                ? src
                : flush_fp16(b, src);
          mark_flushed(flushed, res);
@@ -218,7 +219,7 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
             if (!fp16_type(info->input_types[i],
                            nir_src_bit_size(alu->src[i].src)))
                continue;
-            if (already_flushed(flushed, alu->src[i].src.ssa))
+            if (already_flushed(*flushed, alu->src[i].src.ssa))
                continue;
 
             b->cursor = nir_before_instr(&alu->instr);
@@ -235,7 +236,7 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
       if (!fp16_type(info->output_type, alu->def.bit_size))
          return progress;
 
-      if (sign_op && already_flushed(flushed, alu->src[0].src.ssa)) {
+      if (sign_op && already_flushed(*flushed, alu->src[0].src.ssa)) {
          mark_flushed(flushed, &alu->def);
          return progress;
       }
@@ -277,10 +278,10 @@ agx_nir_lower_fp16_ftz(nir_shader *nir)
    if (!nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 16))
       return false;
 
-   struct set *flushed = _mesa_pointer_set_create(NULL);
+   struct set *flushed = NULL;
    bool progress = nir_shader_instructions_pass(
       nir, agx_lower_fp16_ftz_instr,
-      nir_metadata_block_index | nir_metadata_dominance, flushed);
+      nir_metadata_block_index | nir_metadata_dominance, &flushed);
    if (flushed)
       _mesa_set_destroy(flushed, NULL);
    return progress;

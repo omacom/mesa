@@ -279,7 +279,9 @@ hk_mip_level_through_pbe(enum agx_chip chip, uint32_t width, uint32_t height)
 static inline bool
 hk_g17p_block_mip_supported(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) ||
+          (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 &&
+           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
 }
 
 /* Whether a compressed mip blit level should fall back to a render pass
@@ -299,6 +301,73 @@ hk_compressed_mip_level_through_pbe(enum agx_chip chip, uint32_t src_width,
       return false;
    return hk_mip_level_through_pbe(chip, width, height);
 }
+
+/* Whether a format is eligible for the HAL200/AGX3B (or AGX2 compressed)
+ * compute mip blit path. UNORM8x4 is shared with AGX2; R16G16B16A16_SFLOAT
+ * is native AGX3B/Gen9 only (8 B/texel raw GPU-tiled write + 16x16
+ * uncompressed metadata mark). */
+static inline bool
+hk_g17p_mip_blit_format_supported(enum agx_chip chip, VkFormat format)
+{
+   if (format == VK_FORMAT_R8G8B8A8_UNORM ||
+       format == VK_FORMAT_B8G8R8A8_UNORM)
+      return true;
+   return agx_chip_native_agx3(chip) &&
+          format == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
+/* Format-aware PBE crossover for compressed compute mip blits.
+ * R16G16B16A16_SFLOAT does not use the 4 B/texel compute block-mip PBE path,
+ * so levels at or above the raw-compute crossover stay on a render pass while
+ * smaller levels (such as 1x1..256x256 cubemap mips) run in compute. */
+static inline bool
+hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
+                                                VkFormat format,
+                                                uint32_t src_width,
+                                                uint32_t src_height,
+                                                uint32_t width,
+                                                uint32_t height)
+{
+   if (format == VK_FORMAT_R16G16B16A16_SFLOAT)
+      return hk_mip_level_through_pbe(chip, width, height);
+   return hk_compressed_mip_level_through_pbe(chip, src_width, src_height,
+                                              width, height);
+}
+
+/* Bitwise-exact channel packing modes for HAL200/AGX3B compute copies from a
+ * losslessly compressed colour source into an uncompressed destination. Every
+ * admitted mode uses the canonical UINT view of the source's AIL compression
+ * channel class (ail_is_view_compatible()), preserving all bit patterns
+ * including non-canonical NaNs, subnormals, and negative SNORM encodings. */
+enum hk_g17p_comp_src_copy_mode {
+   HK_G17P_COMP_SRC_COPY_UNSUPPORTED = 0,
+   HK_G17P_COMP_SRC_COPY_R8,
+   HK_G17P_COMP_SRC_COPY_R8G8,
+   HK_G17P_COMP_SRC_COPY_R16,
+   HK_G17P_COMP_SRC_COPY_R8G8B8A8,
+   HK_G17P_COMP_SRC_COPY_R16G16,
+   HK_G17P_COMP_SRC_COPY_R32,
+   HK_G17P_COMP_SRC_COPY_R10G10B10A2,
+   HK_G17P_COMP_SRC_COPY_R16G16B16A16,
+   HK_G17P_COMP_SRC_COPY_R32G32,
+   HK_G17P_COMP_SRC_COPY_R32G32B32A32,
+};
+
+/* Map a compressed colour source format to its bitwise-exact integer view
+ * format, packing mode, and element byte size for HAL200/AGX3B compute
+ * compressed-src -> uncompressed-dst copies. Returns false for formats
+ * without an integer canonical compression view (e.g. R5G6B5, B10G11R11,
+ * E5B9G9R9) or non-colour formats. */
+bool hk_g17p_comp_src_copy_format(VkFormat src_format,
+                                  enum hk_g17p_comp_src_copy_mode *mode_out,
+                                  VkFormat *view_format_out,
+                                  uint32_t *blocksize_B_out);
+
+/* Return true when two GPU virtual address ranges [a_addr, a_addr + a_size)
+ * and [b_addr, b_addr + b_size) overlap, or when either range is unbound,
+ * empty, or overflows 64-bit addressing. */
+bool hk_g17p_va_ranges_overlap(uint64_t a_addr, uint64_t a_size,
+                               uint64_t b_addr, uint64_t b_size);
 
 /* The 16x16 metadata tiles of one compressed level, as libagx_fast_clear
  * indexes them: the low bits of both tile coordinates interleave (X in the

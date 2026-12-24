@@ -165,6 +165,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .SampleMaskPostDepthCoverage = true,
    .SampleRateShading = true,
    .Shader = true,
+   .Shader64BitIndexingEXT = true,
    .ShaderClockKHR = true,
    .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
@@ -4788,7 +4789,16 @@ vtn_handle_composite(struct vtn_builder *b, SpvOp opcode,
 
    case SpvOpCopyLogical: {
       struct vtn_type *dest_type = vtn_get_value_type(b, w[2]);
-      vtn_assert(vtn_types_compatible(b, vtn_get_value_type(b, w[3]), dest_type));
+      struct vtn_value *src_val = vtn_untyped_value(b, w[3]);
+      vtn_assert(vtn_types_compatible(b, src_val->type, dest_type));
+      if (src_val->value_type == vtn_value_type_constant ||
+          src_val->value_type == vtn_value_type_undef) {
+         struct vtn_value *dst_val = vtn_push_value(b, w[2], src_val->value_type);
+         dst_val->constant = src_val->constant;
+         dst_val->is_null_constant = src_val->is_null_constant;
+         dst_val->is_undef_constant = src_val->is_undef_constant;
+         return;
+      }
       ssa = vtn_composite_copy_logical(b, vtn_ssa_value(b, w[3]), dest_type);
       break;
    }
@@ -5556,6 +5566,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
 
    case SpvExecutionModeMaximallyReconvergesKHR:
       b->shader->info.maximally_reconverges = true;
+      break;
+
+   case SpvExecutionModeShader64BitIndexingEXT:
+      b->shader->info.shader_64bit_indexing = true;
       break;
 
    case SpvExecutionModeLocalSizeId:
@@ -7906,7 +7920,10 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
                  members[i].location == SYSTEM_VALUE_SAMPLE_POS))
                b->shader->info.fs.uses_sample_shading = true;
 
-            if (members[i].mode == nir_var_shader_in && members[i].sample)
+            /* This includes the barycentric coordinate built-ins, which
+             * are system values that may be decorated with Sample.
+             */
+            if (members[i].sample)
                b->shader->info.fs.uses_sample_shading = true;
          }
       }

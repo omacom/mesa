@@ -1051,6 +1051,17 @@ agx3_g18g_compute_program_generate(
 }
 
 bool
+agx3_g18g_compute_program_template_generate(
+   const struct agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   /* Canonical GPU1 record; the G18 caller must re-encode it as agx3d. */
+   return desc && program && !desc->fragment && g18g_graphics_program_generate(
+      AGX_CHIP_G17G, desc, AGX_IOTO_G17G_PROGRAM_COMPUTE, true,
+      &program->program, program);
+}
+
+bool
 agx3_g18g_graphics_program_generate_tps(
    const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program *program)

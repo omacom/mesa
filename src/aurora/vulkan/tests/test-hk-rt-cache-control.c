@@ -803,8 +803,7 @@ read_handle_index(const uint8_t *handles, unsigned group)
  * and agx3d (G18G):
  *  - Opt 1: dynamic single-entry hit SBT fast path & constant-miss hoisting
  *  - Opt 2: per-site local rt.query variables on agx3b Gen1 RT
- *  - Opt 3: used-builtin filtering, dropped redundant guard_aabb, scratch promo
- *  - Opt 5: 64-lane 8x8 workgroups by default with HK_RT_WG_64=0 fallback */
+ *  - Opt 3: used-builtin filtering, dropped redundant guard_aabb, scratch promo */
 static void
 test_rt_pipeline_optimizations(void)
 {
@@ -906,8 +905,8 @@ test_rt_pipeline_optimizations(void)
       capture_last_nir = false;
       CHECK(captured_nir != NULL);
 
-      /* Opt 5: default workgroup is 64x1x1. */
-      CHECK(captured_nir->info.workgroup_size[0] == 32);
+      /* RT pipeline workgroup is fixed at 32x1x1 (8x4 2D tiles). */
+      CHECK(captured_nir->info.workgroup_size[0] == HK_RT_WORKGROUP_SIZE_X);
 
       uint8_t handles[ARRAY_SIZE(tri_groups) * HK_RAY_TRACING_GROUP_HANDLE_SIZE];
       CHECK(hk_GetRayTracingShaderGroupHandlesKHR(
@@ -1091,44 +1090,6 @@ test_rt_pipeline_optimizations(void)
       destroy(p);
    }
 
-   /* 3. Opt 5: HK_RT_WG_64=1 opt-in switches cleanly to 64-lane workgroup and
-    *    produces a distinct pipeline key from default 32-lane. */
-   dev.dev.chip = AGX_CHIP_G17G;
-   dev.gen1_native_rq = false;
-   dev.gen1_rq_instances = false;
-   dev.m5_native_as = true;
-   VkRayTracingPipelineCreateInfoKHR wg_ci = info(0);
-   wg_ci.stageCount = 4;
-   wg_ci.pStages = stages;
-   wg_ci.groupCount = ARRAY_SIZE(tri_groups);
-   wg_ci.pGroups = tri_groups;
-   wg_ci.maxPipelineRayRecursionDepth = 1;
-   VkPipelineCreateInfoKHR pk_ci = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
-      .pNext = &wg_ci,
-   };
-   VkPipelineBinaryKeyKHR key64 = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR,
-   };
-   VkPipelineBinaryKeyKHR key32 = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR,
-   };
-   CHECK(hk_GetPipelineKeyKHR(device, &pk_ci, &key32) == VK_SUCCESS);
-   CHECK(setenv("HK_RT_WG_64", "1", 1) == 0);
-   CHECK(hk_GetPipelineKeyKHR(device, &pk_ci, &key64) == VK_SUCCESS);
-   CHECK(key64.keySize == key32.keySize &&
-         memcmp(key64.key, key32.key, key64.keySize) != 0);
-   VkPipeline p64 = VK_NULL_HANDLE;
-   capture_last_nir = true;
-   CHECK(create(VK_NULL_HANDLE, &wg_ci, &p64) == VK_SUCCESS);
-   capture_last_nir = false;
-   CHECK(captured_nir != NULL);
-   CHECK(captured_nir->info.workgroup_size[0] == 64);
-   ralloc_free(captured_nir);
-   captured_nir = NULL;
-   destroy(p64);
-   CHECK(unsetenv("HK_RT_WG_64") == 0);
-
    dev.dev.chip = saved_chip;
    dev.gen1_native_rq = saved_gen1;
    dev.gen1_rq_instances = saved_inst;
@@ -1139,7 +1100,7 @@ test_rt_pipeline_optimizations(void)
       vk_common_DestroyShaderModule(device, mods[i], NULL);
 
    puts("PASS: RT pipeline single-hit SBT bypass, constant-miss hoisting, "
-        "agx3b per-site rt.query, used-builtin filtering, and 64-lane WG");
+        "agx3b per-site rt.query, and used-builtin filtering");
 }
 
 /* Verify that shared hit groups with distinct SBT records merge into a single
@@ -1543,7 +1504,7 @@ test_g17p_per_raygen_specialization(void)
       destroy(p);
    }
 
-   /* Legacy G13G retains single megakernel even with multiple raygen groups. */
+   /* Admitted AGX2 (G13G) also uses per-raygen kernels when multiple raygen groups exist. */
    dev.dev.chip = AGX_CHIP_G13G;
    {
       VkRayTracingPipelineCreateInfoKHR ci = info(0);
@@ -1556,8 +1517,8 @@ test_g17p_per_raygen_specialization(void)
       VkPipeline p;
       unsigned b = backends;
       CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
-      CHECK(backends == b + 1);
-      CHECK(rt(p)->shader != NULL && rt(p)->kernel_count == 0);
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
       destroy(p);
    }
 
@@ -2191,10 +2152,8 @@ test_rt_small_readonly_array_bcsel(void)
    ci.pGroups = groups;
    ci.maxPipelineRayRecursionDepth = 1;
 
-   /* 1. Default HK_M5_RT_SMALL_ARRAY_BCSEL=1 eliminates all scratch from both
-    * stages (0 load_scratch/store_scratch, scratch_size == 0) and populates
-    * the pipeline cache. */
-   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   /* 1. Always-on small-array bcsel lowering eliminates all scratch from both
+    * stages (0 load_scratch/store_scratch, scratch_size == 0). */
    VkPipeline p = VK_NULL_HANDLE;
    capture_last_nir = true;
    CHECK(create(pch, &ci, &p) == VK_SUCCESS);
@@ -2221,28 +2180,9 @@ test_rt_small_readonly_array_bcsel(void)
    captured_nir = NULL;
    destroy(p);
 
-   /* 2. Switching to HK_M5_RT_SMALL_ARRAY_BCSEL=0 MUST miss the cache (distinct
-    * cache key) and keep the dynamic scratch arrays. */
-   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   /* 2. Verify pipeline cache hit on FAIL on the cache-supported default chip. */
    VkRayTracingPipelineCreateInfoKHR fail_ci = ci;
    fail_ci.flags = FAIL;
-   CHECK(create(pch, &fail_ci, &p) == VK_PIPELINE_COMPILE_REQUIRED);
-
-   capture_last_nir = true;
-   CHECK(create(pch, &ci, &p) == VK_SUCCESS);
-   capture_last_nir = false;
-   CHECK(captured_nir != NULL);
-   CHECK(captured_nir->scratch_size >= 32);
-   CHECK(rt(p)->stages[0]->bcsel_exp == 0);
-   CHECK(rt(p)->stages[1]->bcsel_exp == 0);
-   ralloc_free(captured_nir);
-   captured_nir = NULL;
-   destroy(p);
-
-   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
-
-   /* 3. Verify cache-key isolation on the cache-supported default chip (G17P):
-    * HK_M5_RT_SMALL_ARRAY_BCSEL=1 hits on FAIL, while =0 must miss. */
    dev.dev.chip = saved_chip;
    dev.m5_native_as = saved_m5_as;
    dev.m5_rt = saved_m5_rt;
@@ -2250,14 +2190,11 @@ test_rt_small_readonly_array_bcsel(void)
    destroy(p);
    CHECK(create(pch, &fail_ci, &p) == VK_SUCCESS);
    destroy(p);
-   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
-   CHECK(create(pch, &fail_ci, &p) == VK_PIPELINE_COMPILE_REQUIRED);
-   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
 
    vk_pipeline_cache_destroy(pc, NULL);
    ralloc_free(rgen_nir);
    ralloc_free(chit_nir);
-   puts("PASS: RT stage small read-only-dynamic array bcsel lowering and cache key");
+   puts("PASS: RT stage small read-only-dynamic array bcsel lowering and pipeline cache");
 }
 
 static void

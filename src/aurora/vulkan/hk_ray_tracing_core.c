@@ -5,9 +5,7 @@
 
 #include "hk_ray_tracing_core.h"
 
-#include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 bool
 hk_rt_group_from_create_info(struct hk_ray_tracing_group *out,
@@ -306,67 +304,27 @@ hk_rt_group_stack_size(const struct hk_rt_stack_sizes *sizes,
    }
 }
 
-bool
-hk_rt_wg_64_enabled(void)
-{
-   const char *env = getenv("HK_RT_WG_64");
-   if (!env || !env[0])
-      return false;
-   if (!strcmp(env, "1") || !strcasecmp(env, "true") ||
-       !strcasecmp(env, "yes") || !strcasecmp(env, "on") ||
-       !strcasecmp(env, "y") || !strcasecmp(env, "t"))
-      return true;
-   return false;
-}
-
-uint32_t
-hk_rt_workgroup_size_x_log2(void)
-{
-   return hk_rt_wg_64_enabled() ? HK_RT_WORKGROUP_SIZE_X_64_LOG2
-                                : HK_RT_WORKGROUP_SIZE_X_32_LOG2;
-}
-
-uint32_t
-hk_rt_workgroup_size_x(void)
-{
-   return 1u << hk_rt_workgroup_size_x_log2();
-}
-
 void
-hk_rt_launch_group_count_for_wg(uint32_t width, uint32_t height, uint32_t depth,
-                                uint32_t wg_size_x_log2, uint32_t out[3])
+hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
+                         uint32_t out[3])
 {
    if (!out)
       return;
    /* Round up without overflowing: a launch of 0xffffffff rays is refused
     * by maxRayDispatchInvocationCount long before it gets here, but the
-    * arithmetic must not wrap even so.  2D/3D launches (height > 1) use 8x8
-    * tiles for 64-lane workgroups (or 8x4 for 32-lane workgroups); 1D launches
-    * (height <= 1) keep flat strips. */
-   if (wg_size_x_log2 == HK_RT_WORKGROUP_SIZE_X_64_LOG2 && height > 1) {
-      out[0] = (width >> HK_RT_TILE_2D_X_64_LOG2) +
-               ((width & (HK_RT_TILE_2D_X_64 - 1)) ? 1u : 0u);
-      out[1] = (height >> HK_RT_TILE_2D_Y_64_LOG2) +
-               ((height & (HK_RT_TILE_2D_Y_64 - 1)) ? 1u : 0u);
-      out[2] = depth;
-   } else if (wg_size_x_log2 == HK_RT_WORKGROUP_SIZE_X_32_LOG2 && height > 1) {
-      out[0] = (width >> HK_RT_TILE_2D_X_32_LOG2) +
-               ((width & (HK_RT_TILE_2D_X_32 - 1)) ? 1u : 0u);
-      out[1] = (height >> HK_RT_TILE_2D_Y_32_LOG2) +
-               ((height & (HK_RT_TILE_2D_Y_32 - 1)) ? 1u : 0u);
+    * arithmetic must not wrap even so.  2D/3D launches (height > 1) use 8x4
+    * tiles for 32-lane workgroups; 1D launches (height <= 1) keep flat
+    * 32-lane strips. */
+   if (height > 1) {
+      out[0] = (width >> HK_RT_TILE_2D_X_LOG2) +
+               ((width & (HK_RT_TILE_2D_X - 1)) ? 1u : 0u);
+      out[1] = (height >> HK_RT_TILE_2D_Y_LOG2) +
+               ((height & (HK_RT_TILE_2D_Y - 1)) ? 1u : 0u);
       out[2] = depth;
    } else {
-      const uint32_t mask = (1u << wg_size_x_log2) - 1u;
-      out[0] = (width >> wg_size_x_log2) + ((width & mask) ? 1u : 0u);
+      out[0] = (width >> HK_RT_WORKGROUP_SIZE_X_LOG2) +
+               ((width & (HK_RT_WORKGROUP_SIZE_X - 1)) ? 1u : 0u);
       out[1] = height;
       out[2] = depth;
    }
-}
-
-void
-hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
-                         uint32_t out[3])
-{
-   hk_rt_launch_group_count_for_wg(width, height, depth,
-                                   hk_rt_workgroup_size_x_log2(), out);
 }

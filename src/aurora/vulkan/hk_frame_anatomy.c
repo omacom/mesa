@@ -35,6 +35,7 @@
 #include "agx_pack.h"
 #include "aurora/libagx/query.h"
 #include "drm-uapi/asahi_drm.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_queue.h"
@@ -105,6 +106,12 @@ struct hk_frame_anatomy {
    /* Free-form notes written so far and dropped at the limit
     * (hk_frame_anatomy_note); the limit is HK_FRAME_ANATOMY_NOTES. */
    uint32_t notes, notes_dropped, note_limit;
+   bool cover_notes;
+   struct list_head cover_rejects;
+   uint32_t vs_misses[64];
+   unsigned vs_miss_count;
+   uint64_t cover_misses[5];
+   unsigned cover_miss_count;
 
    /* HK_FRAME_ANATOMY_DUMP=<dir>: each sampled fragment program's binary is
     * written once to <dir>/fs-<hash>.bin. */
@@ -169,6 +176,92 @@ hk_frame_anatomy_note(struct hk_device *dev, const char *fmt, ...)
    } else {
       fa->notes_dropped++;
    }
+   simple_mtx_unlock(&fa->lock);
+}
+
+/* Failed bindings need not have a VA-tree entry, and memory can be freed
+ * before the buffer. Snapshot the flags, never retain a memory pointer. */
+struct hk_fa_cover_reject {
+   struct list_head link;
+   uint64_t addr, size, usage;
+   uint32_t create_flags, alloc_flags, bo_flags;
+   const char *reason;
+};
+
+void
+hk_frame_anatomy_reject_buffer(struct hk_device *dev, struct hk_buffer *buf,
+                               const struct hk_device_memory *mem,
+                               uint64_t addr, const char *reason)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa->cover_notes ||
+       !(buf->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)))
+      return;
+
+   simple_mtx_lock(&fa->lock);
+   if (fa->cover_miss_count < ARRAY_SIZE(fa->cover_misses)) {
+      struct hk_fa_cover_reject *r = calloc(1, sizeof(*r));
+      if (r) {
+         r->addr = addr;
+         r->size = buf->vk.size;
+         r->usage = buf->vk.usage;
+         r->create_flags = buf->vk.create_flags;
+         r->alloc_flags = mem->vk.alloc_flags;
+         r->bo_flags = mem->bo ? mem->bo->flags : 0;
+         r->reason = reason;
+         list_add(&r->link, &fa->cover_rejects);
+         buf->cover_reject = r;
+      }
+   }
+   simple_mtx_unlock(&fa->lock);
+}
+
+void
+hk_frame_anatomy_forget_buffer(struct hk_device *dev, struct hk_buffer *buf)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa)
+      return;
+   simple_mtx_lock(&fa->lock);
+   list_del(&buf->cover_reject->link);
+   free(buf->cover_reject);
+   buf->cover_reject = NULL;
+   simple_mtx_unlock(&fa->lock);
+}
+
+void
+hk_frame_anatomy_cover_miss(struct hk_device *dev, uint64_t addr,
+                            VkBufferUsageFlags2 usage)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa->cover_notes)
+      return;
+
+   simple_mtx_lock(&fa->lock);
+   if (fa->cover_miss_count == ARRAY_SIZE(fa->cover_misses))
+      goto out;
+   for (unsigned i = 0; i < fa->cover_miss_count; ++i) {
+      if (fa->cover_misses[i] == addr)
+         goto out;
+   }
+   fa->cover_misses[fa->cover_miss_count++] = addr;
+   const struct hk_fa_cover_reject unknown = {.reason = "no_binding"};
+   const struct hk_fa_cover_reject *r = &unknown;
+   list_for_each_entry(struct hk_fa_cover_reject, candidate, &fa->cover_rejects,
+                       link) {
+      if ((candidate->usage & usage) && addr >= candidate->addr &&
+          addr - candidate->addr < candidate->size) {
+         r = candidate;
+         break;
+      }
+   }
+   fprintf(fa->file, "N cover_miss=memory va=0x%" PRIx64 " usage=0x%" PRIx64
+           " create_flags=0x%x alloc_flags=0x%x bo_flags=0x%x reject_reason=%s\n",
+           addr, r->usage, r->create_flags, r->alloc_flags, r->bo_flags, r->reason);
+   fflush(fa->file);
+out:
    simple_mtx_unlock(&fa->lock);
 }
 
@@ -380,6 +473,9 @@ hk_frame_anatomy_init(struct hk_device *dev)
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_NOTES", "HK_FRAME_ANATOMY_NOTES"),
       HK_FA_NOTE_LIMIT);
    fa->note_limit = notes > 0 ? (uint32_t)MIN2(notes, INT32_MAX) : 0;
+   fa->cover_notes = notes > 0 &&
+      os_get_option(brl_frame_anatomy_env("BRL_FRAME_ANATOMY_NOTES",
+                                          "HK_FRAME_ANATOMY_NOTES")) != NULL;
 
    fa->merge_notes = debug_get_bool_option(
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_MERGE_NOTES",
@@ -439,6 +535,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
    simple_mtx_init(&fa->lock, mtx_plain);
    util_dynarray_init(&fa->pending, NULL);
    util_dynarray_init(&fa->pools, NULL);
+   list_inithead(&fa->cover_rejects);
 
    static const char *const mode_names[] = {"all", "edges", "none"};
    fprintf(fa->file,
@@ -475,6 +572,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
    fflush(fa->file);
 
    dev->frame_anatomy = fa;
+   dev->cover_notes = fa->cover_notes;
 }
 
 void
@@ -484,6 +582,7 @@ hk_frame_anatomy_finish(struct hk_device *dev)
    if (!fa)
       return;
    dev->frame_anatomy = NULL;
+   dev->cover_notes = false;
 
    simple_mtx_lock(&fa->lock);
    hk_fa_flush(fa, dev, true);
@@ -501,6 +600,10 @@ hk_frame_anatomy_finish(struct hk_device *dev)
    agx_bo_unreference(&dev->dev, fa->ts_bo);
    util_dynarray_fini(&fa->pending);
    util_dynarray_fini(&fa->pools);
+   list_for_each_entry_safe(struct hk_fa_cover_reject, r, &fa->cover_rejects, link) {
+      list_del(&r->link);
+      free(r);
+   }
    simple_mtx_destroy(&fa->lock);
    if (fa->own_file)
       fclose(fa->file);
@@ -690,11 +793,22 @@ hk_frame_anatomy_dump_nir(struct hk_device *dev, const struct hk_shader *shader,
    }
 }
 
+static uint32_t
+hk_fa_shader_hash(const struct hk_shader *s)
+{
+   if (s->anatomy_hash_valid)
+      return s->anatomy_hash;
+
+   /* Device initialization builds some shaders before the profiler starts. */
+   return s->code_size && s->code_ptr
+             ? _mesa_hash_data(s->code_ptr, s->code_size) : 0;
+}
+
 static void
 hk_fa_dump_fs(struct hk_frame_anatomy *fa, uint32_t hash,
               const struct hk_shader *fs, const char *prefix)
 {
-   if (!fa->dump_dir || !fs->code_size)
+   if (!fa->dump_dir || !fs->code_ptr || !fs->code_size)
       return;
 
    simple_mtx_lock(&fa->lock);
@@ -716,12 +830,40 @@ hk_fa_dump_fs(struct hk_frame_anatomy *fa, uint32_t hash,
    }
 }
 
+static const char *
+hk_fa_position_op(unsigned op)
+{
+   if (!op)
+      return "-";
+   if (op <= nir_num_opcodes)
+      return nir_op_infos[op - 1].name;
+   if (op <= nir_num_opcodes + nir_num_intrinsics)
+      return nir_intrinsic_infos[op - 1 - nir_num_opcodes].name;
+   return op == UINT16_MAX ? "const" : "other";
+}
+
+static bool
+hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+{
+   uint32_t hash = vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   simple_mtx_lock(&fa->lock);
+   bool first = fa->vs_miss_count < ARRAY_SIZE(fa->vs_misses);
+   for (unsigned i = 0; first && i < fa->vs_miss_count; ++i)
+      first = fa->vs_misses[i] != hash;
+   if (first)
+      fa->vs_misses[fa->vs_miss_count++] = hash;
+   simple_mtx_unlock(&fa->lock);
+   return first;
+}
+
 void
 hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         struct hk_device *dev, const struct hk_cs *cs,
                         const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
-                        unsigned command_index, size_t header_offset)
+                        unsigned command_index, size_t header_offset,
+                        const struct hk_bg_eot *main_bg, const char *cover_miss,
+                        const struct hk_cover_detail *detail)
 {
    struct hk_frame_anatomy *fa = dev->frame_anatomy;
    struct hk_frame_anatomy_rec *rec = hk_fa_new_rec(s, dev, 'R', header_offset);
@@ -782,9 +924,13 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->cr.depth.buffer || cs->cr.stencil.buffer)
       HK_FA_APPEND(" zls=%ux%u", cs->cr.zls_width, cs->cr.zls_height);
 
+   /* The UAPI's tagged 32-bit USC field truncates the GPU VA. Use the
+    * actual submit decision, including for programs above 4 GiB. */
+   const bool buffered = main_bg == &cs->cover_draw.bg;
+   bool load_store = false;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
-      const uint8_t bg = cs->cr.bg.main.anatomy_ops[rt];
+      const uint8_t bg = main_bg->anatomy_ops[rt];
       const uint8_t eot = cs->cr.eot.main.anatomy_ops[rt];
       if (fmt == PIPE_FORMAT_NONE && !(bg & HK_FA_OP_PRESENT))
          continue;
@@ -794,6 +940,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" rt%u=%s:", rt,
                    fmt == PIPE_FORMAT_NONE ? "none" : util_format_short_name(fmt));
       if (bg & HK_FA_OP_PRESENT) {
+         load_store |= HK_FA_OP_HW(bg) == 2 && HK_FA_OP_HW(eot) == 3;
          HK_FA_APPEND("%c%c:%c%c", hk_fa_hw_char(HK_FA_OP_HW(bg)),
                       hk_fa_hw_char(HK_FA_OP_HW(eot)),
                       load_c[HK_FA_OP_LOAD(bg)], store_c[HK_FA_OP_STORE(bg)]);
@@ -803,6 +950,95 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(":%c%s",
                    (cs->cr.color_compressed_mask & BITFIELD_BIT(rt)) ? 'c' : 'u',
                    cs->tib.spilled[rt] ? "/spill" : "");
+   }
+
+   if (fa->cover_notes && load_store && cs->stats.cmds == 1 &&
+       cs->g17p_primitive_bound <= 2 && !buffered && !cs->anatomy_covered) {
+      const struct hk_shader *vs = cs->anatomy_vs[0].vs;
+      if (!cover_miss)
+         cover_miss = cs->anatomy_cover_miss;
+      if (!cover_miss) {
+         cover_miss = cs->render_pack_members ? "draw_state(render_pack)"
+                    : cs->m5_continued_pass ? "draw_state(continued)"
+                    : !cs->g17p_pass_begins ? "draw_state(stream)"
+                    : !cs->g17p_pass_ends ? "draw_state(split)"
+                    : !vs ? "draw_state(shader)"
+                    : cs->cover_draw.mask ? "draw_state(background_missing)"
+                    : "draw_state(first_draw_unrecorded)";
+      }
+      if (vs && !strcmp(cover_miss, "vs_pattern")) {
+         static const char *const reasons[] = {
+            [HK_POS_UNKNOWN] = "unavailable", [HK_POS_OUTPUTS] = "outputs",
+            [HK_POS_SIDE_EFFECT] = "side_effect", [HK_POS_NO_INPUT] = "no_input",
+            [HK_POS_CONTROL_FLOW] = "control_flow", [HK_POS_STORE] = "store",
+            [HK_POS_MISSING] = "missing_component", [HK_POS_INPUT] = "input",
+            [HK_POS_TERMS] = "terms", [HK_POS_ATTRIBUTE] = "attribute",
+            [HK_POS_COEFFICIENT] = "coefficient",
+         };
+         const struct hk_vs_position_note *note = &vs->info.vs.note;
+         unsigned why = note->vs_miss_reason;
+         HK_FA_APPEND(" cover_miss=vs_pattern(%s)",
+                      reasons[why < ARRAY_SIZE(reasons) ? why : HK_POS_UNKNOWN]);
+         if (hk_fa_first_vs_miss(fa, vs)) {
+            if (why == HK_POS_TERMS) {
+               static const char *const cause[] = {
+                  [HK_TERM_OK] = "unknown", [HK_TERM_DEPTH] = "depth",
+                  [HK_TERM_WIDTH] = "width", [HK_TERM_LIMIT] = "limit",
+                  [HK_TERM_MIXED_ATTR] = "mixed_attr",
+                  [HK_TERM_BAD_COL] = "bad_col", [HK_TERM_NO_ATTR] = "missing_xy",
+                  [HK_TERM_OP] = "op", [HK_TERM_UBO] = "ubo",
+               };
+               unsigned sub = note->term_miss;
+               HK_FA_APPEND(" terms:%s row=%u", cause[sub < ARRAY_SIZE(cause) ? sub : 0],
+                            note->term_row);
+            }
+            if (note->coeff_op) {
+               if (why != HK_POS_TERMS)
+                  HK_FA_APPEND(" row=%u", note->term_row);
+               HK_FA_APPEND(" coeff_type=%s:%s",
+                            note->coeff_op <= nir_num_opcodes ? "alu" :
+                            note->coeff_op <= nir_num_opcodes + nir_num_intrinsics
+                               ? "intr" : "value",
+                            hk_fa_position_op(note->coeff_op));
+               if (note->ubo_off_op)
+                  HK_FA_APPEND(" ubo_off_op=%s", hk_fa_position_op(note->ubo_off_op));
+               if (note->deref_idx_op)
+                  HK_FA_APPEND(" deref_idx_op=%s", hk_fa_position_op(note->deref_idx_op));
+               if (note->descriptor_op)
+                  HK_FA_APPEND(" descriptor_op=%s", hk_fa_position_op(note->descriptor_op));
+            }
+            const uint16_t *ops = note->pos_ops;
+            HK_FA_APPEND(" pos_ops=%s,%s,%s,%s", hk_fa_position_op(ops[0]),
+                         hk_fa_position_op(ops[1]), hk_fa_position_op(ops[2]),
+                         hk_fa_position_op(ops[3]));
+         }
+      } else {
+         HK_FA_APPEND(" cover_miss=%s", cover_miss);
+         if (detail && detail->text[0] && vs && hk_fa_first_vs_miss(fa, vs)) {
+            const struct hk_cover_draw *d = &cs->cover_draw;
+            HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
+                         detail->text, d->first_instance, d->format, d->stride);
+         }
+         if (!strcmp(cover_miss, "gpu_written(copy)")) {
+            const struct hk_cover_draw *d = &cs->cover_draw;
+            const struct hk_cover_input inputs[] = {
+               d->vertex, d->index, d->ubos[0], d->ubos[1],
+            };
+            for (unsigned i = 0; i < ARRAY_SIZE(inputs); ++i) {
+               struct hk_cover_copy_note copy = hk_cover_copy_detail(
+                  inputs[i].mem, inputs[i].offset, inputs[i].size);
+               if (copy.reason) {
+                  HK_FA_APPEND(" copy_size=%" PRIu64 " same_cmdbuf=%u src_reject=%s",
+                               copy.size, copy.owner == (uintptr_t)cs->cmd, copy.reason);
+                  if (copy.src_copy_size)
+                     HK_FA_APPEND(" src_copy_size=%" PRIu64, copy.src_copy_size);
+                  if (copy.src_reason)
+                     HK_FA_APPEND(" src_copy_reject=%s", copy.src_reason);
+                  break;
+               }
+            }
+         }
+      }
    }
 
    if (cs->anatomy_area.extent.width)
@@ -821,8 +1057,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *fs = cs->anatomy_fs[i].fs;
       const struct agx2_stats *st = &fs->b.info.stats;
-      const uint32_t hash =
-         fs->code_size ? _mesa_hash_data(fs->code_ptr, fs->code_size) : 0;
+      const uint32_t hash = hk_fa_shader_hash(fs);
       hk_fa_dump_fs(fa, hash, fs, "fs");
       HK_FA_APPEND(" fs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:ss%u", hash,
                    cs->anatomy_fs[i].draws, st->instrs, st->gprs, st->threads,
@@ -836,8 +1071,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_vs[i].vs; ++i) {
       const struct hk_shader *vs = cs->anatomy_vs[i].vs;
       const struct agx2_stats *st = &vs->b.info.stats;
-      const uint32_t hash =
-         vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+      const uint32_t hash = hk_fa_shader_hash(vs);
       hk_fa_dump_fs(fa, hash, vs, "vs");
       HK_FA_APPEND(" vs=%08x:d%u:i%u:g%u:t%u:sp%u", hash,
                    cs->anatomy_vs[i].draws, st->instrs, st->gprs, st->threads,
@@ -847,7 +1081,10 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" vs_other=%u", cs->anatomy_vs_other);
    if (rec->end_copies)
       HK_FA_APPEND(" ec=%u", rec->end_copies);
-   if (cs->anatomy_covered)
+   if (buffered)
+      HK_FA_APPEND(" cov=%x input=%s", cs->cover_draw.mask,
+                   cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
+   else if (cs->anatomy_covered)
       HK_FA_APPEND(" cov=%x", cs->anatomy_covered);
    if (cs->anatomy_republish)
       HK_FA_APPEND(" st=r%u:v%u:n%u:p%u", cs->anatomy_republish,
@@ -1048,8 +1285,7 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;
       const struct agx2_stats *st = &prog->b.info.stats;
-      const uint32_t hash = prog->code_size
-         ? _mesa_hash_data(prog->code_ptr, prog->code_size) : 0;
+      const uint32_t hash = hk_fa_shader_hash(prog);
       if (fa)
          hk_fa_dump_fs(fa, hash, prog, "cs");
       HK_FA_FMT(" cs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:n%" PRIu64 ":w%" PRIu64

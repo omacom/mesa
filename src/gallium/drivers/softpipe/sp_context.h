@@ -187,6 +187,7 @@ struct softpipe_context {
     * XXX wouldn't it make more sense for the tile cache to just be part
     * of sp_sampler_view?
     */
+   /** NULL until a sampler view is bound to the slot */
    struct softpipe_tex_tile_cache *tex_cache[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
 };
 

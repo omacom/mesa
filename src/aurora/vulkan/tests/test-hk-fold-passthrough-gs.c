@@ -10,8 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_device.h"
@@ -26,7 +24,9 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "poly/nir/poly_nir.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 #include "vk_graphics_state.h"
 
 #define CHECK(x)                                                               \
@@ -955,125 +955,8 @@ round_trip_shader(struct fixture *f, struct hk_api_shader *shader)
    return container_of(deser, struct hk_api_shader, vk);
 }
 
-/* Run HK_FOLD_PASSTHROUGH_GS=0 in a forked child before the parent ever reads
- * the cached static toggle, verifying both that hk_hash_graphics_state changes
- * and that folding is disabled cleanly during E2E compilation. */
 static void
-test_e2e_disabled_override(enum agx_chip chip, blake3_hash h_disabled_out)
-{
-   int pipefd[2];
-   CHECK(pipe(pipefd) == 0);
-   fflush(stdout);
-   fflush(stderr);
-
-   pid_t pid = fork();
-   CHECK(pid >= 0);
-
-   if (pid == 0) {
-      close(pipefd[0]);
-      CHECK(setenv("HK_FOLD_PASSTHROUGH_GS", "0", 1) == 0);
-
-      struct fixture f;
-      fixture_init(&f, chip);
-
-      struct vk_input_assembly_state ia = {
-         .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-      };
-      struct vk_rasterization_state rs_first = {
-         .provoking_vertex = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
-      };
-      struct vk_multisample_state ms = {
-         .rasterization_samples = 1,
-      };
-      struct vk_render_pass_state rp = {
-         .color_attachment_count = 1,
-         .color_attachment_formats = {VK_FORMAT_R16G16B16A16_SFLOAT},
-      };
-      struct vk_multiview_state mv = {
-         .view_mask = 0,
-      };
-      struct vk_color_blend_state cb = {
-         .attachment_count = 1,
-         .attachments = {{.write_mask = 0xf}},
-      };
-      struct vk_color_attachment_location_state cal = {
-         .color_map = {0},
-      };
-      struct vk_graphics_pipeline_state state = {
-         .ia = &ia,
-         .rs = &rs_first,
-         .ms = &ms,
-         .rp = &rp,
-         .mv = &mv,
-         .cb = &cb,
-         .cal = &cal,
-      };
-
-      blake3_hash h_disabled;
-      hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
-                                      &f.dev->vk.enabled_features,
-                                      VK_SHADER_STAGE_VERTEX_BIT |
-                                         VK_SHADER_STAGE_GEOMETRY_BIT,
-                                      h_disabled);
-      CHECK(write(pipefd[1], h_disabled, sizeof(h_disabled)) ==
-            (ssize_t)sizeof(h_disabled));
-      close(pipefd[1]);
-
-      struct vk_shader_compile_info infos[3] = {
-         {
-            .stage = MESA_SHADER_VERTEX,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = VK_SHADER_STAGE_GEOMETRY_BIT,
-            .nir = build_deref_vs(true),
-            .robustness = &vk_robustness_disabled,
-         },
-         {
-            .stage = MESA_SHADER_GEOMETRY,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .nir = build_deref_gs(false),
-            .robustness = &vk_robustness_disabled,
-         },
-         {
-            .stage = MESA_SHADER_FRAGMENT,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = 0,
-            .nir = build_deref_fs(),
-            .robustness = &vk_robustness_disabled,
-         },
-      };
-      struct vk_shader *out[3] = {NULL};
-      VkResult res = hk_device_shader_ops.compile(
-         &f.dev->vk, 3, infos, &state, &f.dev->vk.enabled_features,
-         &f.dev->vk.alloc, out);
-      CHECK(res == VK_SUCCESS);
-
-      struct hk_api_shader *vs = container_of(out[0], struct hk_api_shader, vk);
-      struct hk_api_shader *gs = container_of(out[1], struct hk_api_shader, vk);
-      CHECK(!gs->folded_passthrough_gs);
-      CHECK(gs->variants[HK_GS_VARIANT_RAST].compiled);
-      CHECK(gs->variants[HK_GS_VARIANT_MAIN].compiled);
-      CHECK(vs->variants[HK_VS_VARIANT_SW].compiled);
-
-      for (unsigned i = 0; i < 3; ++i)
-         vk_shader_destroy(&f.dev->vk, out[i], &f.dev->vk.alloc);
-
-      fixture_fini(&f);
-      _exit(0);
-   }
-
-   close(pipefd[1]);
-   CHECK(read(pipefd[0], h_disabled_out, sizeof(blake3_hash)) ==
-         (ssize_t)sizeof(blake3_hash));
-   close(pipefd[0]);
-
-   int status = 0;
-   CHECK(waitpid(pid, &status, 0) == pid);
-   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
-static void
-test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
+test_e2e_compile_and_bind(enum agx_chip chip)
 {
    struct fixture f;
    fixture_init(&f, chip);
@@ -1114,18 +997,15 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
       .cal = &cal,
    };
 
-   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX,
-    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology, and
-    * HK_FOLD_PASSTHROUGH_GS=1 vs HK_FOLD_PASSTHROUGH_GS=0 when VS+GS are
-    * compiled together. */
-   unsetenv("HK_FOLD_PASSTHROUGH_GS");
+   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX and
+    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology when
+    * VS+GS are compiled together. */
    blake3_hash h_first, h_last, h_strip, h_fan, h_dyn_topo;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
                                    VK_SHADER_STAGE_VERTEX_BIT |
                                       VK_SHADER_STAGE_GEOMETRY_BIT,
                                    h_first);
-   CHECK(memcmp(h_first, h_disabled, sizeof(h_first)) != 0);
    state.rs = &rs_last;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
@@ -1161,7 +1041,7 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    CHECK(memcmp(h_first, h_dyn_topo, sizeof(h_first)) != 0);
    BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
 
-   /* 1. Positive E2E fold with HK_FOLD_PASSTHROUGH_GS enabled (default). */
+   /* 1. Positive E2E fold. */
    {
       struct vk_shader_compile_info infos[3] = {
          {
@@ -1550,6 +1430,209 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    fixture_fini(&f);
 }
 
+#ifdef ENABLE_SHADER_CACHE
+/* A single in-memory slot, independent of the user's system cache. Return its
+ * contents even for the wrong key to exercise rejection of misplaced records.
+ */
+static struct {
+   cache_key key;
+   void *data;
+   size_t size;
+   unsigned gets, puts;
+} cache_slot;
+
+void __wrap_disk_cache_compute_key(struct disk_cache *, const void *, size_t,
+                                   cache_key);
+void *__wrap_disk_cache_get(struct disk_cache *, const cache_key, size_t *);
+void __wrap_disk_cache_put(struct disk_cache *, const cache_key, const void *,
+                           size_t, struct cache_item_metadata *);
+
+void
+__wrap_disk_cache_compute_key(struct disk_cache *cache, const void *data,
+                              size_t size, cache_key key)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   CHECK(size >= sizeof(cache_key));
+   memcpy(key, data, sizeof(cache_key));
+}
+
+void *
+__wrap_disk_cache_get(struct disk_cache *cache, const cache_key key,
+                      size_t *size)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   ++cache_slot.gets;
+   memcpy(cache_slot.key, key, sizeof(cache_key));
+   if (!cache_slot.data)
+      return NULL;
+
+   void *copy = malloc(cache_slot.size);
+   CHECK(copy);
+   *size = cache_slot.size;
+   memcpy(copy, cache_slot.data, cache_slot.size);
+   return copy;
+}
+
+void
+__wrap_disk_cache_put(struct disk_cache *cache, const cache_key key,
+                      const void *data, size_t size,
+                      struct cache_item_metadata *metadata)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   CHECK(!memcmp(key, cache_slot.key, sizeof(cache_key)));
+   ++cache_slot.puts;
+   free(cache_slot.data);
+   cache_slot.data = malloc(size);
+   CHECK(cache_slot.data);
+   memcpy(cache_slot.data, data, size);
+   cache_slot.size = size;
+}
+
+static void
+test_generated_gs_keys(void)
+{
+   const size_t size = poly_passthrough_gs_key_size(1);
+   struct poly_passthrough_gs_key *gs = calloc(1, size);
+   uint8_t *first = malloc(1 + size);
+   uint8_t *next = malloc(1 + size);
+   CHECK(gs && first && next);
+   gs->prim = MESA_PRIM_TRIANGLES;
+   gs->xfb_info.output_count = 1;
+   const size_t n = hk_meta_gs_pack_key(first, HK_META_GS_NATIVE, gs);
+   CHECK(n <= size + 1);
+
+   /* Poison only padding between the XFB buffer index and offset. */
+   nir_xfb_output_info *out = &gs->xfb_info.outputs[0];
+   memset((uint8_t *)out + sizeof(out->buffer), 0xa5,
+          offsetof(nir_xfb_output_info, offset) - sizeof(out->buffer));
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(!memcmp(first, next, n));
+
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_CONSERVATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->prim = MESA_PRIM_LINES;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->prim = MESA_PRIM_TRIANGLES;
+   out->offset = 4;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   free(next);
+   free(first);
+   free(gs);
+}
+
+static void
+test_generated_gs_cache(void)
+{
+   struct poly_passthrough_gs_key gs = {
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = VARYING_BIT_POS | VARYING_BIT_VAR(0),
+   };
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+      gs.output_components[i] = 4;
+      gs.output_types[i] = nir_type_uint32;
+   }
+
+   /* Each iteration has a fresh device and kernel table. The cache wrapper
+    * deliberately hands back the previous entry even when the key changes.
+    */
+   enum {
+      COLD,
+      WARM,
+      CORRUPT,
+      SHORT,
+      TRUNCATED,
+      TRAILING,
+      WRONG_STAGE,
+      OTHER_SHADER,
+      OTHER_FEATURES,
+      CONSERVATIVE,
+      CONSERVATIVE_HIT,
+      STIPPLE,
+      STIPPLE_HIT,
+      NO_CACHE,
+      DISABLED,
+   };
+   enum hk_meta_gs_kind kind = HK_META_GS_NATIVE;
+   for (unsigned i = COLD; i <= DISABLED; ++i) {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G17S);
+      CHECK(hk_init_internal_shaders(&f.dev->kernels) == VK_SUCCESS);
+      if (i != NO_CACHE)
+         f.pdev->vk.disk_cache = (struct disk_cache *)&cache_slot;
+      CHECK(setenv("MESA_SHADER_CACHE_DISABLE",
+                   i == DISABLED ? "true" : "false", 1) == 0);
+      f.dev->vk.enabled_features.depthClipControl = i >= OTHER_FEATURES;
+
+      uint8_t *data = cache_slot.data;
+      if (i == CORRUPT)
+         data[cache_slot.size / 2] ^= 1;
+      if (i == SHORT)
+         cache_slot.size = 1;
+      if (i == TRUNCATED) {
+         /* Exercise a short read inside the shader deserializer too. */
+         cache_slot.size--;
+         const size_t payload = cache_slot.size - sizeof(blake3_hash);
+         hk_meta_gs_digest(cache_slot.key, data, payload, data + payload);
+      }
+      if (i == TRAILING) {
+         /* Valid digest, extra byte after the shader: reject after upload. */
+         const size_t payload = cache_slot.size - sizeof(blake3_hash);
+         data = realloc(data, ++cache_slot.size);
+         CHECK(data);
+         cache_slot.data = data;
+         data[payload] = 0;
+         hk_meta_gs_digest(cache_slot.key, data, payload + 1,
+                           data + payload + 1);
+      }
+      if (i == WRONG_STAGE)
+         data[0] = MESA_SHADER_COMPUTE;
+      if (i == OTHER_SHADER)
+         gs.outputs |= VARYING_BIT_VAR(1);
+      if (i == CONSERVATIVE)
+         kind = HK_META_GS_CONSERVATIVE;
+      if (i == STIPPLE) {
+         gs.prim = MESA_PRIM_LINES;
+         kind = HK_META_GS_LINE_STIPPLE;
+      }
+
+      cache_key previous;
+      memcpy(previous, cache_slot.key, sizeof(previous));
+      cache_slot.gets = cache_slot.puts = 0;
+      VkResult result;
+      struct hk_api_shader *s = hk_meta_shader(f.dev, kind, &gs, &result);
+      CHECK(result == VK_SUCCESS && s && s->is_passthrough);
+      CHECK(s->vk.stage == MESA_SHADER_GEOMETRY && !s->folded_passthrough_gs);
+      CHECK(hk_meta_shader(f.dev, kind, &gs, &result) == s);
+      CHECK(result == VK_SUCCESS);
+      const bool hit = i == WARM || i == CONSERVATIVE_HIT || i == STIPPLE_HIT;
+      const bool enabled = i != NO_CACHE && i != DISABLED;
+      CHECK(cache_slot.gets == enabled);
+      CHECK(cache_slot.puts == (!hit && enabled));
+      if (i != COLD && enabled) {
+         const bool changed = i == OTHER_SHADER || i == OTHER_FEATURES ||
+                              i == CONSERVATIVE || i == STIPPLE;
+         CHECK((memcmp(previous, cache_slot.key, sizeof(previous)) != 0) ==
+               changed);
+      }
+      if (hit) {
+         struct blob blob;
+         blob_init(&blob);
+         CHECK(s->vk.ops->serialize(&f.dev->vk, &s->vk, &blob));
+         CHECK(!blob.out_of_memory);
+         CHECK(blob.size + sizeof(blake3_hash) == cache_slot.size);
+         CHECK(!memcmp(blob.data, cache_slot.data, blob.size));
+         blob_finish(&blob);
+      }
+      hk_destroy_internal_shaders(f.dev, &f.dev->kernels, false);
+      fixture_fini(&f);
+   }
+   free(cache_slot.data);
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+}
+#endif
+
 int
 main(void)
 {
@@ -1558,15 +1641,14 @@ main(void)
    test_nir_positive_cases();
    test_nir_negative_cases();
 
-   /* Collect HK_FOLD_PASSTHROUGH_GS=0 hashes and verify disabled compilation in
-    * forked children before the parent caches the env toggle in a static. */
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G14G};
-   blake3_hash h_disabled[ARRAY_SIZE(chips)];
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
-      test_e2e_disabled_override(chips[i], h_disabled[i]);
+      test_e2e_compile_and_bind(chips[i]);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
-      test_e2e_compile_and_bind(chips[i], h_disabled[i]);
+#ifdef ENABLE_SHADER_CACHE
+   test_generated_gs_keys();
+   test_generated_gs_cache();
+#endif
 
    glsl_type_singleton_decref();
    printf("PASS: hk_fold_passthrough_gs\n");

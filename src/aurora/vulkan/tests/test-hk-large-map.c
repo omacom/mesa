@@ -40,6 +40,7 @@
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
+#include "hk_memory_budget.h"
 #include "hk_physical_device.h"
 #include "vk_alloc.h"
 #include "util/os_misc.h"
@@ -62,6 +63,7 @@ __typeof__(agx_bo_bind) __real_agx_bo_bind;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
+__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
 
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
@@ -77,6 +79,13 @@ bool
 __wrap_os_get_total_physical_memory(uint64_t *size)
 {
    *size = fake_total;
+   return true;
+}
+
+bool
+__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+{
+   *swap_free = 0;
    return true;
 }
 
@@ -383,6 +392,7 @@ main(void)
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    pdev->mem_heaps[0].size = 8 * 1024 * MIB;
    pdev->mem_heaps[0].allocation_limit = pdev->mem_heaps[0].size;
+   pdev->mem_heaps[0].capacity = pdev->mem_heaps[0].size;
    pdev->mem_type_count = 1;
    pdev->mem_heap_count = 1;
    pdev->mem_heaps[0].used = &heap_usage.used[0];

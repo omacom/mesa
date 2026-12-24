@@ -11,12 +11,12 @@
 #include <stdint.h>
 
 /* Whether intra-command-buffer render-pass continuation and pass merging are
- * enabled on this chip. Shared across native AGX3B (G15/G16/G17P), M5 AGX3C
- * (G17G/G17S/G17C), and G18G (M6). */
+ * enabled on this chip. Shared across AGX2 (G13/G14), native AGX3B
+ * (G15/G16/G17P), M5 AGX3C (G17G/G17S/G17C), and G18G (M6). */
 static inline bool
 hk_pass_merge_supported(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   return agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
 }
 
 /* Whether consecutive 2x/4x MSAA render-pass instances may continue in one
@@ -36,7 +36,7 @@ hk_msaa_pass_merge_supported(enum agx_chip chip, uint32_t chip_id,
 {
    if (samples != 2 && samples != 4)
       return false;
-   if (!hk_pass_merge_supported(chip))
+   if (!agx_chip_agx3_path(chip))
       return false;
    if (sample_size_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE &&
        agx_chip_uncovered_tile_ms_reload_defect(chip, chip_id, samples))

@@ -46,6 +46,8 @@ struct vk_shader_module {
    /* Lazy SPIR-V scan cache: 0 = unscanned, 1 = no discard/SampleMask,
     * 2 = may discard or write SampleMask. Keeps data[] 4-byte aligned. */
    uint32_t spirv_fs_discard;
+   /* Cached SPIR-V type hints plus a nonzero initialized bit. */
+   uint32_t spirv_type_hints;
    char data[0];
 };
 
@@ -57,6 +59,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(vk_shader_module, base, VkShaderModule,
 void vk_shader_module_init(struct vk_device *device,
                            struct vk_shader_module *module,
                            const VkShaderModuleCreateInfo *create_info);
+
+uint32_t vk_spirv_type_hints(const uint32_t *code, size_t size);
 
 void vk_shader_module_hash(const VkShaderModuleCreateInfo *create_info,
                            blake3_hash hash);

@@ -94,13 +94,30 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
                               &instruction_bytes))
       return false;
 
-   struct interval *live = calloc(value_count ? value_count : 1, sizeof(*live));
-   struct interval *order = calloc(value_count ? value_count : 1, sizeof(*order));
-   struct agx3_slot_instr *lowered =
-      calloc(instruction_count ? instruction_count : 1, sizeof(*lowered));
+   const size_t val_n = value_count ? value_count : 1;
+   const size_t ins_n = instruction_count ? instruction_count : 1;
+   enum { STACK_VALS = 64, STACK_INS = 256 };
+   struct interval stack_live[STACK_VALS];
+   struct interval stack_order[STACK_VALS];
+   struct agx3_slot_instr stack_lowered[STACK_INS];
+   struct interval *live = val_n <= STACK_VALS
+                              ? stack_live
+                              : calloc(val_n, sizeof(*live));
+   struct interval *order = val_n <= STACK_VALS
+                               ? stack_order
+                               : calloc(val_n, sizeof(*order));
+   struct agx3_slot_instr *lowered = ins_n <= STACK_INS
+                                        ? stack_lowered
+                                        : calloc(ins_n, sizeof(*lowered));
    bool ok = false;
    if (!live || !order || !lowered)
       goto done;
+   if (live == stack_live)
+      memset(stack_live, 0, val_n * sizeof(*live));
+   if (order == stack_order)
+      memset(stack_order, 0, val_n * sizeof(*order));
+   if (lowered == stack_lowered)
+      memset(stack_lowered, 0, ins_n * sizeof(*lowered));
 
    for (unsigned i = 0; i < instruction_count; ++i) {
       if (base[i].nr_srcs > AGX3_SLOT_MAX_REGS ||
@@ -230,8 +247,11 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
       memcpy(out, lowered, instruction_bytes);
    ok = true;
 done:
-   free(live);
-   free(order);
-   free(lowered);
+   if (live != stack_live)
+      free(live);
+   if (order != stack_order)
+      free(order);
+   if (lowered != stack_lowered)
+      free(lowered);
    return ok;
 }

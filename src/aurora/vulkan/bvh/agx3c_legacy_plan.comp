@@ -2,9 +2,10 @@
  * SPDX-License-Identifier: MIT
  *
  * Convert a common binary BVH into independent native-node encoding jobs.
- * Static builds expand the largest boxes into eight-way nodes, stopping at
- * subtrees that fit one leaf cluster. Updatable builds retain the original
- * three-level collapse and binary node mapping for refit.
+ * Static trace-oriented builds expand the largest boxes into eight-way nodes,
+ * stopping at subtrees that fit one leaf cluster. Updatable and fast-build
+ * structures use the fixed three-level binary collapse; only updatable builds
+ * retain binary node metadata for refit.
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -17,6 +18,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 #include "hk_build_interface.h"
+
+/* Match VkBuildAccelerationStructureFlagBitsKHR bits asserted in C. */
+#define HK_M5_PLAN_ALLOW_UPDATE_BIT      1u
+#define HK_M5_PLAN_PREFER_FAST_BUILD_BIT 8u
+#define HK_M5_PLAN_BINARY_COLLAPSE_MASK \
+   (HK_M5_PLAN_ALLOW_UPDATE_BIT | HK_M5_PLAN_PREFER_FAST_BUILD_BIT)
 
 #ifdef HK_M5_PLAN_FUSED
 layout(local_size_x = HK_AGX3_PLAN_FUSED_GROUP_SIZE) in;
@@ -546,9 +553,9 @@ initialize(uint id)
           uint64_t(args.slot_bound) * 64ul + 184ul > (1ul << 48) - args.output_bvh ||
           args.slot_bound < 5)
          state.error |= HK_AGX3_PLAN_INDEX;
-      /* The retained-plan counters are unused for static builds. Borrow
+      /* The retained-plan counters are unused for greedy builds. Borrow
        * them for the half-open frontier [head, tail) until finish(). */
-      if ((args.build_flags & 1u) == 0u) {
+      if ((args.build_flags & HK_M5_PLAN_BINARY_COLLAPSE_MASK) == 0u) {
          if (state.error == 0u) {
             enqueue(0u, root_index(), 0u);
             state.job_count = 1u;
@@ -1051,7 +1058,7 @@ finish_fused(uint tid, uint err)
       for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          DEREF(INDEX(hk_agx3_leaf_job, args.jobs, j)).root_slot = s_root_slot[j];
    }
-   if ((args.build_flags & 1u) != 0u) {
+   if ((args.build_flags & HK_M5_PLAN_ALLOW_UPDATE_BIT) != 0u) {
       uint bound = min(args.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES);
       for (uint id = tid; id < bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
          hk_agx3_plan_node pnode;
@@ -1126,7 +1133,7 @@ main()
    barrier();
 
    err |= s_error[2];
-   if ((args.build_flags & 1u) == 0u) {
+   if ((args.build_flags & HK_M5_PLAN_BINARY_COLLAPSE_MASK) == 0u) {
       error_phase = 4u;
       if (tid == 0u) {
          wave_head = 0u;

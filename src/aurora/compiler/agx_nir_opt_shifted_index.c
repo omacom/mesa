@@ -184,23 +184,54 @@ collect(struct util_dynarray *out, nir_scalar s, uint32_t outer_const,
 }
 
 static bool
-opt_block(nir_builder *b, nir_block *block, void *memctx,
+opt_block(nir_builder *b, nir_block *block, void **memctx,
           uint64_t max_binding_range)
 {
-   struct hash_table *pos = _mesa_pointer_hash_table_create(memctx);
-   struct util_dynarray cands;
-   util_dynarray_init(&cands, memctx);
+   unsigned ushrs = 0, globals = 0;
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ushr && alu->def.num_components == 1 &&
+             alu->def.bit_size == 32)
+            ushrs++;
+      } else if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic == nir_intrinsic_load_global ||
+              intr->intrinsic == nir_intrinsic_load_global_constant ||
+              intr->intrinsic == nir_intrinsic_store_global) &&
+             !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            globals++;
+      }
+   }
 
-   unsigned seg = 0, order = 0;
+   if (ushrs < 2 || globals < 2)
+      return false;
+
+   if (!*memctx)
+      *memctx = ralloc_context(NULL);
+
+   struct hash_table *pos = _mesa_pointer_hash_table_create(*memctx);
+   struct pos *positions = ralloc_array(*memctx, struct pos, ushrs);
+   struct util_dynarray cands;
+   util_dynarray_init(&cands, *memctx);
+
+   unsigned seg = 0, order = 0, pos_idx = 0;
    nir_foreach_instr(instr, block) {
       if (ends_invocation(instr)) {
          seg++;
          continue;
       }
-      struct pos *p = ralloc(memctx, struct pos);
-      *p = (struct pos){seg, order++};
-      _mesa_hash_table_insert(pos, instr, p);
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ushr && alu->def.num_components == 1 &&
+             alu->def.bit_size == 32) {
+            positions[pos_idx] = (struct pos){seg, order};
+            _mesa_hash_table_insert(pos, instr, &positions[pos_idx++]);
+         }
+      }
+      order++;
    }
+   assert(pos_idx == ushrs);
 
    seg = 0;
    nir_foreach_instr(instr, block) {
@@ -317,16 +348,17 @@ agx_nir_opt_shifted_index(nir_shader *shader, uint64_t max_binding_range)
       return false;
 
    bool any = false;
-   void *memctx = ralloc_context(NULL);
+   void *memctx = NULL;
 
    nir_foreach_function_impl(impl, shader) {
       nir_builder b = nir_builder_create(impl);
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= opt_block(&b, block, memctx, max_binding_range);
+         progress |= opt_block(&b, block, &memctx, max_binding_range);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
-   ralloc_free(memctx);
+   if (memctx)
+      ralloc_free(memctx);
    return any;
 }

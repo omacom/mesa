@@ -9,6 +9,7 @@
 #include "agx_ppp_hal200_graphics_core.h"
 #include "util/u_debug.h"
 extern "C" {
+#include "agx_ppp_hal300_graphics_core.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx_debug.h"
 extern "C" {
@@ -141,6 +142,79 @@ TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMerging)
       free(part.binary);
       ralloc_free(b.shader);
    }
+}
+
+TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMergingHal300AndAgx2)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17G, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      struct agx_ppp_hal300_graphics_fields base = {};
+      base.fragment_program = UINT64_C(0x10000170700);
+      base.object_type = agx_ppp_hal300_graphics_fields::AGX_PPP_HAL300_TRIANGLES;
+      base.viewport_count = 1;
+      base.uvs_words = 4;
+
+      agx_linked_shader linked = {};
+      agx_fs_epilog_link_info link = {};
+
+      /* Single-sample never disables triangle merging via the MSAA guard. */
+      linked.msaa_tri_merge_safe = false;
+      base.disable_tri_merging = agx_msaa_tri_merge_disable(1, &linked, &link);
+      EXPECT_FALSE(base.disable_tri_merging);
+      struct agx_ppp_hal300_graphics_core out = {};
+      ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+      const uint8_t *isp = out.bytes + out.offsets[5] + 4;
+      uint32_t word = isp[0] | ((uint32_t)isp[1] << 8) |
+                      ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+      EXPECT_EQ(word & 0x04000000u, 0u);
+
+      /* Multisample with non-invariant varying/primitive state disables it. */
+      base.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
+      EXPECT_TRUE(base.disable_tri_merging);
+      ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+      isp = out.bytes + out.offsets[5] + 4;
+      word = isp[0] | ((uint32_t)isp[1] << 8) |
+             ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+      EXPECT_NE(word & 0x04000000u, 0u);
+
+      /* Invariant multisample shaders keep triangle merging unless sample
+       * shading or Z/S export forces per-primitive shading. */
+      linked.msaa_tri_merge_safe = true;
+      base.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
+      EXPECT_FALSE(base.disable_tri_merging);
+      ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+      isp = out.bytes + out.offsets[5] + 4;
+      word = isp[0] | ((uint32_t)isp[1] << 8) |
+             ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+      EXPECT_EQ(word & 0x04000000u, 0u);
+
+      for (int reason = 0; reason < 3; ++reason) {
+         agx_fs_epilog_link_info forced = {};
+         forced.sample_shading = reason == 0;
+         forced.write_z = reason == 1;
+         forced.write_s = reason == 2;
+         base.disable_tri_merging =
+            agx_msaa_tri_merge_disable(4, &linked, &forced);
+         EXPECT_TRUE(base.disable_tri_merging);
+         ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+         isp = out.bytes + out.offsets[5] + 4;
+         word = isp[0] | ((uint32_t)isp[1] << 8) |
+                ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+         EXPECT_NE(word & 0x04000000u, 0u);
+      }
+   }
+
+   /* AGX2 merges the MSAA disable bit into FRAGMENT_CONTROL word 0 bit 26. */
+   agx_linked_shader linked = {};
+   agx_fs_epilog_link_info link = {};
+   struct AGX_FRAGMENT_CONTROL cfg_1x = {}, cfg_4x = {};
+   cfg_1x.disable_tri_merging = agx_msaa_tri_merge_disable(1, &linked, &link);
+   cfg_4x.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
+   struct agx_fragment_control_packed fc_1x = {}, fc_4x = {};
+   AGX_FRAGMENT_CONTROL_pack(fc_1x.opaque, &cfg_1x);
+   AGX_FRAGMENT_CONTROL_pack(fc_4x.opaque, &cfg_4x);
+   EXPECT_EQ(fc_1x.opaque[0] & BITFIELD_BIT(26), 0u);
+   EXPECT_NE(fc_4x.opaque[0] & BITFIELD_BIT(26), 0u);
 }
 
 TEST_F(G17PMSAAEpilog, SharedEdgeColourEpilog)
@@ -2216,6 +2290,65 @@ TEST(G17PMsaaEpilog, MonolithicLocalReadSampleGroupsIneligible)
       EXPECT_FALSE(agx_nir_unroll_g17p_samples_groups(
          b.shader, 4, AGX_ISA_ENCODING_AGX3B));
       EXPECT_FALSE(agx_nir_unroll_g17p_samples_equiv(b.shader, 4, &layout));
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(G17PMsaaEpilog, PaddedThreeChannelRgbWidensFullWriteMask)
+{
+   struct Case {
+      enum pipe_format api_fmt;
+      enum pipe_format phys_fmt;
+      uint8_t colormask;
+      unsigned want_mask;
+   } cases[] = {
+      {PIPE_FORMAT_B8G8R8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0xf, 0xf},
+      {PIPE_FORMAT_B8G8R8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0x7, 0xf},
+      {PIPE_FORMAT_B8G8R8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0x3, 0x3},
+      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, 0xf},
+      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x7, 0xf},
+      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x5, 0x5},
+   };
+
+   for (const auto &c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "padded-rgb-epilog");
+      agx_fs_epilog_key key = {};
+      key.nr_samples = 1;
+      key.max_sample_size_B = 128;
+      key.max_bytes_per_tile = 131072;
+      key.max_samples_per_tile = 1024;
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+      for (auto &r : key.remap)
+         r = -1;
+      for (unsigned rt = 0; rt < 4; ++rt) {
+         key.remap[rt] = rt;
+         key.link.loc_written |= BITFIELD_BIT(rt);
+         key.link.size_32 |= BITFIELD_BIT(rt);
+         key.rt_formats[rt] = c.phys_fmt;
+         key.blend_formats[rt] = c.api_fmt;
+         key.blend.rt[rt].colormask = c.colormask;
+         key.blend.rt[rt].mode = agx_pack_blend_standard(
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+      }
+
+      agx_nir_fs_epilog(&b, &key);
+      nir_validate_shader(b.shader, "padded-rgb-epilog");
+
+      unsigned stores = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+               continue;
+            stores++;
+            EXPECT_EQ(nir_intrinsic_write_mask(intr), c.want_mask);
+         }
+      }
+      EXPECT_EQ(stores, 4u);
       ralloc_free(b.shader);
    }
 }

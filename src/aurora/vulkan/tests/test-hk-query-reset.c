@@ -119,12 +119,6 @@ hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
    abort();
 }
 
-bool
-hk_robust_idx_batch_enabled(void)
-{
-   return true;
-}
-
 void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -162,6 +156,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 /* No tessellation is batched here. */
 void
 hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
    abort();
@@ -304,8 +305,8 @@ main(void)
    /* Batched query resets apply to native AGX3 and M5; meta-fill availability
     * publication stays restricted to native AGX3 where hk_g17p_meta_fill_addr()
     * is supported. */
-   assert(!hk_query_reset_batch_supported(AGX_CHIP_G13G));
-   assert(!hk_query_reset_batch_supported(AGX_CHIP_G18G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G13G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G18G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G15G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G16G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G17P));

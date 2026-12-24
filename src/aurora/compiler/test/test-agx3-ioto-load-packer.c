@@ -734,6 +734,118 @@ test_gpu0_copy_specializations(bool source_kill)
 }
 
 static bool
+test_gpu1_load_specializations(void)
+{
+   struct agx3_ioto_load_packer packer;
+   struct agx_ioto_load_emit_ops ops;
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17G));
+   agx3_ioto_load_packer_ops(&packer, &ops);
+
+   const int32_t offsets[] = {
+      -32768, -4096, -256, -4, -1, 0, 1, 4, 127, 255, 256, 260, 4096, 32767,
+   };
+   for (unsigned oi = 0; oi < ARRAY_SIZE(offsets); ++oi) {
+      const int32_t off = offsets[oi];
+      const uint8_t ep = (off >= 0 && off <= 255) ? 0 : 2;
+      for (unsigned count = 1; count <= 4; ++count) {
+         for (unsigned data = 0; data < 256; data += 7) {
+            for (unsigned base = 0; base < 256; base += 17) {
+               struct agx_ioto_inflight_load load = absolute_record(0);
+               load.data.half = data;
+               load.base.half = base;
+               load.count_dwords = count;
+               load.byte_offset = off;
+
+               const struct agx3_mem_desc desc = {
+                  .data = data,
+                  .width = AGX3_MEM_W32,
+                  .mask = (uint8_t)((1u << count) - 1u),
+                  .base_is_uniform = false,
+                  .base = base,
+                  .base_kill = false,
+                  .idx_kind = AGX3_MEM_IDX_IMM,
+                  .idx_scaled = false,
+                  .byte_off = off,
+                  .slot = 1,
+                  .wait_mask = 0,
+               };
+               uint8_t expected[AGX3_MEM_MAX_LENGTH], length = 0;
+               const bool ref = agx3_mem_encode_load_form(
+                  AGX_ISA_ENCODING_AGX3C, &desc, ep, expected, &length);
+
+               struct agx_ioto_load_raw_record raw;
+               uint8_t slot = 0;
+               CHECK(ops.pack_load(ops.context, AGX_CHIP_G17G, &load, &raw,
+                                   &slot) == ref);
+               if (ref) {
+                  CHECK(slot == 1);
+                  CHECK(raw.length == length);
+                  CHECK(raw.kind == (ep == 0 ? AGX_IOTO_LOAD_RAW_LDDEV_EP0
+                                             : AGX_IOTO_LOAD_RAW_LDDEV_EP2));
+                  CHECK(memcmp(raw.bytes, expected, length) == 0);
+               }
+            }
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+test_gpu1_copy_specializations(void)
+{
+   struct agx3_ioto_load_packer packer;
+   struct agx_ioto_load_emit_ops ops;
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17G));
+   agx3_ioto_load_packer_ops(&packer, &ops);
+
+   for (unsigned sk = 0; sk < 2; ++sk) {
+      const bool source_kill = sk != 0;
+      for (int wait_slot = -1; wait_slot < 8; ++wait_slot) {
+         const struct agx3_field_kv baseline[] = {
+            {9, 3}, {10, 2}, {23, 2}, {24, 2}, {27, source_kill}, {28, 1}, {29, 35},
+         };
+         for (unsigned dst = 0; dst <= 512; dst += (dst < 132 || dst > 508 ? 1 : 13)) {
+            for (unsigned src = 0; src <= 512;
+                 src += (src < 8 || (src >= 250 && src <= 260) || src > 508 ? 1 : 19)) {
+               struct agx3_field_kv fields[3] = {{3, dst}, {16, src}};
+               unsigned nfields = 2;
+               if (wait_slot >= 0)
+                  fields[nfields++] = (struct agx3_field_kv){30 + wait_slot, 1};
+
+               uint8_t expected[32], length = 0;
+               bool reference = false;
+               unsigned ep;
+               for (ep = 0; ep < 2; ++ep) {
+                  reference = agx3_bind_compose(
+                     AGX_ISA_ENCODING_AGX3C, AGX3_MN_copy, ep, baseline,
+                     ARRAY_SIZE(baseline), fields, nfields, expected, &length);
+                  if (reference)
+                     break;
+               }
+               packer.copy_wait_emitted = (wait_slot < 0);
+               struct agx_ioto_inflight_load load = absolute_record(0);
+               load.data.half = src;
+               load.native_slot_half = dst;
+               load.signal_slot = (uint8_t)(wait_slot < 0 ? 1 : wait_slot + 1);
+               load.cprog_input_mask = source_kill ? 0 : 3;
+               struct agx_ioto_load_raw_record raw;
+               CHECK(ops.pack_copy(ops.context, AGX_CHIP_G17G, &load, 0, 3, &raw)
+                     == reference);
+               if (reference) {
+                  CHECK(raw.length == length);
+                  CHECK(raw.kind == (ep == 0 ? AGX_IOTO_LOAD_RAW_COPY_EP0
+                                             : AGX_IOTO_LOAD_RAW_COPY_EP1));
+                  CHECK(memcmp(raw.bytes, expected, length) == 0);
+               }
+            }
+         }
+      }
+   }
+   return true;
+}
+
+static bool
 test_pack_cprog_copies_null_and_bounds(void)
 {
    struct agx3_ioto_load_packer packer;
@@ -1084,6 +1196,89 @@ test_callback_transactional_aliasing_and_tail_zeroing(void)
    return true;
 }
 
+static bool
+test_gpu1_multi_round_copy_wait(void)
+{
+   /* Reusing a single agx3_ioto_load_packer across multiple M5 (GPU1) load
+    * rounds must reset copy_wait_emitted on each new round's LDDEV so round 2+
+    * COPY instructions still wait on the LDDEV scoreboard slot and match the
+    * per-call native wrappers byte-for-byte. */
+   uint8_t reused_buf[4096], native_buf[4096];
+   struct agx_ioto_inflight_load reused_loads[64], native_loads[64];
+   struct agx_ioto_inflight_load reused_sort[64], native_sort[64];
+   struct agx_ioto_load_cache_entry reused_cache[64], native_cache[64];
+
+   struct agx_ioto_load_core reused_core, native_core;
+   CHECK(agx_ioto_load_core_init(
+      &reused_core, AGX_CHIP_G17S,
+      (struct agx_ioto_load_sink){reused_buf, sizeof(reused_buf), 0},
+      reused_loads, ARRAY_SIZE(reused_loads), reused_cache,
+      ARRAY_SIZE(reused_cache), 4, false, false));
+   CHECK(agx_ioto_load_core_init(
+      &native_core, AGX_CHIP_G17S,
+      (struct agx_ioto_load_sink){native_buf, sizeof(native_buf), 0},
+      native_loads, ARRAY_SIZE(native_loads), native_cache,
+      ARRAY_SIZE(native_cache), 4, false, false));
+
+   struct agx3_ioto_load_packer packer;
+   struct agx_ioto_load_emit_ops ops;
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17S));
+   agx3_ioto_load_packer_ops(&packer, &ops);
+
+   const struct agx_ioto_load_workspace rws = {reused_sort, ARRAY_SIZE(reused_sort)};
+   const struct agx_ioto_load_workspace nws = {native_sort, ARRAY_SIZE(native_sort)};
+
+   /* 40 x 4-dword loads (160 dwords > single-round GPR budget) force 2+ rounds. */
+   for (unsigned i = 0; i < 40; ++i) {
+      struct agx_ioto_load_absolute load = {
+         .native_slot = (uint16_t)(i * 4),
+         .count_dwords = 4,
+         .address = UINT64_C(0x10000000) + (uint64_t)i * 16,
+         .lane_mask = 0xff,
+      };
+      struct agx_ioto_load_allocation a1, a2;
+      CHECK(agx_ioto_load_absolute(&reused_core, &load, &ops, rws, &a1));
+      CHECK(agx3_ioto_load_absolute_native(&native_core, &load, nws, &a2));
+   }
+   CHECK(agx_ioto_load_finish_round(&reused_core, true, &ops, rws));
+   CHECK(agx3_ioto_load_finish_round_native(&native_core, true, nws));
+
+   CHECK(reused_core.sink.length == native_core.sink.length);
+   CHECK(memcmp(reused_buf, native_buf, reused_core.sink.length) == 0);
+
+   /* Verify at least 2 distinct LDDEV->COPY rounds occurred and every round's
+    * first COPY has a wait slot set. */
+   unsigned rounds = 0;
+   bool saw_lddev_since_copy = false;
+   size_t off = 0;
+   while (off < reused_core.sink.length) {
+      struct agx_ioto_record rec;
+      size_t consumed = 0;
+      CHECK(agx_ioto_decode_one(AGX_CHIP_G17S, reused_buf + off,
+                                reused_core.sink.length - off, &rec, &consumed));
+      CHECK(consumed > 0);
+      if (rec.kind == AGX_IOTO_KIND_LDDEV_EP0 ||
+          rec.kind == AGX_IOTO_KIND_LDDEV_EP2) {
+         saw_lddev_since_copy = true;
+      } else if (rec.kind == AGX_IOTO_KIND_COPY_EP0 ||
+                 rec.kind == AGX_IOTO_KIND_COPY_EP1) {
+         if (saw_lddev_since_copy) {
+            rounds++;
+            /* Round-opening COPY must wait on slot 0 (encoded in ep0 byte3[7:5]
+             * == 1 or ep1 w0 bit 10). */
+            if (rec.kind == AGX_IOTO_KIND_COPY_EP0)
+               CHECK((reused_buf[off + 3] >> 5) == 1);
+            else
+               CHECK((reused_buf[off + 1] & 0x04) != 0);
+            saw_lddev_since_copy = false;
+         }
+      }
+      off += consumed;
+   }
+   CHECK(rounds >= 2);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1103,6 +1298,9 @@ main(int argc, char **argv)
        !test_cprog_round_failures() || !test_gpu0_load_specializations() ||
        !test_gpu0_copy_specializations(false) ||
        !test_gpu0_copy_specializations(true) ||
+       !test_gpu1_load_specializations() ||
+       !test_gpu1_copy_specializations() ||
+       !test_gpu1_multi_round_copy_wait() ||
        !test_pack_cprog_copies_null_and_bounds() ||
        !test_indirect_uniform_range_transactional_and_aliasing() ||
        !test_callback_transactional_aliasing_and_tail_zeroing())

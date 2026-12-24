@@ -665,6 +665,36 @@ main(void)
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
    }
 
+   /* HAL300 (G17G/G18G) general varyings accept OUTPUT_SELECT bit 22 (clipped
+    * barycentrics), while refusing unknown bits such as bit 23. */
+   {
+      struct agx_ppp_hal300_graphics_fields g = {
+         .fragment_program = UINT64_C(0x10000170700),
+         .general_varyings = true,
+         .output_select = 0x00410000u,
+         .uvs_words = 8,
+         .vertex_varying_components = 4,
+         .fragment_varying_components = 4,
+         .varying_counts_32 = 4,
+         .cf_binding_count = 2,
+         .cf_register_count = 4,
+         .varying_table = UINT64_C(0x10000000480),
+      };
+      struct agx_ppp_hal300_graphics_core g_out;
+      CHECK(agx_chip_clipped_barycentrics(AGX_CHIP_G18G));
+      CHECK(agx_chip_clipped_barycentrics(AGX_CHIP_G17G));
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
+      const uint8_t *r3 = g_out.bytes + g_out.offsets[3];
+      const uint32_t osel = r3[4] | ((uint32_t)r3[5] << 8) |
+                            ((uint32_t)r3[6] << 16) | ((uint32_t)r3[7] << 24);
+      CHECK(osel == 0x00410000u);
+
+      g.output_select = 0x00810000u;
+      CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
+      CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
+   }
+
    puts("M5 native PPP graphics records: PASS");
    return 0;
 }

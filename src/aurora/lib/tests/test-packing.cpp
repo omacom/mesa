@@ -388,10 +388,10 @@ TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)
    const enum agx_shade_model expected_flat[3][3] = {
       /* provoking = 0: logical 0,1,2 -> hw 0,1,2 */
       {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
-      /* provoking = 1: logical 0,1,2 -> hw 1,2,0 */
+      /* provoking = 1 (first-provoking triangle fan): logical 0,1,2 -> hw 1,2,0 */
       {AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0},
-      /* provoking = 2: logical 0,1,2 -> hw 2,0,1 */
-      {AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1},
+      /* provoking = 2 (last-provoking): logical 0,1,2 -> hw 0,1,2 */
+      {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
    };
 
    for (unsigned prov = 0; prov < 3; ++prov) {

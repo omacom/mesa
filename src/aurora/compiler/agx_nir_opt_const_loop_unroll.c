@@ -24,13 +24,13 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/hash_table.h"
-#include "util/u_dynarray.h"
 
 enum const_loop_rel {
    CL_REL_LT,
    CL_REL_LE,
    CL_REL_GT,
    CL_REL_GE,
+   CL_REL_NE,
 };
 
 struct const_counted_loop {
@@ -195,6 +195,18 @@ compute_top_trips(int64_t init, int64_t bound, int64_t step,
    if (step == 0)
       return false;
 
+   if (rel == CL_REL_NE) {
+      uint32_t uinit = (uint32_t)init;
+      uint32_t ubound = (uint32_t)bound;
+      uint64_t ustep = step > 0 ? (uint64_t)step : (uint64_t)(-step);
+      uint64_t delta =
+         step > 0 ? (uint32_t)(ubound - uinit) : (uint32_t)(uinit - ubound);
+      if (delta == 0 || (delta % ustep) != 0)
+         return false;
+      *trips_out = delta / ustep;
+      return true;
+   }
+
    if (is_unsigned) {
       uint64_t uinit = (uint32_t)init;
       uint64_t ubound = (uint32_t)bound;
@@ -303,7 +315,6 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
    if (nir_block_ends_in_jump(preheader) ||
-       nir_block_is_unreachable(preheader) ||
        nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch))
       return false;
 
@@ -386,7 +397,8 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
 
    nir_op op = nir_scalar_alu_op(cond);
    if (op != nir_op_ilt && op != nir_op_ige &&
-       op != nir_op_ult && op != nir_op_uge)
+       op != nir_op_ult && op != nir_op_uge &&
+       op != nir_op_ieq && op != nir_op_ine)
       return false;
 
    nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
@@ -405,17 +417,29 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
       if (!nir_scalar_is_const(y))
          continue;
       int64_t c = 0;
-      if (nir_scalar_is_alu(x) && nir_scalar_alu_op(x) == nir_op_iadd) {
-         for (unsigned k = 0; k < 2; ++k) {
-            nir_scalar kk = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, k));
-            nir_scalar other =
-               nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 1 - k));
+      if (nir_scalar_is_alu(x)) {
+         nir_op xop = nir_scalar_alu_op(x);
+         if (xop == nir_op_iadd) {
+            for (unsigned k = 0; k < 2; ++k) {
+               nir_scalar kk = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, k));
+               nir_scalar other =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 1 - k));
+               if (nir_scalar_is_const(kk) && other.comp == 0 &&
+                   other.def->num_components == 1 &&
+                   nir_def_instr(other.def)->type == nir_instr_type_phi) {
+                  c = nir_scalar_as_int(kk);
+                  x = other;
+                  break;
+               }
+            }
+         } else if (xop == nir_op_isub) {
+            nir_scalar other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+            nir_scalar kk = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 1));
             if (nir_scalar_is_const(kk) && other.comp == 0 &&
                 other.def->num_components == 1 &&
                 nir_def_instr(other.def)->type == nir_instr_type_phi) {
-               c = nir_scalar_as_int(kk);
+               c = -nir_scalar_as_int(kk);
                x = other;
-               break;
             }
          }
       }
@@ -443,17 +467,27 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
       return false;
 
    nir_scalar update = nir_scalar_resolved(back_src->src.ssa, 0);
-   if (!nir_scalar_is_alu(update) || nir_scalar_alu_op(update) != nir_op_iadd)
+   if (!nir_scalar_is_alu(update))
       return false;
 
+   nir_op uop = nir_scalar_alu_op(update);
    int64_t step = 0;
    bool found_step = false;
-   for (unsigned s = 0; s < 2; ++s) {
-      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(update, s));
-      nir_scalar other =
-         nir_scalar_chase_movs(nir_scalar_chase_alu_src(update, 1 - s));
+   if (uop == nir_op_iadd) {
+      for (unsigned s = 0; s < 2; ++s) {
+         nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(update, s));
+         nir_scalar other =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(update, 1 - s));
+         if (other.def == &phi->def && other.comp == 0 && nir_scalar_is_const(src)) {
+            step = nir_scalar_as_int(src);
+            found_step = true;
+         }
+      }
+   } else if (uop == nir_op_isub) {
+      nir_scalar other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(update, 0));
+      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(update, 1));
       if (other.def == &phi->def && other.comp == 0 && nir_scalar_is_const(src)) {
-         step = nir_scalar_as_int(src);
+         step = -nir_scalar_as_int(src);
          found_step = true;
       }
    }
@@ -467,16 +501,23 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
       return false;
 
    bool break_on_true = (break_in_then != negate);
-   bool less = (op == nir_op_ilt || op == nir_op_ult);
-   bool cont_less = break_on_true ? !less : less;
    enum const_loop_rel rel;
-   if (iv_left)
-      rel = cont_less ? CL_REL_LT : CL_REL_GE;
-   else
-      rel = cont_less ? CL_REL_GT : CL_REL_LE;
+   if (op == nir_op_ieq || op == nir_op_ine) {
+      bool break_on_eq = (op == nir_op_ieq) == break_on_true;
+      if (!break_on_eq)
+         return false;
+      rel = CL_REL_NE;
+   } else {
+      bool less = (op == nir_op_ilt || op == nir_op_ult);
+      bool cont_less = break_on_true ? !less : less;
+      if (iv_left)
+         rel = cont_less ? CL_REL_LT : CL_REL_GE;
+      else
+         rel = cont_less ? CL_REL_GT : CL_REL_LE;
 
-   if ((rel == CL_REL_LT || rel == CL_REL_LE) != (step > 0))
-      return false;
+      if ((rel == CL_REL_LT || rel == CL_REL_LE) != (step > 0))
+         return false;
+   }
 
    const bool is_unsigned = (op == nir_op_ult || op == nir_op_uge);
    const int64_t init_val =
@@ -490,6 +531,13 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    if (!bottom) {
       if (!compute_top_trips(init_val, bound_val, step, rel, is_unsigned, &trips))
          return false;
+   } else if (rel == CL_REL_NE) {
+      int64_t next_init =
+         (int64_t)(uint32_t)((uint32_t)init_val + (uint32_t)step);
+      uint64_t more = 0;
+      if (!compute_top_trips(next_init, bound_val, step, rel, true, &more))
+         return false;
+      trips = 1 + more;
    } else {
       int64_t next_init = init_val + step;
       if (is_unsigned) {
@@ -565,13 +613,17 @@ unroll_const_loop_in_place(const struct const_counted_loop *cl, unsigned factor)
 
       nir_cf_list copies[2 * 16];
       assert(factor <= 16);
+      struct hash_table *remap =
+         factor > 1 ? _mesa_pointer_hash_table_create(NULL) : NULL;
       for (unsigned i = 0; i + 1 < factor; ++i) {
-         struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+         if (i > 0)
+            _mesa_hash_table_clear(remap, NULL);
          nir_cf_list_clone(&copies[2 * i], &body_part, &loop->cf_node, remap);
          nir_cf_list_clone(&copies[2 * i + 1], &latch_stores, &loop->cf_node,
                            remap);
-         _mesa_hash_table_destroy(remap, NULL);
       }
+      if (remap)
+         _mesa_hash_table_destroy(remap, NULL);
 
       for (unsigned i = 0; i + 1 < factor; ++i) {
          nir_cf_reinsert(&copies[2 * i], nir_before_cf_node(&cl->nif->cf_node));
@@ -592,12 +644,16 @@ unroll_const_loop_in_place(const struct const_counted_loop *cl, unsigned factor)
 
       nir_cf_list copies[2 * 16];
       assert(factor <= 16);
+      struct hash_table *remap =
+         factor > 1 ? _mesa_pointer_hash_table_create(NULL) : NULL;
       for (unsigned i = 1; i < factor; ++i) {
-         struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+         if (i > 1)
+            _mesa_hash_table_clear(remap, NULL);
          nir_cf_list_clone(&copies[2 * i], &head, &loop->cf_node, remap);
          nir_cf_list_clone(&copies[2 * i + 1], &rest, &loop->cf_node, remap);
-         _mesa_hash_table_destroy(remap, NULL);
       }
+      if (remap)
+         _mesa_hash_table_destroy(remap, NULL);
 
       nir_cf_reinsert(&head, nir_before_cf_node(&cl->nif->cf_node));
       nir_cf_reinsert(&rest, nir_after_cf_list(&loop->body));
@@ -608,7 +664,7 @@ unroll_const_loop_in_place(const struct const_counted_loop *cl, unsigned factor)
    }
 }
 
-/* Match `s == iv_def + const_off` through a chain of scalar iadd-by-const ops. */
+/* Match `s == iv_def + const_off` through a chain of scalar iadd/isub-by-const ops. */
 static bool
 match_iv_plus_const(nir_scalar s, nir_def *iv_def, int64_t *out_off,
                     unsigned depth)
@@ -618,16 +674,29 @@ match_iv_plus_const(nir_scalar s, nir_def *iv_def, int64_t *out_off,
       *out_off = 0;
       return true;
    }
-   if (!depth || !nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+   if (!depth || !nir_scalar_is_alu(s))
       return false;
 
-   for (unsigned i = 0; i < 2; ++i) {
-      nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
-      nir_scalar o = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+         nir_scalar o = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+         if (nir_scalar_is_const(c)) {
+            int64_t sub = 0;
+            if (match_iv_plus_const(o, iv_def, &sub, depth - 1)) {
+               *out_off = sub + nir_scalar_as_int(c);
+               return true;
+            }
+         }
+      }
+   } else if (op == nir_op_isub) {
+      nir_scalar o = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
       if (nir_scalar_is_const(c)) {
          int64_t sub = 0;
          if (match_iv_plus_const(o, iv_def, &sub, depth - 1)) {
-            *out_off = sub + nir_scalar_as_int(c);
+            *out_off = sub - nir_scalar_as_int(c);
             return true;
          }
       }
@@ -636,17 +705,10 @@ match_iv_plus_const(nir_scalar s, nir_def *iv_def, int64_t *out_off,
 }
 
 static bool
-match_bit_mask_for_offset(nir_scalar s, nir_def *iv_def, int64_t expected_off)
+match_bit_pos(nir_scalar sh, nir_def *iv_def, int64_t expected_k,
+              bool descending, bool msb_first)
 {
-   s = nir_scalar_chase_movs(s);
-   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ishl)
-      return false;
-
-   nir_scalar base = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
-   nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
-   if (!nir_scalar_is_const(base) || nir_scalar_as_uint(base) != 1)
-      return false;
-
+   sh = nir_scalar_chase_movs(sh);
    if (nir_scalar_is_alu(sh) && nir_scalar_alu_op(sh) == nir_op_iand) {
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, 0));
       nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, 1));
@@ -657,52 +719,350 @@ match_bit_mask_for_offset(nir_scalar s, nir_def *iv_def, int64_t expected_off)
    }
 
    int64_t off = 0;
-   return match_iv_plus_const(sh, iv_def, &off, 16) && off == expected_off;
+   if (descending)
+      return match_iv_plus_const(sh, iv_def, &off, 16) && off == -expected_k;
+
+   if (!msb_first)
+      return match_iv_plus_const(sh, iv_def, &off, 16) && off == expected_k;
+
+   /* Ascending MSB-first: `31 - (iv + k)` or `(iv + k) ^ 31`. */
+   if (!nir_scalar_is_alu(sh))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(sh);
+   if (op == nir_op_isub) {
+      nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, 0));
+      nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, 1));
+      return nir_scalar_is_const(c) &&
+             match_iv_plus_const(x, iv_def, &off, 16) &&
+             nir_scalar_as_int(c) - off == 31 - expected_k;
+   }
+   if (op == nir_op_ixor) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, i));
+         nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, 1 - i));
+         if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) == 31 &&
+             match_iv_plus_const(x, iv_def, &off, 16) && off == expected_k)
+            return true;
+      }
+   }
+   return false;
 }
 
-/* Match `ior(prev, 1u << (iv + expected_off))` (either operand order). */
 static bool
-match_ior_bit(nir_scalar s, nir_def *iv_def, int64_t expected_off,
-              nir_def **prev_out, nir_alu_instr **ior_out)
+match_bit_mask_for_step(nir_scalar s, nir_def *iv_def, int64_t expected_k,
+                        bool descending, bool msb_first)
 {
    s = nir_scalar_chase_movs(s);
-   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ior)
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ishl)
       return false;
-   nir_alu_instr *ior = nir_def_as_alu(s.def);
-   if (ior->def.num_components != 1 || ior->def.bit_size != 32)
+
+   nir_scalar base = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   if (!nir_scalar_is_const(base) || nir_scalar_as_uint(base) != 1)
+      return false;
+
+   return match_bit_pos(sh, iv_def, expected_k, descending, msb_first);
+}
+
+/* Match `ior/iadd(prev, 1u << pos)` (either operand order). */
+static bool
+match_combine_bit(nir_scalar s, nir_def *iv_def, int64_t expected_k,
+                  bool descending, bool msb_first, nir_def **prev_out,
+                  nir_alu_instr **comb_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_ior && op != nir_op_iadd)
+      return false;
+   nir_alu_instr *comb = nir_def_as_alu(s.def);
+   if (comb->def.num_components != 1 || comb->def.bit_size != 32)
       return false;
 
    nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
    nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
-   if (match_bit_mask_for_offset(b, iv_def, expected_off) &&
+   if (match_bit_mask_for_step(b, iv_def, expected_k, descending, msb_first) &&
        a.comp == 0 && a.def->num_components == 1) {
       *prev_out = a.def;
-      *ior_out = ior;
+      *comb_out = comb;
       return true;
    }
-   if (match_bit_mask_for_offset(a, iv_def, expected_off) &&
+   if (match_bit_mask_for_step(a, iv_def, expected_k, descending, msb_first) &&
        b.comp == 0 && b.def->num_components == 1) {
       *prev_out = b.def;
-      *ior_out = ior;
+      *comb_out = comb;
       return true;
    }
    return false;
 }
 
-/* After unrolling a [0, 32) unit-stepped loop by an exact divisor F of 32,
- * rewrite any 0-initialized 32-bit bit-pack accumulator phi `d` whose F steps
- * each conditionally OR `1u << (iv + k)` into an F-bit constant-mask chunk
- * merged with one funnel shift `(d >> F) | (chunk << (32 - F))`.
+/* Match a conditional single-bit value at `pos`:
+ *   - `bcsel(c, 1u << pos, 0)` or `bcsel(c, 0, 1u << pos)`
+ *   - `ishl(b2i32(c) | bcsel(c, 1, 0) | bcsel(c, 0, 1), pos)` */
+static bool
+match_cond_shifted_bit(nir_scalar s, nir_def *iv_def, int64_t expected_k,
+                       bool descending, bool msb_first, nir_scalar *cond_out,
+                       bool *invert_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || s.def->bit_size != 32)
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_bcsel) {
+      nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar t = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      nir_scalar f = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      if (c.def->bit_size != 1)
+         return false;
+      if (match_bit_mask_for_step(t, iv_def, expected_k, descending, msb_first) &&
+          nir_scalar_is_const(f) && nir_scalar_as_uint(f) == 0) {
+         *cond_out = c;
+         *invert_out = false;
+         return true;
+      }
+      if (match_bit_mask_for_step(f, iv_def, expected_k, descending, msb_first) &&
+          nir_scalar_is_const(t) && nir_scalar_as_uint(t) == 0) {
+         *cond_out = c;
+         *invert_out = true;
+         return true;
+      }
+      return false;
+   }
+
+   if (op == nir_op_ishl) {
+      nir_scalar bit = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (!match_bit_pos(sh, iv_def, expected_k, descending, msb_first) ||
+          !nir_scalar_is_alu(bit))
+         return false;
+      nir_op bop = nir_scalar_alu_op(bit);
+      if (bop == nir_op_b2i32) {
+         nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(bit, 0));
+         if (c.def->bit_size == 1) {
+            *cond_out = c;
+            *invert_out = false;
+            return true;
+         }
+      } else if (bop == nir_op_bcsel) {
+         nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(bit, 0));
+         nir_scalar t = nir_scalar_chase_movs(nir_scalar_chase_alu_src(bit, 1));
+         nir_scalar f = nir_scalar_chase_movs(nir_scalar_chase_alu_src(bit, 2));
+         if (c.def->bit_size == 1 && nir_scalar_is_const(t) &&
+             nir_scalar_is_const(f)) {
+            uint64_t tv = nir_scalar_as_uint(t);
+            uint64_t fv = nir_scalar_as_uint(f);
+            if (tv == 1 && fv == 0) {
+               *cond_out = c;
+               *invert_out = false;
+               return true;
+            }
+            if (tv == 0 && fv == 1) {
+               *cond_out = c;
+               *invert_out = true;
+               return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+match_bitpack_step(nir_alu_instr *root, nir_def *iv_def, int64_t expected_k,
+                   bool descending, bool msb_first, nir_def **prev_out,
+                   nir_scalar *cond_out, bool *invert_out,
+                   nir_alu_instr **aux_prev_out)
+{
+   if (root->def.num_components != 1 || root->def.bit_size != 32)
+      return false;
+
+   *aux_prev_out = NULL;
+
+   /* Form A: `bcsel(c, prev |/+ (1u << pos), prev)` (either polarity). */
+   if (root->op == nir_op_bcsel) {
+      nir_scalar c = nir_scalar_chase_movs(
+         nir_get_scalar(root->src[0].src.ssa, root->src[0].swizzle[0]));
+      nir_scalar t = nir_scalar_chase_movs(
+         nir_get_scalar(root->src[1].src.ssa, root->src[1].swizzle[0]));
+      nir_scalar f = nir_scalar_chase_movs(
+         nir_get_scalar(root->src[2].src.ssa, root->src[2].swizzle[0]));
+      if (c.def->bit_size != 1)
+         return false;
+
+      nir_def *prev = NULL;
+      nir_alu_instr *comb = NULL;
+      bool inv = false;
+      if (match_combine_bit(t, iv_def, expected_k, descending, msb_first,
+                            &prev, &comb) &&
+          f.def == prev && f.comp == 0) {
+         inv = false;
+      } else if (match_combine_bit(f, iv_def, expected_k, descending, msb_first,
+                                   &prev, &comb) &&
+                 t.def == prev && t.comp == 0) {
+         inv = true;
+      } else {
+         return false;
+      }
+
+      /* `prev |/+ (1u << pos)` must feed only this select. */
+      nir_foreach_use_including_if(u, &comb->def) {
+         if (nir_src_is_if(u) || nir_src_use_instr(u) != &root->instr)
+            return false;
+      }
+
+      *prev_out = prev;
+      *cond_out = c;
+      *invert_out = inv;
+      *aux_prev_out = comb;
+      return true;
+   }
+
+   /* Form B: `prev |/+ (c ? (1u << pos) : 0)` or `prev |/+ (b2i32(c) << pos)`. */
+   if (root->op == nir_op_ior || root->op == nir_op_iadd) {
+      nir_scalar a = nir_scalar_chase_movs(
+         nir_get_scalar(root->src[0].src.ssa, root->src[0].swizzle[0]));
+      nir_scalar b = nir_scalar_chase_movs(
+         nir_get_scalar(root->src[1].src.ssa, root->src[1].swizzle[0]));
+      if (match_cond_shifted_bit(b, iv_def, expected_k, descending, msb_first,
+                                 cond_out, invert_out) &&
+          a.comp == 0 && a.def->num_components == 1) {
+         *prev_out = a.def;
+         return true;
+      }
+      if (match_cond_shifted_bit(a, iv_def, expected_k, descending, msb_first,
+                                 cond_out, invert_out) &&
+          b.comp == 0 && b.def->num_components == 1) {
+         *prev_out = b.def;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+try_strength_reduce_bitpack_phi(nir_builder *b, nir_loop *loop,
+                                nir_phi_instr *iv_phi, nir_phi_instr *d_phi,
+                                nir_def *d_back, unsigned factor, bool bottom,
+                                bool descending, bool msb_first)
+{
+   nir_block *body_blk = nir_def_block(d_back);
+   nir_scalar conds[16];
+   bool invert[16];
+   nir_alu_instr *roots[16];
+   nir_alu_instr *aux_prev[16];
+   nir_def *cur = d_back;
+
+   for (int k = (int)factor - 1; k >= 0; --k) {
+      nir_instr *ci = nir_def_instr(cur);
+      if (ci->block != body_blk || ci->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *root = nir_instr_as_alu(ci);
+      nir_def *prev = NULL;
+      nir_scalar c = {0};
+      bool inv = false;
+      nir_alu_instr *aux = NULL;
+      if (!match_bitpack_step(root, &iv_phi->def, k, descending, msb_first,
+                              &prev, &c, &inv, &aux))
+         return false;
+
+      /* Intermediate results must not escape the chain. */
+      if (k < (int)factor - 1) {
+         nir_foreach_use_including_if(u, cur) {
+            if (nir_src_is_if(u))
+               return false;
+            nir_instr *ui = nir_src_use_instr(u);
+            if (ui != &roots[k + 1]->instr &&
+                (!aux_prev[k + 1] || ui != &aux_prev[k + 1]->instr))
+               return false;
+         }
+      }
+
+      conds[k] = c;
+      invert[k] = inv;
+      roots[k] = root;
+      aux_prev[k] = aux;
+      cur = prev;
+   }
+
+   if (cur != &d_phi->def)
+      return false;
+
+   /* `d_phi` itself must not be read inside the loop outside step 0.
+    * After the loop it is the final value only for top-tested loops; a
+    * bottom-tested loop exits with `d_phi` holding the previous word. */
+   nir_foreach_use_including_if(u, &d_phi->def) {
+      if (!block_in_loop(src_use_block(u), loop)) {
+         if (bottom)
+            return false;
+         continue;
+      }
+      if (nir_src_is_if(u))
+         return false;
+      nir_instr *ui = nir_src_use_instr(u);
+      if (ui != &roots[0]->instr &&
+          (!aux_prev[0] || ui != &aux_prev[0]->instr))
+         return false;
+   }
+
+   /* Also check `d_back` has no in-loop uses other than `d_phi`. */
+   nir_foreach_use_including_if(u, d_back) {
+      if (nir_src_is_if(u)) {
+         if (block_in_loop(src_use_block(u), loop))
+            return false;
+         continue;
+      }
+      nir_instr *ui = nir_src_use_instr(u);
+      if (block_in_loop(ui->block, loop) && ui != &d_phi->instr)
+         return false;
+   }
+
+   nir_def *chunk = NULL;
+   for (unsigned k = 0; k < factor; ++k) {
+      b->cursor = nir_before_instr(&roots[k]->instr);
+      nir_def *ck = nir_mov_scalar(b, conds[k]);
+      const uint32_t bit_mask =
+         msb_first ? (1u << (factor - 1 - k)) : (1u << k);
+      nir_def *bit = invert[k]
+                        ? nir_bcsel(b, ck, nir_imm_int(b, 0),
+                                    nir_imm_int(b, bit_mask))
+                        : nir_bcsel(b, ck, nir_imm_int(b, bit_mask),
+                                    nir_imm_int(b, 0));
+      chunk = chunk ? nir_ior(b, chunk, bit) : bit;
+   }
+
+   b->cursor = nir_before_instr(&roots[factor - 1]->instr);
+   nir_def *d_new =
+      msb_first
+         ? nir_ior(b, nir_ishl_imm(b, &d_phi->def, factor), chunk)
+         : nir_ior(b, nir_ushr_imm(b, &d_phi->def, factor),
+                   nir_ishl_imm(b, chunk, 32 - factor));
+   nir_def_replace(d_back, d_new);
+   return true;
+}
+
+/* After unrolling a 32-trip unit-stepped loop ([0, 32) or [31, 0]) by an exact
+ * divisor F of 32, rewrite any 0-initialized 32-bit bit-pack accumulator phi
+ * `d` whose F steps each conditionally set bit `iv + k` (LSB-first) or
+ * `31 - (iv + k)` / `iv - k` (MSB-first) into an F-bit constant-mask chunk
+ * merged with one shift-OR (`(d >> F) | (chunk << (32 - F))` or
+ * `(d << F) | chunk`).
  *
  * On every outer iteration but the first, the rewritten `d_phi` holds the
- * partial word funnel-shifted to the top instead of in its low bits, so inside
- * the loop only the select chain may read `d_phi` or the values it builds.
- * After the loop `d_back` is exact, and so is `d_phi` for top-tested loops,
- * which exit at the header. `bottom` marks bottom-tested loops, which exit
- * after the last step, when `d_phi` is still one iteration behind. */
+ * partial word shifted to the top (LSB-first) or low bits (MSB-first), so
+ * inside the loop only the bit-pack chain may read `d_phi` or intermediate
+ * values it builds. After the loop `d_back` is exact, and so is `d_phi` for
+ * top-tested loops, which exit at the header. `bottom` marks bottom-tested
+ * loops, which exit after the last step, when `d_phi` is still one iteration
+ * behind. */
 static bool
 strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
-                                 unsigned factor, bool bottom)
+                                 unsigned factor, bool bottom, bool descending)
 {
    if (factor < 2 || factor > 16 || (32u % factor) != 0)
       return false;
@@ -711,7 +1071,10 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
 
-   /* Locate the unrolled IV phi (init == 0, back == iv + factor). */
+   const uint32_t expected_init = descending ? 31u : 0u;
+   const int64_t expected_step = descending ? -(int64_t)factor : (int64_t)factor;
+
+   /* Locate the unrolled IV phi (init == 0/31, back == iv +/- factor). */
    nir_phi_instr *iv_phi = NULL;
    nir_foreach_phi(phi, header) {
       if (phi->def.num_components != 1 || phi->def.bit_size != 32)
@@ -721,12 +1084,12 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
       if (!init_s || !back_s)
          continue;
       nir_scalar is = nir_scalar_resolved(init_s->src.ssa, 0);
-      if (!nir_scalar_is_const(is) || nir_scalar_as_uint(is) != 0)
+      if (!nir_scalar_is_const(is) || nir_scalar_as_uint(is) != expected_init)
          continue;
       int64_t step = 0;
       if (match_iv_plus_const(nir_scalar_resolved(back_s->src.ssa, 0),
                               &phi->def, &step, 16) &&
-          step == (int64_t)factor) {
+          step == expected_step) {
          iv_phi = phi;
          break;
       }
@@ -751,180 +1114,68 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
          continue;
 
       nir_def *d_back = back_s->src.ssa;
-      nir_block *body_blk = nir_def_block(d_back);
-      if (!block_in_loop(body_blk, loop))
+      if (!block_in_loop(nir_def_block(d_back), loop))
          continue;
 
-      nir_scalar conds[16];
-      bool invert[16];
-      nir_alu_instr *sels[16];
-      nir_alu_instr *iors[16];
-      nir_def *cur = d_back;
-      bool ok = true;
-
-      for (int k = (int)factor - 1; k >= 0; --k) {
-         nir_instr *ci = nir_def_instr(cur);
-         if (ci->block != body_blk || ci->type != nir_instr_type_alu) {
-            ok = false;
-            break;
-         }
-         nir_alu_instr *sel = nir_instr_as_alu(ci);
-         if (sel->op != nir_op_bcsel || sel->def.num_components != 1 ||
-             sel->def.bit_size != 32) {
-            ok = false;
-            break;
-         }
-
-         nir_scalar c = nir_scalar_chase_movs(
-            nir_get_scalar(sel->src[0].src.ssa, sel->src[0].swizzle[0]));
-         nir_scalar t = nir_scalar_chase_movs(
-            nir_get_scalar(sel->src[1].src.ssa, sel->src[1].swizzle[0]));
-         nir_scalar f = nir_scalar_chase_movs(
-            nir_get_scalar(sel->src[2].src.ssa, sel->src[2].swizzle[0]));
-         if (c.def->bit_size != 1) {
-            ok = false;
-            break;
-         }
-
-         nir_def *prev = NULL;
-         nir_alu_instr *ior = NULL;
-         bool inv = false;
-         if (match_ior_bit(t, &iv_phi->def, k, &prev, &ior) &&
-             f.def == prev && f.comp == 0) {
-            inv = false;
-         } else if (match_ior_bit(f, &iv_phi->def, k, &prev, &ior) &&
-                    t.def == prev && t.comp == 0) {
-            inv = true;
-         } else {
-            ok = false;
-            break;
-         }
-
-         /* `prev | (1u << (iv + k))` must feed only this select. */
-         nir_foreach_use_including_if(u, &ior->def) {
-            if (nir_src_is_if(u) || nir_src_use_instr(u) != &sel->instr) {
-               ok = false;
-               break;
-            }
-         }
-         if (!ok)
-            break;
-
-         /* Intermediate results must not escape the chain. */
-         if (k < (int)factor - 1) {
-            nir_foreach_use_including_if(u, cur) {
-               if (nir_src_is_if(u)) {
-                  ok = false;
-                  break;
-               }
-               nir_instr *ui = nir_src_use_instr(u);
-               if (ui != &sels[k + 1]->instr && ui != &iors[k + 1]->instr) {
-                  ok = false;
-                  break;
-               }
-            }
-            if (!ok)
-               break;
-         }
-
-         conds[k] = c;
-         invert[k] = inv;
-         sels[k] = sel;
-         iors[k] = ior;
-         cur = prev;
+      if (descending) {
+         progress |= try_strength_reduce_bitpack_phi(&b, loop, iv_phi, d_phi,
+                                                     d_back, factor, bottom,
+                                                     true, true);
+      } else if (try_strength_reduce_bitpack_phi(&b, loop, iv_phi, d_phi,
+                                                 d_back, factor, bottom, false,
+                                                 false) ||
+                 try_strength_reduce_bitpack_phi(&b, loop, iv_phi, d_phi,
+                                                 d_back, factor, bottom, false,
+                                                 true)) {
+         progress = true;
       }
-
-      if (!ok || cur != &d_phi->def)
-         continue;
-
-      /* `d_phi` itself must not be read inside the loop outside step 0.
-       * After the loop it is the final value only for top-tested loops; a
-       * bottom-tested loop exits with `d_phi` holding the previous word
-       * shifted left by `factor`. */
-      nir_foreach_use_including_if(u, &d_phi->def) {
-         if (!block_in_loop(src_use_block(u), loop)) {
-            if (bottom) {
-               ok = false;
-               break;
-            }
-            continue;
-         }
-         if (nir_src_is_if(u) || (nir_src_use_instr(u) != &sels[0]->instr &&
-                                  nir_src_use_instr(u) != &iors[0]->instr)) {
-            ok = false;
-            break;
-         }
-      }
-      if (!ok)
-         continue;
-
-      /* Also check `d_back` has no in-loop uses other than `d_phi`. */
-      nir_foreach_use_including_if(u, d_back) {
-         if (nir_src_is_if(u)) {
-            if (block_in_loop(src_use_block(u), loop)) {
-               ok = false;
-               break;
-            }
-            continue;
-         }
-         nir_instr *ui = nir_src_use_instr(u);
-         if (block_in_loop(ui->block, loop) && ui != &d_phi->instr) {
-            ok = false;
-            break;
-         }
-      }
-      if (!ok)
-         continue;
-
-      b.cursor = nir_before_instr(&sels[0]->instr);
-      nir_def *c0 = nir_mov_scalar(&b, conds[0]);
-      nir_def *chunk = invert[0]
-                          ? nir_bcsel(&b, c0, nir_imm_int(&b, 0),
-                                      nir_imm_int(&b, 1))
-                          : nir_bcsel(&b, c0, nir_imm_int(&b, 1),
-                                      nir_imm_int(&b, 0));
-      for (unsigned k = 1; k < factor; ++k) {
-         b.cursor = nir_before_instr(&sels[k]->instr);
-         nir_def *ck = nir_mov_scalar(&b, conds[k]);
-         nir_def *bit = invert[k]
-                           ? nir_bcsel(&b, ck, nir_imm_int(&b, 0),
-                                       nir_imm_int(&b, 1u << k))
-                           : nir_bcsel(&b, ck, nir_imm_int(&b, 1u << k),
-                                       nir_imm_int(&b, 0));
-         chunk = nir_ior(&b, chunk, bit);
-      }
-
-      b.cursor = nir_before_instr(&sels[factor - 1]->instr);
-      nir_def *d_new = nir_ior(&b, nir_ushr_imm(&b, &d_phi->def, factor),
-                               nir_ishl_imm(&b, chunk, 32 - factor));
-      nir_def_replace(d_back, d_new);
-      progress = true;
    }
 
    return progress;
 }
 
-static void
-collect_loops_rec(struct exec_list *list, struct util_dynarray *loops)
+static bool
+find_const_unroll_candidate(nir_function_impl *impl, struct exec_list *list,
+                            unsigned max_factor,
+                            struct const_counted_loop *cl_out,
+                            unsigned *factor_out)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         collect_loops_rec(&nif->then_list, loops);
-         collect_loops_rec(&nif->else_list, loops);
+         if (find_const_unroll_candidate(impl, &nif->then_list, max_factor,
+                                         cl_out, factor_out) ||
+             find_const_unroll_candidate(impl, &nif->else_list, max_factor,
+                                         cl_out, factor_out))
+            return true;
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         collect_loops_rec(&loop->body, loops);
-         util_dynarray_append(loops, loop);
+         if (find_const_unroll_candidate(impl, &loop->body, max_factor, cl_out,
+                                         factor_out))
+            return true;
+
+         struct const_counted_loop cl;
+         unsigned f = 0;
+         if (analyze_const_counted_loop(loop, &cl) &&
+             (f = choose_exact_factor(&cl, max_factor))) {
+            nir_metadata_require(impl, nir_metadata_block_index |
+                                          nir_metadata_dominance);
+            if (!nir_block_is_unreachable(nir_loop_predecessor_block(loop))) {
+               *cl_out = cl;
+               *factor_out = f;
+               return true;
+            }
+         }
          break;
       }
       default:
          break;
       }
    }
+   return false;
 }
 
 bool
@@ -937,42 +1188,31 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_block_index |
-                                    nir_metadata_dominance);
-      nir_index_ssa_defs(impl);
-
       unsigned n = 0;
       while (n < 32) {
-         struct util_dynarray loops;
-         util_dynarray_init(&loops, NULL);
-         collect_loops_rec(&impl->body, &loops);
-
          struct const_counted_loop cl;
          unsigned f = 0;
-         util_dynarray_foreach(&loops, nir_loop *, lp) {
-            if (analyze_const_counted_loop(*lp, &cl) &&
-                (f = choose_exact_factor(&cl, max_factor)))
-               break;
-         }
-         util_dynarray_fini(&loops);
-         if (!f)
+         if (!find_const_unroll_candidate(impl, &impl->body, max_factor, &cl,
+                                          &f))
             break;
 
          if (widest)
             *widest = MAX2(*widest, f);
 
-         const bool maybe_bitpack =
+         const bool maybe_bitpack_asc =
             (cl.init_val == 0 && cl.step == 1 && cl.trips == 32);
+         const bool maybe_bitpack_desc =
+            (cl.init_val == 31 && cl.step == -1 && cl.trips == 32);
 
          unroll_const_loop_in_place(&cl, f);
          nir_progress(true, impl, nir_metadata_none);
          nir_lower_reg_intrinsics_to_ssa_impl(impl);
-         nir_metadata_require(impl, nir_metadata_block_index |
-                                       nir_metadata_dominance);
          nir_index_ssa_defs(impl);
 
-         if (maybe_bitpack)
-            strength_reduce_unrolled_bitpack(impl, cl.loop, f, cl.bottom);
+         if (maybe_bitpack_asc)
+            strength_reduce_unrolled_bitpack(impl, cl.loop, f, cl.bottom, false);
+         else if (maybe_bitpack_desc)
+            strength_reduce_unrolled_bitpack(impl, cl.loop, f, cl.bottom, true);
 
          n++;
       }

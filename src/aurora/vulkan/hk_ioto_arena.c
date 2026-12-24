@@ -21,8 +21,16 @@ void
 hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
 {
    struct hk_ioto_arena *arena = &cmd->ioto;
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
-   hk_cmd_pool_free_ioto_span(hk_cmd_buffer_pool(cmd), arena->span);
+   hk_cmd_pool_free_ioto_span(pool, arena->span);
+   if (arena->retired_spans.next) {
+      list_for_each_entry_safe(struct hk_vdm_allocation, span,
+                               &arena->retired_spans, link) {
+         list_del(&span->link);
+         hk_cmd_pool_free_ioto_span(pool, span);
+      }
+   }
    memset(arena, 0, sizeof(*arena));
 }
 
@@ -47,6 +55,17 @@ hk_ioto_arena_clean(struct hk_cmd_buffer *cmd)
    return false;
 }
 
+static void
+hk_ioto_arena_retire_span(struct hk_ioto_arena *arena)
+{
+   if (!arena->span)
+      return;
+   if (!arena->retired_spans.next)
+      list_inithead(&arena->retired_spans);
+   list_addtail(&arena->span->link, &arena->retired_spans);
+   arena->span = NULL;
+}
+
 static bool
 hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
 {
@@ -55,20 +74,29 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
 
    hk_ioto_arena_clean(cmd);
 
-   /* See HK_CMD_SPAN_SIZE: one upload writes about 500 bytes of programs. */
-   if (!arena->map && size <= HK_CMD_SPAN_SIZE &&
-       hk_g17p_cached_cmd_memory(&dev->dev)) {
+   /* Start small (16 KiB) for light recordings; if a command buffer overflows
+    * the initial span, grow with recyclable 64 KiB slab spans before falling
+    * back to per-command-buffer 128 KiB BOs. */
+   if (hk_g17p_cached_cmd_memory(&dev->dev) && size <= HK_CMD_STREAM_SPAN_SIZE) {
+      const uint32_t span_size =
+         (!arena->map && size <= HK_CMD_SPAN_SIZE) ? HK_CMD_SPAN_SIZE
+                                                   : HK_CMD_STREAM_SPAN_SIZE;
       struct agx_ptr ptr;
-      if (hk_cmd_pool_alloc_ioto_span(hk_cmd_buffer_pool(cmd), &ptr,
-                                      &arena->span) != VK_SUCCESS)
+      struct hk_vdm_allocation *new_span = NULL;
+      if (hk_cmd_pool_alloc_ioto_span_size(hk_cmd_buffer_pool(cmd), span_size,
+                                           &ptr, &new_span) == VK_SUCCESS) {
+         hk_ioto_arena_retire_span(arena);
+         arena->bo = NULL;
+         arena->span = new_span;
+         arena->map = ptr.cpu;
+         arena->base = ptr.gpu;
+         arena->cursor = 0;
+         arena->capacity = span_size;
+         arena->chunk_bytes += span_size;
+         return true;
+      }
+      if (!arena->map && size <= HK_CMD_SPAN_SIZE)
          return false;
-
-      arena->map = ptr.cpu;
-      arena->base = ptr.gpu;
-      arena->cursor = 0;
-      arena->capacity = HK_CMD_SPAN_SIZE;
-      arena->chunk_bytes += HK_CMD_SPAN_SIZE;
-      return true;
    }
 
    const size_t chunk =
@@ -94,6 +122,7 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    /* The chunk is retained exactly like the per-program BOs it replaces. */
    util_dynarray_append(&cmd->large_bos, bo);
 
+   hk_ioto_arena_retire_span(arena);
    arena->bo = bo;
    arena->map = map;
    arena->base = bo->va->addr;

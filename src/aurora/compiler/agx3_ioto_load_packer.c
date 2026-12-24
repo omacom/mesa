@@ -122,6 +122,57 @@ pack_gpu0_absolute_load(const struct agx_ioto_inflight_load *load,
 }
 
 static bool
+pack_gpu1_absolute_load(const struct agx_ioto_inflight_load *load,
+                        uint8_t *bytes, uint8_t *length,
+                        enum agx_ioto_load_raw_kind *kind)
+{
+   if (load->data.half >= 256 || (load->base.half & 1) != 0 ||
+       load->base.half > 252 ||
+       load->count_dwords < 1 || load->count_dwords > 4 ||
+       load->byte_offset < INT16_MIN || load->byte_offset > INT16_MAX)
+      return false;
+
+   /* Direct AGX3C (M5) LDDEV ep0 (8 B, 0 <= off <= 255) and ep2 (14 B,
+    * signed 16-bit off) encoders for loadAbsolute (w32, slot=1, GPR base,
+    * immediate unscaled byte offset, no waits). Exhaustively verified
+    * byte-for-byte against agx3_mem_encode_load_form() in the packer test. */
+   static const uint16_t mask_w2[4] = {0x0000, 0x0820, 0x0840, 0x0860};
+   const uint16_t data = load->data.half;
+   const uint16_t base = load->base.half;
+   const uint16_t off = (uint16_t)load->byte_offset;
+   const bool use_ep0 = load->byte_offset >= 0 && load->byte_offset <= 255;
+
+   const uint16_t w0 = 0x000fu | ((data & 0x1eu) << 3) | (base << 8);
+   const uint16_t w1 = 0x0003u | ((data & 0x60u) << 1);
+   const uint16_t w2 = 0x0480u | mask_w2[load->count_dwords - 1] |
+                       ((data & 1u) << 2) | ((data & 0x80u) << 5);
+   const uint16_t w3 = (use_ep0 ? 0x2000u : 0xa000u) | ((off & 0xffu) << 5);
+
+   bytes[0] = (uint8_t)w0;
+   bytes[1] = (uint8_t)(w0 >> 8);
+   bytes[2] = (uint8_t)w1;
+   bytes[3] = (uint8_t)(w1 >> 8);
+   bytes[4] = (uint8_t)w2;
+   bytes[5] = (uint8_t)(w2 >> 8);
+   bytes[6] = (uint8_t)w3;
+   bytes[7] = (uint8_t)(w3 >> 8);
+   if (use_ep0) {
+      *length = 8;
+      *kind = AGX_IOTO_LOAD_RAW_LDDEV_EP0;
+   } else {
+      bytes[8] = 0x01;
+      bytes[9] = 0x00;
+      bytes[10] = 0x00;
+      bytes[11] = 0x00;
+      bytes[12] = 0x00;
+      bytes[13] = (uint8_t)(off >> 8);
+      *length = 14;
+      *kind = AGX_IOTO_LOAD_RAW_LDDEV_EP2;
+   }
+   return true;
+}
+
+static bool
 pack_absolute_load(void *context, enum agx_chip chip,
                    const struct agx_ioto_inflight_load *load,
                    struct agx_ioto_load_raw_record *record,
@@ -168,16 +219,18 @@ pack_absolute_load(void *context, enum agx_chip chip,
          return false;
       staged.kind = AGX_IOTO_GPU0_INLINE_LDDEV14;
    } else if (packer->encoding == AGX_IOTO_LOAD_ENCODING_GPU1) {
-      /* Apple's generic HAL300 emitter tries 0,1,3,4,2,5.  The fixed
-       * loadAbsolute register forms are in the 0/1/2 family, have no waits,
-       * and therefore select ep0 for an unsigned byte offset <= 255 and ep2
-       * for the remaining signed-16-bit offsets. */
-      const uint8_t ep =
-         load->byte_offset >= 0 && load->byte_offset <= 255 ? 0 : 2;
-      if (!agx3_mem_encode_load_form(AGX_ISA_ENCODING_AGX3C, &desc, ep,
-                                     staged.bytes, &length))
-         return false;
-      staged.kind = gpu1_lddev_kind(ep);
+      if (!pack_gpu1_absolute_load(load, staged.bytes, &length, &staged.kind)) {
+         /* Apple's generic HAL300 emitter tries 0,1,3,4,2,5.  The fixed
+          * loadAbsolute register forms are in the 0/1/2 family, have no waits,
+          * and therefore select ep0 for an unsigned byte offset <= 255 and ep2
+          * for the remaining signed-16-bit offsets. */
+         const uint8_t ep =
+            load->byte_offset >= 0 && load->byte_offset <= 255 ? 0 : 2;
+         if (!agx3_mem_encode_load_form(AGX_ISA_ENCODING_AGX3C, &desc, ep,
+                                        staged.bytes, &length))
+            return false;
+         staged.kind = gpu1_lddev_kind(ep);
+      }
    } else {
       return false;
    }
@@ -185,6 +238,11 @@ pack_absolute_load(void *context, enum agx_chip chip,
    staged.length = length;
    *record = staged;
    *signal_slot = desc.slot;
+   /* A new GPU1 load opens/extends a load round, so the first COPY of that
+    * round must wait on its scoreboard slot even when the packer is reused
+    * across multiple rounds. */
+   if (packer->encoding == AGX_IOTO_LOAD_ENCODING_GPU1)
+      packer->copy_wait_emitted = false;
    return true;
 }
 
@@ -240,6 +298,58 @@ pack_copy_fields(enum agx_isa_encoding enc, uint16_t destination_half,
       memset(&record->bytes[6], 0, 4);
       record->kind = AGX_IOTO_LOAD_RAW_COPY_EP1;
       record->length = 10;
+      return true;
+   }
+
+   /* Direct AGX3C (M5) COPY ep0 (4 B) and ep1 (8 B) encoders matching
+    * agx3_bind_compose() byte-for-byte without scanning the generic ISA form
+    * tables on every uniform upload. Exhaustively checked in the packer test. */
+   if (enc == AGX_ISA_ENCODING_AGX3C && wait_slot < 8 &&
+       destination_half < 512 && source_half < 512) {
+      if (wait_slot < 6 && destination_half < 128 && source_half < 256) {
+         record->bytes[0] = 0x0b | ((destination_half & 0x1e) << 3);
+         record->bytes[1] = source_half & 0x7f;
+         record->bytes[2] = 0x01 | (source_kill ? 0x08 : 0) |
+                            ((destination_half & 0x60) << 1);
+         record->bytes[3] = 0x04 | (destination_half & 1) |
+                            ((source_half & 0x80) >> 3) |
+                            ((uint8_t)(wait_slot + 1) << 5);
+         record->kind = AGX_IOTO_LOAD_RAW_COPY_EP0;
+         record->length = 4;
+         return true;
+      }
+
+      uint16_t w0 = 0x0023u | ((destination_half & 0x02u) << 3) |
+                    ((destination_half & 0x10u) << 3) |
+                    ((source_half & 0x03u) << 8);
+      uint16_t w1 = 0x0207u | ((destination_half & 0x01u) << 8) |
+                    ((destination_half & 0x40u) << 1) |
+                    ((destination_half & 0x180u) >> 4) |
+                    ((source_half & 0x7cu) << 9);
+      uint16_t w2 = 0xa032u | (source_kill ? 0x0004u : 0u);
+      uint16_t w3 = 0x02a4u | ((destination_half & 0x0cu) << 9) |
+                    ((destination_half & 0x20u) << 8) |
+                    ((source_half & 0x180u) >> 7);
+      if (wait_slot >= 0) {
+         if (wait_slot <= 4)
+            w0 |= (uint16_t)(0x0400u << wait_slot);
+         else if (wait_slot == 5)
+            w3 |= 0x8000u;
+         else if (wait_slot == 6)
+            w1 |= 0x0040u;
+         else
+            w0 |= 0x0008u;
+      }
+      record->bytes[0] = (uint8_t)w0;
+      record->bytes[1] = (uint8_t)(w0 >> 8);
+      record->bytes[2] = (uint8_t)w1;
+      record->bytes[3] = (uint8_t)(w1 >> 8);
+      record->bytes[4] = (uint8_t)w2;
+      record->bytes[5] = (uint8_t)(w2 >> 8);
+      record->bytes[6] = (uint8_t)w3;
+      record->bytes[7] = (uint8_t)(w3 >> 8);
+      record->kind = AGX_IOTO_LOAD_RAW_COPY_EP1;
+      record->length = 8;
       return true;
    }
 

@@ -134,10 +134,15 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
    const unsigned file_halves = wide ? 256u : 192u;
    const unsigned base_max = wide ? 252u : 188u;
    const unsigned idx_max = wide ? 254u : 190u;
-   const unsigned value_halves = desc.op == AGX3_ATOMIC_CMPXCHG ? 4u : 2u;
+   const unsigned value_halves =
+      (desc.is_64bit || desc.op == AGX3_ATOMIC_CMPXCHG) ? 4u : 2u;
+
+   if (desc.is_64bit &&
+       (!agx_isa_is_agx3(enc) || desc.returns_value ||
+        desc.op < AGX3_ATOMIC_UMIN || desc.op > AGX3_ATOMIC_IMAX))
+      return false;
 
    if (!agx_isa_is_agx3(enc) || !op_ok(desc.op) ||
-       (desc.op == AGX3_ATOMIC_FADD && enc != AGX_ISA_ENCODING_AGX3B) ||
        (desc.value & 1u) != 0 ||
        (unsigned)desc.value + value_halves > file_halves ||
        desc.index_shift > 4 || desc.byte_offset < -32768 ||
@@ -203,7 +208,7 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
    f[n++] = (struct agx3_field_kv)KV(53, 3);
    f[n++] = (struct agx3_field_kv)KV(68, 1);
    f[n++] = (struct agx3_field_kv)KV(88, desc.op);
-   f[n++] = (struct agx3_field_kv)KV(90, 1);
+   f[n++] = (struct agx3_field_kv)KV(90, desc.is_64bit ? 3 : 1);
    f[n++] = (struct agx3_field_kv)KV(92, desc.index_shift);
    f[n++] =
       (struct agx3_field_kv)KV(93, (uint16_t)desc.byte_offset);
@@ -246,7 +251,7 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
       f[n++] = (struct agx3_field_kv)KV(67, 1);
       f[n++] = (struct agx3_field_kv)KV(73, 6);
       f[n++] = (struct agx3_field_kv)KV(
-         74, desc.op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
+         74, (desc.is_64bit || desc.op == AGX3_ATOMIC_CMPXCHG) ? 3 : 1);
    }
 
    /* On AGX3b, f76 also selects the elected/partial-execution arithmetic

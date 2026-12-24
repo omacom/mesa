@@ -784,7 +784,7 @@ check_sparse_translation(void)
    const enum agx_chip chips[] = {
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
       AGX_CHIP_G17D, AGX_CHIP_G16G, AGX_CHIP_G15G, AGX_CHIP_G15S,
-      AGX_CHIP_G15C,
+      AGX_CHIP_G15C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
@@ -797,7 +797,7 @@ check_sparse_translation(void)
 
    /* Chips without that row do not get it. */
    const enum agx_chip unmeasured[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(unmeasured); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
@@ -1047,20 +1047,41 @@ check_gen9_interchange_descriptors(void)
       assert(decoded_pbe.acceleration_buffer == meta_va);
       assert(decoded_pbe.stride_B == tiles_x * 16u);
 
-      /* Gen10, uncompressed, mipmapped, and layered Interchange PBEs reject. */
-      assert(!hk_pack_native_pbe(10, &packed_pbe, &pbe));
+      /* Gen10 Interchange PBE packs and unpacks identically with Gen10
+       * geometry and compression bit placement. */
+      assert(hk_pack_native_pbe(10, &packed_pbe, &pbe));
+      struct agx_pbe_agx3_2d_fields decoded_pbe10;
+      assert(agx_pbe_agx3_2d_unpack(10, &packed_pbe, sizeof(packed_pbe),
+                                    &decoded_pbe10));
+      assert(decoded_pbe10.layout == AGX_LAYOUT_INTERCHANGE);
+      assert(decoded_pbe10.channels == cases[i].channels);
+      assert(decoded_pbe10.type == AGX_TEXTURE_TYPE_UNORM);
+      assert(decoded_pbe10.swizzle_r == cases[i].swizzle_r &&
+             decoded_pbe10.swizzle_g == cases[i].swizzle_g &&
+             decoded_pbe10.swizzle_b == cases[i].swizzle_b &&
+             decoded_pbe10.swizzle_a == cases[i].swizzle_a);
+      assert(decoded_pbe10.compressed);
+      assert(decoded_pbe10.buffer == base_va);
+      assert(decoded_pbe10.acceleration_buffer == meta_va);
+      assert(decoded_pbe10.stride_B == tiles_x * 16u);
+
+      /* Uncompressed, mipmapped, and layered Interchange PBEs reject on both
+       * Gen9 and Gen10. */
       struct AGX_PBE bad = pbe;
       bad.compressed = false;
       bad.extended = false;
       bad.acceleration_buffer = 0;
       assert(!hk_pack_native_pbe(9, &packed_pbe, &bad));
+      assert(!hk_pack_native_pbe(10, &packed_pbe, &bad));
       bad = pbe;
       bad.levels = 2;
       assert(!hk_pack_native_pbe(9, &packed_pbe, &bad));
+      assert(!hk_pack_native_pbe(10, &packed_pbe, &bad));
       bad = pbe;
       bad.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       bad.layers = 2;
       assert(!hk_pack_native_pbe(9, &packed_pbe, &bad));
+      assert(!hk_pack_native_pbe(10, &packed_pbe, &bad));
 
       struct AGX_TEXTURE tex = {
          AGX_TEXTURE_header,
@@ -1097,7 +1118,49 @@ check_gen9_interchange_descriptors(void)
       assert(decoded_tex.address == base_va);
       assert(decoded_tex.acceleration_buffer == meta_va);
       assert(decoded_tex.stride == ((tiles_x - 1u) << 4));
-      assert(!hk_pack_native_texture(10, &packed_tex, &tex));
+      assert(hk_pack_native_texture(10, &packed_tex, &tex));
+      struct AGX_TEXTURE_GEN10 decoded_tex10 = {0};
+      assert(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)packed_tex.opaque,
+                                      &decoded_tex10));
+      assert(decoded_tex10.layout == AGX_LAYOUT_INTERCHANGE);
+      assert(decoded_tex10.channels == cases[i].channels);
+      assert(decoded_tex10.type == AGX_TEXTURE_TYPE_UNORM);
+      assert(decoded_tex10.swizzle_r == cases[i].swizzle_r &&
+             decoded_tex10.swizzle_g == cases[i].swizzle_g &&
+             decoded_tex10.swizzle_b == cases[i].swizzle_b &&
+             decoded_tex10.swizzle_a == cases[i].swizzle_a);
+      assert(decoded_tex10.compressed && decoded_tex10.extended);
+      assert(decoded_tex10.address == base_va);
+      assert(decoded_tex10.acceleration_buffer == meta_va);
+      assert(decoded_tex10.stride == ((tiles_x - 1u) << 4));
+      assert(!decoded_tex10.page_aligned_layers);
+
+      /* One-layer 2D-array background texture descriptor every colour view
+       * packs alongside the 2D view. */
+      struct AGX_TEXTURE bg_tex = tex;
+      bg_tex.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      bg_tex.depth = 1;
+      assert(hk_pack_native_texture(10, &packed_tex, &bg_tex));
+      struct AGX_TEXTURE_GEN10 decoded_bg10 = {0};
+      assert(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)packed_tex.opaque,
+                                      &decoded_bg10));
+      assert(decoded_bg10.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY);
+      assert(decoded_bg10.layout == AGX_LAYOUT_INTERCHANGE);
+      assert(decoded_bg10.compressed && decoded_bg10.extended);
+      assert(decoded_bg10.stride == ((tiles_x - 1u) << 4));
+      assert(!decoded_bg10.page_aligned_layers);
+
+      struct AGX_TEXTURE bad_tex = tex;
+      bad_tex.compressed = false;
+      bad_tex.extended = false;
+      bad_tex.acceleration_buffer = 0;
+      assert(!hk_pack_native_texture(10, &packed_tex, &bad_tex));
+      bad_tex = tex;
+      bad_tex.depth = 2;
+      assert(!hk_pack_native_texture(10, &packed_tex, &bad_tex));
+      bad_tex = tex;
+      bad_tex.last_level = 1;
+      assert(!hk_pack_native_texture(10, &packed_tex, &bad_tex));
    }
 }
 

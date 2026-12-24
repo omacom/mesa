@@ -30,8 +30,9 @@ __wrap___vk_errorf(const void *object, VkResult result, const char *file,
    return result;
 }
 
-/* What follows the bound: code_size and data_size, and no code or data. */
-#define TAIL_SIZE (2 * sizeof(uint32_t))
+/* What follows the bound: code_size and data_size, no code or data, and the
+ * size of the first-provoking-fan form, 0 for none. */
+#define TAIL_SIZE (3 * sizeof(uint32_t))
 /* At least valid, count, work_valid, work_count and static_nir_ops, then
  * kind, lhs, rhs and imm per op. */
 #define BOUND_MIN_SIZE(count) (8 + 7 * (size_t)(count))

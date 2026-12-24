@@ -36,6 +36,10 @@ struct agx_vdm_mesh_dispatch_info {
 };
 
 bool agx_vdm_mesh_threadgroup_pack(const uint32_t size[3], uint32_t *word);
+/* Encode a G17P native mesh/object constant-program TI spill frame size
+ * (in bytes) into raw_mesh_template / raw_object_template: 0 when no constant
+ * program is present, else bits [20:3] = ALIGN_POT(ti_spill_bytes, 16) / 4. */
+bool agx_vdm_mesh_ti_template(uint32_t ti_spill_bytes, uint32_t *raw_template);
 /* Captured HAL300 limits: max primitive index and vertex output arena. */
 bool agx_vdm_m5_mesh_set_output_limits(struct agx_vdm_mesh_state_info *info,
                                      uint32_t max_vertices,

@@ -57,22 +57,6 @@ extern "C" {
  * resource-specifier binding. */
 #define AGX_IOTO_G17P_EOT_RESOURCE_SPEC            UINT64_C(0)
 #define AGX_IOTO_G17P_BG_RESOURCE_SPEC             UINT64_C(0x0007800000000040)
-#define AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE 194u
-#define AGX_IOTO_G17S_MINIMAL_COMPUTE_WITNESS_ABSOLUTE_VA \
-   UINT64_C(0x10000018020)
-#define AGX_IOTO_G17S_MINIMAL_COMPUTE_USER_BUFFER_ADDEND UINT64_C(0x8000)
-
-/* Exact runtime relocations applied by Apple's G17S ComputeContext before
- * enqueue.  gather_buffer_va is emitUscStateLoad's x3 argument.  The root
- * uniform address is user_compute_argument_gpu_va_1 plus the relocation's
- * witnessed 0x8000 addend.  The absolute UniformData source is constructor-
- * owned rather than an enqueue relocation, so the caller supplies the exact
- * VA used to construct this program. */
-struct agx_ioto_g17s_minimal_compute_resources {
-   uint64_t gather_buffer_va;
-   uint64_t user_compute_argument_gpu_va_1;
-   uint64_t absolute_uniform_data_va;
-};
 
 /*
  * Compose the bounded direct-profile no-PIXREL program form recovered from
@@ -87,9 +71,7 @@ struct agx_ioto_g17s_minimal_compute_resources {
  * boundaries can be decoded exactly; ambiguous encodings are rejected.
  * State-tail, profile, branch/call/return and pixel-protocol records are
  * rejected.  Program-kind and PIXREL modes are intentionally not exposed by
- * this bounded API.  In particular, this is not the G17S ordinary minimal
- * profile path, whose loader and COPY records have a different exact order;
- * use agx_ioto_g17s_minimal_compute_program_compose for that witness.
+ * this bounded API.
  *
  * program_va is the address consumed separately by the AGX3 CDM/VDM pipeline
  * pointer and must therefore be a 48-bit, 64-byte-aligned GPU virtual address.
@@ -215,30 +197,6 @@ bool agx_ioto_g17p_background_resource_program_compose_trusted(
    const struct agx_ioto_state_tail_output *packed_tail, void *output,
    size_t capacity, size_t *written);
 
-/* Compose the complete byte-for-byte G17S minimal root-uniform/no-texture
- * compute Ioto program: fixed resource loads, semantic state tail, the real
- * 52-byte minimal-profile loader, eight witnessed COPY records, and terminal
- * suffix.  Only shader_va is patched.  The fixed body contains a two-dword
- * gather load, the buffer(1) root-uniform load, and a witnessed three-dword
- * absolute load.  The root uniform is copied from half24 to CProg half8.  The
- * first COPY pair transfers the same logical kind-3 Register zero passed to
- * addBufferPointerLoad by loadImmediateUserBuffer, so it carries the low/high
- * halves of the relocated user-buffer pointer into CProg dwords 2..3.  This
- * template form leaves the two runtime address pairs zero.  Output and
- * *written are transactional. */
-bool agx_ioto_g17s_minimal_compute_program_compose(
-   uint64_t program_va, uint64_t shader_va, void *output, size_t capacity,
-   size_t *written);
-
-/* Apply the two exact host-side G17S relocations and the constructor-owned
- * absolute UniformData source.  The six LDIMM records remain the witnessed
- * eight-byte ep2 forms even when an address half could use a short encoding.
- * Output and *written are unchanged on every failure. */
-bool agx_ioto_g17s_minimal_compute_program_compose_resources(
-   uint64_t program_va, uint64_t shader_va,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   void *output, size_t capacity, size_t *written);
-
 bool agx_ioto_program_copy_suffix_offset(enum agx_chip chip, const void *body,
                                         size_t body_size, size_t *offset);
 /* M5 state must precede copies from every loader allocation round. */
@@ -250,6 +208,16 @@ bool agx_ioto_program_first_copy_offset(enum agx_chip chip, const void *body,
 bool agx_ioto_m5_resource_program_compose_classes(
    enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
    const void *body, size_t body_size,
+   const struct agx_ioto_state_tail_output *packed_tail,
+   enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
+   void *output, size_t capacity, size_t *written);
+
+/* Variant for trusted emitters that already established the first-COPY record
+ * boundary transactionally during body generation, avoiding a redundant full
+ * agx_ioto_decode_one() pass over the freshly emitted body. */
+bool agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+   enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
+   const void *body, size_t body_size, size_t copy_offset,
    const struct agx_ioto_state_tail_output *packed_tail,
    enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
    void *output, size_t capacity, size_t *written);

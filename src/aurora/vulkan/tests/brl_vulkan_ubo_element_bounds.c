@@ -490,9 +490,20 @@ main(int argc, char **argv)
    run_case("null", VK_NULL_HANDLE, 0, VK_WHOLE_SIZE, robust_align, ubo_words,
             out_words, shim);
 
+   /* Offset alignment can be smaller than the robust range granule.
+    * Check each vec4 start in the first granule, including a range
+    * extending beyond that granule and a full-sized binding. */
+   for (VkDeviceSize off = ubo_offset_align; off < robust_align;
+        off += ubo_offset_align) {
+      run_case("sub-granule-tail", ubo_buf, off, 17, robust_align, ubo_words,
+               out_words, shim);
+      run_case("sub-granule-full", ubo_buf, off, MAX_UBO_RANGE, robust_align,
+               ubo_words, out_words, shim);
+   }
+
    if (shim) {
       /* Under the no-op shim, submit representative descriptor shapes without
-       * repeating all 198 launches through the same pipeline. */
+       * repeating all launches through the same pipeline. */
       run_case("tail-0", ubo_buf, 0, 1, robust_align, ubo_words, out_words,
                shim);
       run_case("tail-64", ubo_buf, 0, 65, robust_align, ubo_words, out_words,

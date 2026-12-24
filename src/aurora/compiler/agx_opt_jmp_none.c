@@ -6,7 +6,10 @@
 #include "agx3_pack.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_opcodes.h"
+#include "util/bitset.h"
+#include "util/hash_table.h"
 #include "util/u_dynarray.h"
 
 /*
@@ -44,9 +47,23 @@ cost_instr(const agx_context *ctx, agx_instr *I)
    /* TODO: Better heuristic */
    switch (I->op) {
    case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_STACK_STORE:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_LOCAL_ATOMIC:
       return 10;
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_INTERSECT_RAY_GEN1:
+   case AGX_OPCODE_CONTINUE_RAY_GEN1:
+   case AGX_OPCODE_INTERSECT_RAY_M5:
+   case AGX_OPCODE_CONTINUE_RAY_M5:
+   case AGX_OPCODE_ENTER_QUERY_M5:
       return 50;
    case AGX_OPCODE_RSQRT:
    case AGX_OPCODE_SRSQRT:
@@ -128,34 +145,81 @@ target_stop_instr(const agx_block *target, bool loop_exit)
    return agx_last_instr((agx_block *)target);
 }
 
-/*
- * Estimate the cost between the instruction and the branch target. This is an
- * input for our heuristic. The branch target is guaranteed to be a forward
- * branch.
- */
-static uint32_t
-cost_between(agx_context *ctx, agx_block *from, agx_instr *from_I,
-             agx_block *target, bool skip_to_end_of_target, bool loop_exit,
-             bool *must_skip)
+struct jmp_none_ctx {
+   unsigned num_blocks;
+   bool linear_indices;
+   struct hash_table *block_ords;
+   const BITSET_WORD *loop_headers;
+};
+
+static inline bool
+block_ord_lookup(const struct jmp_none_ctx *jctx, const agx_block *blk,
+                 unsigned *ord_out)
 {
+   if (jctx->linear_indices) {
+      if (blk->index >= jctx->num_blocks)
+         return false;
+      *ord_out = blk->index;
+      return true;
+   }
+
+   struct hash_entry *he = _mesa_hash_table_search(jctx->block_ords, blk);
+   if (!he)
+      return false;
+   *ord_out = (unsigned)((uintptr_t)he->data - 1u);
+   return true;
+}
+
+static inline bool
+block_is_at_or_after(const struct jmp_none_ctx *jctx, const agx_block *from,
+                     const agx_block *target)
+{
+   unsigned from_ord, target_ord;
+   return block_ord_lookup(jctx, from, &from_ord) &&
+          block_ord_lookup(jctx, target, &target_ord) &&
+          from_ord <= target_ord;
+}
+
+/*
+ * Check whether the span between `from_I` and `target` either contains an
+ * operation that must be skipped with empty EXEC or reaches `threshold`
+ * instruction cost. The branch target is guaranteed to be a forward branch.
+ *
+ * Stopping as soon as either condition triggers bounds the scan to O(threshold)
+ * instructions per branch instead of walking the full span on every nested if.
+ */
+static bool
+should_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
+                  agx_block *target, bool skip_to_end_of_target, bool loop_exit,
+                  uint32_t threshold)
+{
+   if (threshold == 0)
+      return true;
+
    uint32_t cost = 0;
-   const agx_instr *stop =
-      skip_to_end_of_target ? target_stop_instr(target, loop_exit) : NULL;
 
    /* Consider the cost in the rest of this block */
    if (from_I != agx_last_instr(from)) {
+      const agx_instr *stop =
+         (from == target && skip_to_end_of_target)
+            ? target_stop_instr(target, loop_exit)
+            : NULL;
       agx_foreach_instr_in_block_from(from, J, from_I) {
          /* If we reach the end, we're done */
          if (from == target && skip_to_end_of_target && J == stop)
             break;
 
-         *must_skip |= must_skip_empty_exec(ctx, J);
+         if (must_skip_empty_exec(ctx, J))
+            return true;
+
          cost += cost_instr(ctx, J);
+         if (cost >= threshold)
+            return true;
       }
    }
 
    if (from == target)
-      return cost;
+      return false;
 
    /* Consider the cost in the subsequent blocks */
    agx_foreach_block_from(ctx, from, block) {
@@ -165,12 +229,19 @@ cost_between(agx_context *ctx, agx_block *from, agx_instr *from_I,
       if (block == target && !skip_to_end_of_target)
          break;
 
+      const agx_instr *stop =
+         (block == target) ? target_stop_instr(target, loop_exit) : NULL;
+
       agx_foreach_instr_in_block(block, I) {
          if (block == target && I == stop)
             break;
 
-         *must_skip |= must_skip_empty_exec(ctx, I);
+         if (must_skip_empty_exec(ctx, I))
+            return true;
+
          cost += cost_instr(ctx, I);
+         if (cost >= threshold)
+            return true;
       }
 
       if (block == target) {
@@ -179,23 +250,13 @@ cost_between(agx_context *ctx, agx_block *from, agx_instr *from_I,
       }
    }
 
-   return cost;
-}
-
-static bool
-block_is_at_or_after(agx_context *ctx, agx_block *from, agx_block *target)
-{
-   agx_foreach_block_from(ctx, from, block) {
-      if (block == target)
-         return true;
-   }
    return false;
 }
 
 static void
-try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
-                  agx_cursor cursor, agx_block *target,
-                  bool skip_to_end_of_target, bool loop_exit,
+try_insert_jmp_at(agx_context *ctx, const struct jmp_none_ctx *jctx,
+                  agx_block *from, agx_instr *from_I, agx_cursor cursor,
+                  agx_block *target, bool skip_to_end_of_target, bool loop_exit,
                   bool uniform_cond, unsigned inverse_probability)
 {
    /* If the control flow instruction was only inserted for its side effects,
@@ -207,7 +268,7 @@ try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
    if (from == target && !skip_to_end_of_target)
       return;
 
-   if (!block_is_at_or_after(ctx, from, target))
+   if (!block_is_at_or_after(jctx, from, target))
       return;
 
    /* If we do not insert a jump, we execute the predicated instructions
@@ -230,17 +291,26 @@ try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
     */
    /* Some operations must be skipped with empty EXEC even when
     * the block is too short to justify a jump on instruction cost alone. */
-   bool must_skip = false;
-   uint32_t cost_instructions =
-      cost_between(ctx, from, from_I, target, skip_to_end_of_target, loop_exit,
-                   &must_skip);
-
    const bool low_cost_jmp =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ((ctx->stage == MESA_SHADER_FRAGMENT || uniform_cond) &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;
-   if (!must_skip && cost_instructions < cost_jmp * inverse_probability)
+   uint32_t threshold = cost_jmp * inverse_probability;
+
+   /* A full vertex row gets the cheaper jump only once its cost reaches
+    * 12. Fold both tests into the threshold so the scan can stop early. */
+   if (!low_cost_jmp && ctx->stage == MESA_SHADER_VERTEX &&
+       agx_encoding_is_agx3(ctx->key->dev.encoding) && from_I &&
+       from_I->op == AGX_OPCODE_IF_ICMP &&
+       from_I->icond == AGX_ICOND_ULT && !from_I->invert_cond &&
+       from_I->src[1].type == AGX_INDEX_IMMEDIATE &&
+       from_I->src[1].value == 48 &&
+       agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_VERTEX)
+      threshold = MAX2(12u, COST_JMP_AGX3 * inverse_probability);
+
+   if (!should_insert_jmp(ctx, from, from_I, target, skip_to_end_of_target,
+                          loop_exit, threshold))
       return;
 
    agx_builder b = agx_init_builder(ctx, cursor);
@@ -298,97 +368,217 @@ mark_enclosing_ifs_broken(struct cf_scope *scopes, unsigned depth,
    }
 }
 
+struct cf_scope_stack {
+   struct cf_scope inline_buf[32];
+   struct cf_scope *data;
+   unsigned size;
+   unsigned cap;
+   bool heap;
+};
+
+static inline void
+cf_scope_stack_init(struct cf_scope_stack *st)
+{
+   st->data = st->inline_buf;
+   st->size = 0;
+   st->cap = ARRAY_SIZE(st->inline_buf);
+   st->heap = false;
+}
+
+static inline void
+cf_scope_stack_fini(struct cf_scope_stack *st)
+{
+   if (st->heap)
+      free(st->data);
+}
+
+static void
+cf_scope_stack_push(struct cf_scope_stack *st, struct cf_scope sc)
+{
+   if (st->size == st->cap) {
+      unsigned new_cap = st->cap * 2;
+      struct cf_scope *new_data;
+      if (st->heap) {
+         new_data = realloc(st->data, new_cap * sizeof(*new_data));
+      } else {
+         new_data = malloc(new_cap * sizeof(*new_data));
+         if (new_data)
+            memcpy(new_data, st->inline_buf, st->size * sizeof(*new_data));
+      }
+      if (!new_data)
+         return;
+      st->data = new_data;
+      st->cap = new_cap;
+      st->heap = true;
+   }
+   st->data[st->size++] = sc;
+}
+
+static inline struct cf_scope
+cf_scope_stack_pop(struct cf_scope_stack *st)
+{
+   return st->data[--st->size];
+}
+
 static bool
-block_is_loop_header_span(const struct util_dynarray *loops,
+block_is_loop_header_span(const struct jmp_none_ctx *jctx,
                           const agx_block *blk)
 {
    if (blk->loop_header)
       return true;
-   util_dynarray_foreach(loops, struct loop_span, span) {
-      if (span->header == blk)
-         return true;
-   }
-   return false;
+   if (!jctx->loop_headers)
+      return false;
+   unsigned ord;
+   return block_ord_lookup(jctx, blk, &ord) &&
+          BITSET_TEST(jctx->loop_headers, ord);
 }
 
 void
 agx_opt_jmp_none(agx_context *ctx)
 {
-   void *mem_ctx = ralloc_context(NULL);
-   struct util_dynarray loops, scopes;
-   util_dynarray_init(&loops, mem_ctx);
-   util_dynarray_init(&scopes, mem_ctx);
+   if (list_is_empty(&ctx->blocks))
+      return;
 
-   /* Map each loop's header -> footer by scanning JMP_EXEC_ANY + POP_EXEC
-    * footers in linear block order. */
+   bool has_cf_branch = false;
+   bool has_backedge = false;
+   bool linear_indices = true;
    unsigned num_blocks = 0;
-   agx_foreach_block(ctx, blk)
+
+   agx_foreach_block(ctx, blk) {
+      if (blk->index != num_blocks)
+         linear_indices = false;
       num_blocks++;
 
-   agx_block **ord_blocks = rzalloc_array(mem_ctx, agx_block *,
-                                          MAX2(num_blocks, 1u));
-   unsigned ord = 0;
-   agx_foreach_block(ctx, blk)
-      ord_blocks[ord++] = blk;
-
-   for (unsigned i = 0; i < num_blocks; ++i) {
-      agx_block *blk = ord_blocks[i];
       agx_foreach_instr_in_block(blk, I) {
-         if (I->op != AGX_OPCODE_JMP_EXEC_ANY || !I->target)
-            continue;
-         if (I->link.next == &blk->instructions)
-            continue;
-         agx_instr *next = list_entry(I->link.next, agx_instr, link);
-         if (next->op != AGX_OPCODE_POP_EXEC)
-            continue;
-
-         unsigned header_ord = num_blocks;
-         for (unsigned j = 0; j <= i; ++j) {
-            if (ord_blocks[j] == I->target) {
-               header_ord = j;
-               break;
+         switch (I->op) {
+         case AGX_OPCODE_IF_ICMP:
+         case AGX_OPCODE_IF_FCMP:
+         case AGX_OPCODE_ELSE_ICMP:
+         case AGX_OPCODE_ELSE_FCMP:
+         case AGX_OPCODE_BREAK_IF_ICMP:
+         case AGX_OPCODE_BREAK_IF_FCMP:
+         case AGX_OPCODE_BREAK:
+         case AGX_OPCODE_POP_EXEC:
+            has_cf_branch = true;
+            break;
+         case AGX_OPCODE_JMP_EXEC_ANY:
+            has_cf_branch = true;
+            if (I->target && I->link.next != &blk->instructions) {
+               agx_instr *next = list_entry(I->link.next, agx_instr, link);
+               if (next->op == AGX_OPCODE_POP_EXEC)
+                  has_backedge = true;
             }
-         }
-         if (header_ord <= i) {
-            struct loop_span span = {
-               .header = I->target,
-               .footer = blk,
-               .header_ord = header_ord,
-               .footer_ord = i,
-               .pushed = false,
-            };
-            util_dynarray_append(&loops, span);
+            break;
+         default:
+            break;
          }
       }
    }
+
+   if (!has_cf_branch)
+      return;
+
+   void *mem_ctx = NULL;
+   struct jmp_none_ctx jctx = {
+      .num_blocks = num_blocks,
+      .linear_indices = linear_indices,
+   };
+
+   if (!linear_indices) {
+      mem_ctx = ralloc_context(NULL);
+      jctx.block_ords = _mesa_pointer_hash_table_create(mem_ctx);
+      unsigned ord = 0;
+      agx_foreach_block(ctx, blk) {
+         _mesa_hash_table_insert(jctx.block_ords, blk,
+                                 (void *)(uintptr_t)(++ord));
+      }
+   }
+
+   struct util_dynarray loops = {0};
+   BITSET_DECLARE(stack_loop_headers, 1024);
+   BITSET_WORD *loop_headers = NULL;
+
+   if (has_backedge) {
+      if (!mem_ctx)
+         mem_ctx = ralloc_context(NULL);
+      util_dynarray_init(&loops, mem_ctx);
+
+      if (num_blocks <= 1024) {
+         memset(stack_loop_headers, 0,
+                BITSET_WORDS(num_blocks) * sizeof(BITSET_WORD));
+         loop_headers = stack_loop_headers;
+      } else {
+         loop_headers =
+            rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_blocks));
+      }
+
+      /* Map each loop's header -> footer by scanning JMP_EXEC_ANY + POP_EXEC
+       * footers in linear block order. */
+      unsigned footer_ord = 0;
+      agx_foreach_block(ctx, blk) {
+         agx_foreach_instr_in_block(blk, I) {
+            if (I->op != AGX_OPCODE_JMP_EXEC_ANY || !I->target)
+               continue;
+            if (I->link.next == &blk->instructions)
+               continue;
+            agx_instr *next = list_entry(I->link.next, agx_instr, link);
+            if (next->op != AGX_OPCODE_POP_EXEC)
+               continue;
+
+            unsigned header_ord;
+            if (block_ord_lookup(&jctx, I->target, &header_ord) &&
+                header_ord <= footer_ord) {
+               struct loop_span span = {
+                  .header = I->target,
+                  .footer = blk,
+                  .header_ord = header_ord,
+                  .footer_ord = footer_ord,
+                  .pushed = false,
+               };
+               util_dynarray_append(&loops, span);
+               BITSET_SET(loop_headers, header_ord);
+            }
+         }
+         footer_ord++;
+      }
+
+      if (util_dynarray_num_elements(&loops, struct loop_span) > 0)
+         jctx.loop_headers = loop_headers;
+   }
+
+   struct cf_scope_stack scopes;
+   cf_scope_stack_init(&scopes);
 
    /* Walk structured control flow in linear order, maintaining the active
     * if/loop nesting stack so deep breaks (nest > 1) and post-pop_exec exits
     * can skip inactive tails (including workgroup rendezvous barriers) while
     * preserving every enclosing pop_exec / else transition. */
+   unsigned blk_ord = 0;
    agx_foreach_block(ctx, blk) {
       /* Push any loop starting at this block that had no explicit push_exec
        * (e.g. AGX2 top-level loops), outermost first. */
-      for (;;) {
-         struct loop_span *outer = NULL;
-         util_dynarray_foreach(&loops, struct loop_span, span) {
-            if (!span->pushed && span->header == blk &&
-                (!outer || span->footer_ord > outer->footer_ord))
-               outer = span;
+      if (jctx.loop_headers && BITSET_TEST(jctx.loop_headers, blk_ord)) {
+         for (;;) {
+            struct loop_span *outer = NULL;
+            util_dynarray_foreach(&loops, struct loop_span, span) {
+               if (!span->pushed && span->header == blk &&
+                   (!outer || span->footer_ord > outer->footer_ord))
+                  outer = span;
+            }
+            if (!outer)
+               break;
+            outer->pushed = true;
+            struct cf_scope sc = {
+               .kind = CF_SCOPE_LOOP,
+               .target = outer->footer,
+            };
+            cf_scope_stack_push(&scopes, sc);
          }
-         if (!outer)
-            break;
-         outer->pushed = true;
-         struct cf_scope sc = {
-            .kind = CF_SCOPE_LOOP,
-            .target = outer->footer,
-         };
-         util_dynarray_append(&scopes, sc);
       }
 
       bool after_loop_backedge = false;
       agx_foreach_instr_in_block_safe(blk, I) {
-         unsigned depth = util_dynarray_num_elements(&scopes, struct cf_scope);
+         unsigned depth = scopes.size;
          struct cf_scope *arr = scopes.data;
 
          if (I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP) {
@@ -400,8 +590,8 @@ agx_opt_jmp_none(agx_context *ctx)
             /* The target of the else is the last block of the else, so we skip
              * to the end of the block (to start execution with the pop_exec).
              */
-            try_insert_jmp_at(ctx, blk, I, agx_after_instr(I), I->target, true,
-                              false, I->uniform_cond, 2);
+            try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
+                              I->target, true, false, I->uniform_cond, 2);
          } else if (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
                     I->op == AGX_OPCODE_BREAK_IF_FCMP) {
             mark_enclosing_ifs_broken(arr, depth, I->nest);
@@ -410,9 +600,11 @@ agx_opt_jmp_none(agx_context *ctx)
                /* The target of the break is the block immediately after the
                 * end of the loop, so jump to the loop footer's exit pop. */
                agx_block *target =
-                  I->target ? agx_prev_block(I->target) : NULL;
-               try_insert_jmp_at(ctx, blk, I, agx_after_instr(I), target, true,
-                                 true, I->uniform_cond, 10);
+                  (I->target && I->target->link.prev != &ctx->blocks)
+                     ? agx_prev_block(I->target)
+                     : NULL;
+               try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I), target,
+                                 true, true, I->uniform_cond, 10);
             } else if (I->nest > 1 && depth > 0 &&
                        arr[depth - 1].kind == CF_SCOPE_IF &&
                        arr[depth - 1].target) {
@@ -425,8 +617,8 @@ agx_opt_jmp_none(agx_context *ctx)
                 * else-arms); if EXEC remains empty after that pop_exec, the
                 * POP_EXEC handler below cascades out one scope at a time. */
                const struct cf_scope *enc = &arr[depth - 1];
-               try_insert_jmp_at(ctx, blk, I, agx_after_instr(I), enc->target,
-                                 enc->in_else, false,
+               try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
+                                 enc->target, enc->in_else, false,
                                  I->uniform_cond && enc->uniform_cond, 10);
             }
          } else if (I->op == AGX_OPCODE_BREAK) {
@@ -434,19 +626,20 @@ agx_opt_jmp_none(agx_context *ctx)
          } else if (I->op == AGX_OPCODE_IF_ICMP ||
                     I->op == AGX_OPCODE_IF_FCMP) {
             if (I->target) {
-               try_insert_jmp_at(ctx, blk, I, agx_after_instr(I), I->target,
-                                 false, false, I->uniform_cond, 2);
+               try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
+                                 I->target, false, false, I->uniform_cond, 2);
                struct cf_scope sc = {
                   .kind = CF_SCOPE_IF,
                   .target = I->target,
                   .uniform_cond = I->uniform_cond,
                };
-               util_dynarray_append(&scopes, sc);
+               cf_scope_stack_push(&scopes, sc);
             } else if (is_unconditional_push_exec(I) && I->nest == 1) {
                agx_block *next_blk =
                   blk->link.next != &ctx->blocks ? agx_next_block(blk) : NULL;
                struct loop_span *outer = NULL;
-               if (next_blk) {
+               if (next_blk && jctx.loop_headers &&
+                   BITSET_TEST(jctx.loop_headers, blk_ord + 1)) {
                   util_dynarray_foreach(&loops, struct loop_span, span) {
                      if (!span->pushed && span->header == next_blk &&
                          (!outer || span->footer_ord > outer->footer_ord))
@@ -459,14 +652,14 @@ agx_opt_jmp_none(agx_context *ctx)
                      .kind = CF_SCOPE_LOOP,
                      .target = outer->footer,
                   };
-                  util_dynarray_append(&scopes, sc);
+                  cf_scope_stack_push(&scopes, sc);
                } else {
                   struct cf_scope sc = {.kind = CF_SCOPE_GUARD};
-                  util_dynarray_append(&scopes, sc);
+                  cf_scope_stack_push(&scopes, sc);
                }
             } else {
                struct cf_scope sc = {.kind = CF_SCOPE_GUARD};
-               util_dynarray_append(&scopes, sc);
+               cf_scope_stack_push(&scopes, sc);
             }
          } else if (I->op == AGX_OPCODE_POP_EXEC) {
             bool exited_break_if = false;
@@ -474,13 +667,12 @@ agx_opt_jmp_none(agx_context *ctx)
 
             if (after_loop_backedge) {
                if (depth > 0) {
-                  (void)util_dynarray_pop(&scopes, struct cf_scope);
+                  (void)cf_scope_stack_pop(&scopes);
                   depth--;
                }
             } else {
                for (unsigned p = 0; p < I->nest && depth > 0; ++p) {
-                  struct cf_scope popped =
-                     util_dynarray_pop(&scopes, struct cf_scope);
+                  struct cf_scope popped = cf_scope_stack_pop(&scopes);
                   depth--;
                   if (popped.kind == CF_SCOPE_IF && popped.has_break) {
                      exited_break_if = true;
@@ -512,18 +704,18 @@ agx_opt_jmp_none(agx_context *ctx)
                      agx_block *next_blk = blk->link.next != &ctx->blocks
                                               ? agx_next_block(blk)
                                               : NULL;
-                     if (next_blk && !block_is_loop_header_span(&loops, next_blk) &&
+                     if (next_blk && !block_is_loop_header_span(&jctx, next_blk) &&
                          (next_blk != target || skip_to_end) &&
-                         block_is_at_or_after(ctx, next_blk, target)) {
-                        try_insert_jmp_at(ctx, blk, I,
+                         block_is_at_or_after(&jctx, next_blk, target)) {
+                        try_insert_jmp_at(ctx, &jctx, blk, I,
                                           agx_before_block(next_blk), target,
                                           skip_to_end, loop_exit,
                                           popped_uniform, 10);
                      }
                   } else {
-                     try_insert_jmp_at(ctx, blk, I, agx_after_instr(I), target,
-                                       skip_to_end, loop_exit, popped_uniform,
-                                       10);
+                     try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
+                                       target, skip_to_end, loop_exit,
+                                       popped_uniform, 10);
                   }
                }
             }
@@ -531,7 +723,10 @@ agx_opt_jmp_none(agx_context *ctx)
 
          after_loop_backedge = I->op == AGX_OPCODE_JMP_EXEC_ANY;
       }
+      blk_ord++;
    }
 
-   ralloc_free(mem_ctx);
+   cf_scope_stack_fini(&scopes);
+   if (mem_ctx)
+      ralloc_free(mem_ctx);
 }

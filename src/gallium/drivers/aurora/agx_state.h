@@ -630,6 +630,11 @@ struct agx_cdm_dispatch {
    uint32_t start, end;
    /* G18G: the command carries DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE. */
    bool texture_state;
+   /* Disjoint precompiled launch that may overlap an immediately preceding
+    * open overlap launch in the same M5 submission. */
+   bool overlap;
+   /* Closes the current overlap group so the next launch waits on it. */
+   bool overlap_end;
    struct drm_asahi_g18_compute_resources resources;
    /* CPU metadata for resolving empty indirect work after its dependencies
     * retire; never serialized into a GPU command. */
@@ -668,6 +673,8 @@ struct agx_barrier_state {
 
 struct agx_batch {
    struct agx_context *ctx;
+   /* Screen-wide unique sequence assigned on batch init (never 0). */
+   uint64_t seq;
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint64_t submit_seq;
@@ -1744,6 +1751,7 @@ struct agx_screen {
    /* Shared timeline syncobj and value to serialize flushes across contexts */
    uint32_t flush_syncobj;
    uint64_t flush_cur_seqid;
+   uint64_t batch_seq;
    uint64_t flush_wait_seqid;
    uint64_t flush_pub_gen;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
@@ -1830,6 +1838,24 @@ struct agx_resource {
     * agx_sampler_view.
     */
    uint64_t desc_generation;
+
+   /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
+    * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
+    * holds the imported compressed dma-buf decoded on GPU before sampling. */
+   struct agx_interchange_video {
+      struct agx_bo *src_bo;
+      uint64_t src_offset_B;
+      uint64_t data_size_B;
+      uint64_t meta_size_B;
+      uint32_t cols, rows;
+      uint32_t meta_cols, meta_rows;
+      uint32_t out_w, out_h;
+      uint32_t pitch_B;
+      uint64_t last_decode_seq;
+      bool enabled;
+      bool is_ax12;
+      bool uv;
+   } interchange;
 };
 
 
@@ -2506,3 +2532,6 @@ agx_texture_buffer_size_el(enum pipe_format format, uint32_t size)
 
 void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                             const char *reason);
+void agx_decode_video_interchange(struct agx_batch *batch,
+                                  struct agx_resource *rsrc,
+                                  enum agx_barrier barrier);

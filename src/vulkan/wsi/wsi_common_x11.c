@@ -3446,6 +3446,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
           * compositor's scanout tranche for it.
           */
          drm_image_params.linear_scanout_fallback = true;
+         drm_image_params.xwayland = wsi_conn->is_xwayland;
 
          wsi_x11_recompute_dri3_modifier_hash(&chain->dri3_modifier_hash, &drm_image_params);
       }
