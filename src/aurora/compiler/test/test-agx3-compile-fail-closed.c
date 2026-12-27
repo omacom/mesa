@@ -7,6 +7,7 @@
 #include "agx3_cf_core.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
+#include "aurora/layout/layout.h"
 #include "nir_builder.h"
 #include "util/half_float.h"
 
@@ -2590,6 +2591,75 @@ check_g16g_block_upload_compute(bool r32, bool vec4, bool exact_tile)
 }
 
 static bool
+check_g17p_f16_block_store_compute(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "G17P F16 compute block store");
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 16;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *wg = nir_trim_vector(&b, nir_load_workgroup_id(&b), 2);
+   nir_def *lid = nir_trim_vector(&b, nir_load_local_invocation_id(&b), 2);
+   nir_def *lx = nir_u2u16(&b, nir_channel(&b, lid, 0));
+   nir_def *ly = nir_u2u16(&b, nir_channel(&b, lid, 1));
+   nir_def *sample1 = nir_imm_intN_t(&b, 1, 16);
+   nir_def *w0 = nir_pack_32_2x16_split(&b, nir_imm_float16(&b, 1.0f),
+                                        nir_imm_float16(&b, 0.5f));
+   nir_def *w1 = nir_pack_32_2x16_split(&b, nir_imm_float16(&b, 0.25f),
+                                        nir_imm_float16(&b, 1.0f));
+   for (unsigned q = 0; q < 4; ++q) {
+      nir_def *c = nir_vec2(&b, nir_iadd_imm(&b, lx, (q & 1) << 4),
+                            nir_iadd_imm(&b, ly, (q & 2) << 3));
+      nir_store_local_pixel_agx(&b, w0, sample1, c, .base = 0,
+                                .write_mask = 0x1,
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+                                .explicit_coord = true);
+      nir_store_local_pixel_agx(&b, w1, sample1, c, .base = 4,
+                                .write_mask = 0x1,
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+                                .explicit_coord = true);
+   }
+
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
+   nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
+   {
+      nir_def *origin = nir_vec2(&b, nir_ishl_imm(&b, nir_channel(&b, wg, 0), 5),
+                                 nir_ishl_imm(&b, nir_channel(&b, wg, 1), 5));
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 16);
+      nir_bindless_image_store_block_agx(
+         &b, handle, nir_imm_int(&b, 0), origin,
+         .format = (enum pipe_format)AIL_ISA_FORMAT_F16,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+         .explicit_coord = true);
+   }
+   nir_pop_if(&b, NULL);
+   b.shader->info.cs.image_block_size_per_thread_agx = 8;
+
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {0};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 20;
+   key.no_preamble = true;
+   struct agx_shader_part part = {0};
+   const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+   const bool valid =
+      compiled && part.binary != NULL && part.info.binary_size > 16 &&
+      part.info.imageblock_stride == 8 && part.info.agx3_staging_known &&
+      part.info.agx3_staging_halfs >= 16 &&
+      part.info.workgroup_size[0] == 16 && part.info.workgroup_size[1] == 16;
+   if (!valid)
+      fprintf(stderr, "G17P F16 compute block store compile failed\n");
+
+   free(part.binary);
+   ralloc_free(b.shader);
+   return valid;
+}
+
+static bool
 check_g16g_block_upload_variants(void)
 {
    return check_g16g_block_upload_compute(false, true, true) &&
@@ -2599,7 +2669,8 @@ check_g16g_block_upload_variants(void)
           check_g16g_block_upload_compute(true, true, true) &&
           check_g16g_block_upload_compute(true, true, false) &&
           check_g16g_block_upload_compute(true, false, true) &&
-          check_g16g_block_upload_compute(true, false, false);
+          check_g16g_block_upload_compute(true, false, false) &&
+          check_g17p_f16_block_store_compute();
 }
 
 int

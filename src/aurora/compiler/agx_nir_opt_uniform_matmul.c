@@ -6,7 +6,6 @@
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
-#include "util/hash_table.h"
 #include "util/u_dynarray.h"
 
 /*
@@ -24,8 +23,11 @@
  * exact/invariant/precise and NaN/Inf/signed-zero-preserving arithmetic.
  */
 
-#define MAX_BASIS 8
-#define MAX_UEXPR 8192
+#define MAX_BASIS       8
+#define MAX_UEXPR       8192
+#define UMM_STACK_UEXPR 256
+#define UMM_STACK_SSA   2048
+#define UMM_STACK_NODES 256
 
 enum uexpr_kind {
    UEXPR_ZERO = 0,
@@ -40,38 +42,198 @@ enum uexpr_kind {
 
 struct uexpr {
    enum uexpr_kind kind;
-   nir_scalar def;
-   int32_t a, b, c;
    uint16_t cost;
+   int32_t a, b, c;
+   nir_scalar def;
    nir_def *emitted;
 };
 
 struct aff_entry {
-   bool valid;
    uint8_t nbasis;
    nir_scalar basis[MAX_BASIS];
    int32_t coeff[MAX_BASIS];
    int32_t bias;
 };
 
-struct umm_ctx {
+struct umm_scratch {
+   bool inited;
+   bool seen_inited;
+
+   struct uexpr stack_pool[UMM_STACK_UEXPR];
    struct uexpr *pool;
+   uint32_t pool_cap;
+
+   int32_t stack_node_id[UMM_STACK_SSA];
+   int32_t *node_id;
+   uint32_t node_id_cap;
+
+   /* 0 = unknown, 1 = false (also cycle-breaking pre-mark), 2 = true */
+   uint8_t stack_pm[UMM_STACK_SSA];
+   uint8_t *pm_state;
+   uint32_t pm_cap;
+
+   uint32_t stack_seen_gen[UMM_STACK_UEXPR];
+   uint32_t *seen_gen;
+   uint32_t stack_seen_out_gen[UMM_STACK_UEXPR];
+   uint32_t *seen_out_gen;
+   uint32_t seen_cap;
+   uint32_t gen;
+
+   struct util_dynarray nodes;
+   struct util_dynarray entries;
+};
+
+struct umm_ctx {
+   struct umm_scratch *s;
    uint32_t nr_uexpr;
    bool overflow;
-   struct hash_table *pm_cache;
 };
 
 static bool
-is_preamble_movable(nir_def *def, struct hash_table *cache, unsigned depth)
+umm_scratch_init(struct umm_scratch *s, uint32_t ssa_alloc)
 {
-   struct hash_entry *he = _mesa_hash_table_search(cache, def);
-   if (he)
-      return (uintptr_t)he->data != 0;
+   s->pool = s->stack_pool;
+   s->pool_cap = UMM_STACK_UEXPR;
+   s->pool[UEXPR_ZERO] = (struct uexpr){.kind = UEXPR_ZERO};
+   s->pool[UEXPR_ONE] = (struct uexpr){.kind = UEXPR_ONE};
+   s->pool[UEXPR_NEG_ONE] = (struct uexpr){.kind = UEXPR_NEG_ONE};
+
+   if (ssa_alloc <= UMM_STACK_SSA) {
+      s->node_id = s->stack_node_id;
+      s->pm_state = s->stack_pm;
+   } else {
+      s->node_id = malloc(ssa_alloc * sizeof(*s->node_id));
+      s->pm_state = calloc(ssa_alloc, sizeof(*s->pm_state));
+      if (!s->node_id || !s->pm_state) {
+         free(s->node_id);
+         free(s->pm_state);
+         s->node_id = NULL;
+         s->pm_state = NULL;
+         return false;
+      }
+   }
+   if (s->pm_state == s->stack_pm && ssa_alloc > 0)
+      memset(s->pm_state, 0, ssa_alloc * sizeof(*s->pm_state));
+   if (ssa_alloc > 0)
+      memset(s->node_id, -1, ssa_alloc * sizeof(*s->node_id));
+   s->node_id_cap = ssa_alloc;
+   s->pm_cap = ssa_alloc;
+
+   s->seen_gen = s->stack_seen_gen;
+   s->seen_out_gen = s->stack_seen_out_gen;
+   s->seen_cap = UMM_STACK_UEXPR;
+   s->seen_inited = false;
+   s->gen = 0;
+
+   s->inited = true;
+   return true;
+}
+
+static void
+umm_scratch_fini(struct umm_scratch *s)
+{
+   util_dynarray_fini(&s->entries);
+   util_dynarray_fini(&s->nodes);
+   if (!s->inited)
+      return;
+   if (s->pool && s->pool != s->stack_pool)
+      free(s->pool);
+   if (s->node_id && s->node_id != s->stack_node_id)
+      free(s->node_id);
+   if (s->pm_state && s->pm_state != s->stack_pm)
+      free(s->pm_state);
+   if (s->seen_gen && s->seen_gen != s->stack_seen_gen)
+      free(s->seen_gen);
+   if (s->seen_out_gen && s->seen_out_gen != s->stack_seen_out_gen)
+      free(s->seen_out_gen);
+   s->inited = false;
+}
+
+static void
+umm_scratch_ensure_pm(struct umm_scratch *s, uint32_t needed)
+{
+   if (needed <= s->pm_cap)
+      return;
+   if (s->pm_state == s->stack_pm && needed <= UMM_STACK_SSA) {
+      memset(s->pm_state + s->pm_cap, 0,
+             (needed - s->pm_cap) * sizeof(*s->pm_state));
+      s->pm_cap = needed;
+      return;
+   }
+   uint32_t new_cap = MAX2(s->pm_cap * 2u, needed);
+   uint8_t *new_pm;
+   if (s->pm_state == s->stack_pm) {
+      new_pm = calloc(new_cap, sizeof(*new_pm));
+      if (!new_pm)
+         return;
+      if (s->pm_cap > 0)
+         memcpy(new_pm, s->pm_state, s->pm_cap * sizeof(*new_pm));
+   } else {
+      new_pm = realloc(s->pm_state, new_cap * sizeof(*new_pm));
+      if (!new_pm)
+         return;
+      memset(new_pm + s->pm_cap, 0, (new_cap - s->pm_cap) * sizeof(*new_pm));
+   }
+   s->pm_state = new_pm;
+   s->pm_cap = new_cap;
+}
+
+static bool
+umm_scratch_ensure_seen(struct umm_scratch *s, uint32_t nr_uexpr)
+{
+   if (!s->seen_inited) {
+      if (nr_uexpr <= UMM_STACK_UEXPR) {
+         memset(s->stack_seen_gen, 0, sizeof(s->stack_seen_gen));
+         memset(s->stack_seen_out_gen, 0, sizeof(s->stack_seen_out_gen));
+         s->seen_gen = s->stack_seen_gen;
+         s->seen_out_gen = s->stack_seen_out_gen;
+         s->seen_cap = UMM_STACK_UEXPR;
+         s->gen = 0;
+         s->seen_inited = true;
+         return true;
+      }
+      s->seen_inited = true;
+   }
+
+   if (nr_uexpr <= s->seen_cap)
+      return true;
+
+   uint32_t new_cap = MAX2(s->pool_cap, nr_uexpr);
+   uint32_t *new_seen = calloc(new_cap, sizeof(*new_seen));
+   uint32_t *new_seen_out = calloc(new_cap, sizeof(*new_seen_out));
+   if (!new_seen || !new_seen_out) {
+      free(new_seen_out);
+      free(new_seen);
+      return false;
+   }
+   if (s->seen_gen && s->seen_gen != s->stack_seen_gen)
+      free(s->seen_gen);
+   if (s->seen_out_gen && s->seen_out_gen != s->stack_seen_out_gen)
+      free(s->seen_out_gen);
+   s->seen_gen = new_seen;
+   s->seen_out_gen = new_seen_out;
+   s->seen_cap = new_cap;
+   s->gen = 0;
+   return true;
+}
+
+static bool
+is_preamble_movable(nir_def *def, struct umm_scratch *s, unsigned depth)
+{
+   const uint32_t idx = def->index;
+   const bool cacheable = idx < s->pm_cap;
+   if (cacheable) {
+      uint8_t st = s->pm_state[idx];
+      if (st != 0)
+         return st == 2;
+   }
 
    if (depth == 0)
       return false;
 
-   _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)0);
+   /* Break cycles conservatively before recursing. */
+   if (cacheable)
+      s->pm_state[idx] = 1;
 
    bool ok = false;
    nir_instr *instr = nir_def_instr(def);
@@ -83,7 +245,7 @@ is_preamble_movable(nir_def *def, struct hash_table *cache, unsigned depth)
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       ok = true;
       for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
-         if (!is_preamble_movable(alu->src[i].src.ssa, cache, depth - 1)) {
+         if (!is_preamble_movable(alu->src[i].src.ssa, s, depth - 1)) {
             ok = false;
             break;
          }
@@ -107,7 +269,7 @@ is_preamble_movable(nir_def *def, struct hash_table *cache, unsigned depth)
          const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
          ok = true;
          for (unsigned i = 0; i < info->num_srcs; ++i) {
-            if (!is_preamble_movable(intr->src[i].ssa, cache, depth - 1)) {
+            if (!is_preamble_movable(intr->src[i].ssa, s, depth - 1)) {
                ok = false;
                break;
             }
@@ -125,7 +287,8 @@ is_preamble_movable(nir_def *def, struct hash_table *cache, unsigned depth)
       break;
    }
 
-   _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)(ok ? 1 : 0));
+   if (cacheable)
+      s->pm_state[idx] = ok ? 2 : 1;
    return ok;
 }
 
@@ -136,8 +299,29 @@ uexpr_alloc(struct umm_ctx *ctx, struct uexpr e)
       ctx->overflow = true;
       return -1;
    }
+   struct umm_scratch *s = ctx->s;
+   if (ctx->nr_uexpr >= s->pool_cap) {
+      uint32_t new_cap = MIN2(s->pool_cap * 2u, (uint32_t)MAX_UEXPR);
+      struct uexpr *new_pool;
+      if (s->pool == s->stack_pool) {
+         new_pool = malloc(new_cap * sizeof(*new_pool));
+         if (!new_pool) {
+            ctx->overflow = true;
+            return -1;
+         }
+         memcpy(new_pool, s->pool, ctx->nr_uexpr * sizeof(*new_pool));
+      } else {
+         new_pool = realloc(s->pool, new_cap * sizeof(*new_pool));
+         if (!new_pool) {
+            ctx->overflow = true;
+            return -1;
+         }
+      }
+      s->pool = new_pool;
+      s->pool_cap = new_cap;
+   }
    int32_t id = (int32_t)ctx->nr_uexpr++;
-   ctx->pool[id] = e;
+   s->pool[id] = e;
    return id;
 }
 
@@ -172,12 +356,13 @@ uexpr_neg(struct umm_ctx *ctx, int32_t a)
       return UEXPR_NEG_ONE;
    if (a == UEXPR_NEG_ONE)
       return UEXPR_ONE;
-   if (ctx->pool[a].kind == UEXPR_NEG)
-      return ctx->pool[a].a;
+   const struct uexpr *pool = ctx->s->pool;
+   if (pool[a].kind == UEXPR_NEG)
+      return pool[a].a;
    return uexpr_alloc(ctx, (struct uexpr){
       .kind = UEXPR_NEG,
       .a = a,
-      .cost = ctx->pool[a].cost + 1,
+      .cost = pool[a].cost + 1,
    });
 }
 
@@ -196,11 +381,12 @@ uexpr_mul(struct umm_ctx *ctx, int32_t a, int32_t b)
       return uexpr_neg(ctx, b);
    if (b == UEXPR_NEG_ONE)
       return uexpr_neg(ctx, a);
+   const struct uexpr *pool = ctx->s->pool;
    return uexpr_alloc(ctx, (struct uexpr){
       .kind = UEXPR_MUL,
       .a = a,
       .b = b,
-      .cost = ctx->pool[a].cost + ctx->pool[b].cost + 1,
+      .cost = pool[a].cost + pool[b].cost + 1,
    });
 }
 
@@ -213,30 +399,31 @@ uexpr_add(struct umm_ctx *ctx, int32_t a, int32_t b)
       return b;
    if (b == UEXPR_ZERO)
       return a;
+   const struct uexpr *pool = ctx->s->pool;
    /* Collapse add(mul(x, y), z) into fma(x, y, z) to keep preamble tight. */
-   if (ctx->pool[a].kind == UEXPR_MUL) {
+   if (pool[a].kind == UEXPR_MUL) {
       return uexpr_alloc(ctx, (struct uexpr){
          .kind = UEXPR_FMA,
-         .a = ctx->pool[a].a,
-         .b = ctx->pool[a].b,
+         .a = pool[a].a,
+         .b = pool[a].b,
          .c = b,
-         .cost = ctx->pool[a].cost + ctx->pool[b].cost,
+         .cost = pool[a].cost + pool[b].cost,
       });
    }
-   if (ctx->pool[b].kind == UEXPR_MUL) {
+   if (pool[b].kind == UEXPR_MUL) {
       return uexpr_alloc(ctx, (struct uexpr){
          .kind = UEXPR_FMA,
-         .a = ctx->pool[b].a,
-         .b = ctx->pool[b].b,
+         .a = pool[b].a,
+         .b = pool[b].b,
          .c = a,
-         .cost = ctx->pool[a].cost + ctx->pool[b].cost,
+         .cost = pool[a].cost + pool[b].cost,
       });
    }
    return uexpr_alloc(ctx, (struct uexpr){
       .kind = UEXPR_ADD,
       .a = a,
       .b = b,
-      .cost = ctx->pool[a].cost + ctx->pool[b].cost + 1,
+      .cost = pool[a].cost + pool[b].cost + 1,
    });
 }
 
@@ -244,7 +431,7 @@ static nir_def *
 uexpr_emit(struct umm_ctx *ctx, nir_builder *b, int32_t id)
 {
    assert(id >= 0 && (uint32_t)id < ctx->nr_uexpr);
-   struct uexpr *e = &ctx->pool[id];
+   struct uexpr *e = &ctx->s->pool[id];
    if (e->emitted)
       return e->emitted;
 
@@ -281,25 +468,26 @@ uexpr_emit(struct umm_ctx *ctx, nir_builder *b, int32_t id)
 }
 
 static unsigned
-uexpr_count_dag_ops(const struct umm_ctx *ctx, int32_t id, bool *seen)
+uexpr_count_dag_ops(const struct umm_ctx *ctx, int32_t id,
+                    uint32_t *seen_gen, uint32_t cur_gen)
 {
-   if (id < 3 || seen[id])
+   if (id < 3 || seen_gen[id] == cur_gen)
       return 0;
-   seen[id] = true;
-   const struct uexpr *e = &ctx->pool[id];
+   seen_gen[id] = cur_gen;
+   const struct uexpr *e = &ctx->s->pool[id];
    switch (e->kind) {
    case UEXPR_DEF:
       return 0;
    case UEXPR_NEG:
-      return 1 + uexpr_count_dag_ops(ctx, e->a, seen);
+      return 1 + uexpr_count_dag_ops(ctx, e->a, seen_gen, cur_gen);
    case UEXPR_ADD:
    case UEXPR_MUL:
-      return 1 + uexpr_count_dag_ops(ctx, e->a, seen) +
-             uexpr_count_dag_ops(ctx, e->b, seen);
+      return 1 + uexpr_count_dag_ops(ctx, e->a, seen_gen, cur_gen) +
+             uexpr_count_dag_ops(ctx, e->b, seen_gen, cur_gen);
    case UEXPR_FMA:
-      return 1 + uexpr_count_dag_ops(ctx, e->a, seen) +
-             uexpr_count_dag_ops(ctx, e->b, seen) +
-             uexpr_count_dag_ops(ctx, e->c, seen);
+      return 1 + uexpr_count_dag_ops(ctx, e->a, seen_gen, cur_gen) +
+             uexpr_count_dag_ops(ctx, e->b, seen_gen, cur_gen) +
+             uexpr_count_dag_ops(ctx, e->c, seen_gen, cur_gen);
    default:
       return 0;
    }
@@ -314,25 +502,28 @@ scalar_lt(nir_scalar a, nir_scalar b)
 }
 
 static bool
-aff_from_scalar(struct umm_ctx *ctx, const struct aff_entry *table,
-                unsigned ssa_alloc, nir_scalar raw, struct aff_entry *out)
+aff_from_scalar(struct umm_ctx *ctx, unsigned ssa_alloc, nir_scalar raw,
+                struct aff_entry *out)
 {
    nir_scalar s = nir_scalar_chase_movs(raw);
    if (!s.def || s.def->bit_size != 32)
       return false;
 
-   if (s.def->num_components == 1 && s.def->index < ssa_alloc &&
-       table[s.def->index].valid) {
-      *out = table[s.def->index];
-      return true;
+   struct umm_scratch *scratch = ctx->s;
+   if (s.def->num_components == 1 && s.def->index < ssa_alloc) {
+      int32_t nid = scratch->node_id[s.def->index];
+      if (nid >= 0) {
+         const struct aff_entry *entries = util_dynarray_begin(&scratch->entries);
+         *out = entries[nid];
+         return true;
+      }
    }
 
-   if (is_preamble_movable(s.def, ctx->pm_cache, 16)) {
+   if (is_preamble_movable(s.def, scratch, 16)) {
       int32_t u = uexpr_def(ctx, s);
       if (u < 0)
          return false;
       *out = (struct aff_entry){
-         .valid = true,
          .nbasis = 0,
          .bias = u,
       };
@@ -340,7 +531,6 @@ aff_from_scalar(struct umm_ctx *ctx, const struct aff_entry *table,
    }
 
    *out = (struct aff_entry){
-      .valid = true,
       .nbasis = 1,
       .basis = {s},
       .coeff = {UEXPR_ONE},
@@ -357,7 +547,6 @@ aff_scale(struct umm_ctx *ctx, const struct aff_entry *in, int32_t u,
       return false;
    if (u == UEXPR_ZERO) {
       *out = (struct aff_entry){
-         .valid = true,
          .nbasis = 0,
          .bias = UEXPR_ZERO,
       };
@@ -365,7 +554,6 @@ aff_scale(struct umm_ctx *ctx, const struct aff_entry *in, int32_t u,
    }
 
    *out = (struct aff_entry){
-      .valid = true,
       .nbasis = 0,
       .bias = uexpr_mul(ctx, in->bias, u),
    };
@@ -390,7 +578,6 @@ aff_add(struct umm_ctx *ctx, const struct aff_entry *a,
         const struct aff_entry *b, struct aff_entry *out)
 {
    *out = (struct aff_entry){
-      .valid = true,
       .nbasis = 0,
       .bias = uexpr_add(ctx, a->bias, b->bias),
    };
@@ -484,33 +671,36 @@ aff_is_private_multiuse_leaf(const nir_alu_instr *alu,
 }
 
 static bool
-opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
-          bool preserve_scalar_dma)
+block_has_candidate_fp32_alu(const nir_block *block, unsigned min_count)
 {
-   struct uexpr *pool = calloc(MAX_UEXPR, sizeof(*pool));
-   if (!pool)
-      return false;
-   pool[UEXPR_ZERO].kind = UEXPR_ZERO;
-   pool[UEXPR_ONE].kind = UEXPR_ONE;
-   pool[UEXPR_NEG_ONE].kind = UEXPR_NEG_ONE;
+   unsigned count = 0;
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+          alu->fp_math_ctrl != nir_fp_fast_math)
+         continue;
+      if (alu->op == nir_op_fneg || alu->op == nir_op_fadd ||
+          alu->op == nir_op_fmul || alu->op == nir_op_ffma) {
+         if (++count >= min_count)
+            return true;
+      }
+   }
+   return false;
+}
 
+static bool
+opt_block(nir_block *block, unsigned ssa_alloc, bool preserve_scalar_dma,
+          struct umm_scratch *s)
+{
    struct umm_ctx ctx = {
-      .pool = pool,
+      .s = s,
       .nr_uexpr = 3,
-      .pm_cache = pm_cache,
    };
 
-   struct aff_entry *table = calloc(ssa_alloc, sizeof(*table));
-   int32_t *node_id = malloc(ssa_alloc * sizeof(*node_id));
-   if (!table || !node_id) {
-      free(node_id);
-      free(table);
-      free(pool);
-      return false;
-   }
-   memset(node_id, -1, ssa_alloc * sizeof(*node_id));
-
-   struct util_dynarray nodes = UTIL_DYNARRAY_INIT;
+   util_dynarray_clear(&s->nodes);
+   util_dynarray_clear(&s->entries);
 
    /* Pass 1: build affine forms for single-component fast-math fp32 ALUs. */
    nir_foreach_instr(instr, block) {
@@ -524,7 +714,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
           alu->fp_math_ctrl != nir_fp_fast_math)
          continue;
 
-      if (is_preamble_movable(&alu->def, pm_cache, 16))
+      if (is_preamble_movable(&alu->def, s, 16))
          continue;
 
       struct aff_entry res = {0};
@@ -532,7 +722,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
 
       if (alu->op == nir_op_fneg) {
          struct aff_entry a;
-         if (aff_from_scalar(&ctx, table, ssa_alloc,
+         if (aff_from_scalar(&ctx, ssa_alloc,
                              nir_scalar_chase_alu_src(
                                 nir_get_scalar(&alu->def, 0), 0), &a) &&
              a.nbasis > 0) {
@@ -540,21 +730,21 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
          }
       } else if (alu->op == nir_op_fadd) {
          struct aff_entry a, b;
-         nir_scalar s = nir_get_scalar(&alu->def, 0);
-         if (aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 0), &a) &&
-             aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 1), &b) &&
+         nir_scalar sc = nir_get_scalar(&alu->def, 0);
+         if (aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 0), &a) &&
+             aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 1), &b) &&
              (a.nbasis > 0 || b.nbasis > 0)) {
             ok = aff_add(&ctx, &a, &b, &res);
          }
       } else if (alu->op == nir_op_fmul) {
          struct aff_entry a, b;
-         nir_scalar s = nir_get_scalar(&alu->def, 0);
-         if (aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 0), &a) &&
-             aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 1), &b)) {
+         nir_scalar sc = nir_get_scalar(&alu->def, 0);
+         if (aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 0), &a) &&
+             aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 1), &b)) {
             if (a.nbasis == 0 && b.nbasis > 0)
                ok = aff_scale(&ctx, &b, a.bias, &res);
             else if (b.nbasis == 0 && a.nbasis > 0)
@@ -562,13 +752,13 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
          }
       } else if (alu->op == nir_op_ffma) {
          struct aff_entry a, b, c;
-         nir_scalar s = nir_get_scalar(&alu->def, 0);
-         if (aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 0), &a) &&
-             aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 1), &b) &&
-             aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_scalar_chase_alu_src(s, 2), &c)) {
+         nir_scalar sc = nir_get_scalar(&alu->def, 0);
+         if (aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 0), &a) &&
+             aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 1), &b) &&
+             aff_from_scalar(&ctx, ssa_alloc,
+                             nir_scalar_chase_alu_src(sc, 2), &c)) {
             struct aff_entry prod;
             if (a.nbasis == 0 && b.nbasis > 0 &&
                 aff_scale(&ctx, &b, a.bias, &prod)) {
@@ -580,8 +770,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
                int32_t p_u = uexpr_mul(&ctx, a.bias, b.bias);
                if (p_u >= 0) {
                   prod = (struct aff_entry){
-                     .valid = true,
-                                 .nbasis = 0,
+                     .nbasis = 0,
                      .bias = p_u,
                   };
                   ok = aff_add(&ctx, &prod, &c, &res);
@@ -592,45 +781,74 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
 
       if (ok && res.nbasis > 0 && !aff_is_private_multiuse_leaf(alu, &res)) {
          /* Guard against pathological coefficient blowup. */
-         uint32_t max_cost = ctx.pool[res.bias].cost;
+         const struct uexpr *pool = s->pool;
+         uint32_t max_cost = pool[res.bias].cost;
          for (unsigned i = 0; i < res.nbasis; ++i)
-            max_cost = MAX2(max_cost, ctx.pool[res.coeff[i]].cost);
+            max_cost = MAX2(max_cost, pool[res.coeff[i]].cost);
          if (max_cost <= 4096) {
-            table[alu->def.index] = res;
-            node_id[alu->def.index] =
-               (int32_t)util_dynarray_num_elements(&nodes, nir_alu_instr *);
-            util_dynarray_append(&nodes, alu);
+            int32_t nid =
+               (int32_t)util_dynarray_num_elements(&s->nodes, nir_alu_instr *);
+            s->node_id[alu->def.index] = nid;
+            util_dynarray_append(&s->nodes, alu);
+            util_dynarray_append(&s->entries, res);
          }
       }
    }
 
-   const unsigned nr_nodes = util_dynarray_num_elements(&nodes, nir_alu_instr *);
+   const unsigned nr_nodes =
+      util_dynarray_num_elements(&s->nodes, nir_alu_instr *);
    bool progress = false;
    if (nr_nodes < 6 || ctx.overflow)
       goto cleanup;
 
    /* Pass 2: group matched divergent affine nodes into weakly connected
     * components (edges between matched nodes in this block). */
-   unsigned *uf = malloc(nr_nodes * sizeof(*uf));
-   bool *is_sink = calloc(nr_nodes, sizeof(*is_sink));
-   if (!uf || !is_sink) {
-      free(is_sink);
-      free(uf);
-      goto cleanup;
+   unsigned stack_uf[UMM_STACK_NODES];
+   bool stack_is_sink[UMM_STACK_NODES];
+   bool stack_emit_sink[UMM_STACK_NODES];
+   int32_t stack_comp_head[UMM_STACK_NODES];
+   int32_t stack_comp_next[UMM_STACK_NODES];
+
+   unsigned *uf = stack_uf;
+   bool *is_sink = stack_is_sink;
+   bool *emit_sink = stack_emit_sink;
+   int32_t *comp_head = stack_comp_head;
+   int32_t *comp_next = stack_comp_next;
+   bool heap_nodes = nr_nodes > UMM_STACK_NODES;
+
+   if (heap_nodes) {
+      uf = malloc(nr_nodes * sizeof(*uf));
+      is_sink = calloc(nr_nodes, sizeof(*is_sink));
+      emit_sink = calloc(nr_nodes, sizeof(*emit_sink));
+      comp_head = malloc(nr_nodes * sizeof(*comp_head));
+      comp_next = malloc(nr_nodes * sizeof(*comp_next));
+      if (!uf || !is_sink || !emit_sink || !comp_head || !comp_next) {
+         free(comp_next);
+         free(comp_head);
+         free(emit_sink);
+         free(is_sink);
+         free(uf);
+         goto cleanup;
+      }
+   } else {
+      memset(is_sink, 0, nr_nodes * sizeof(*is_sink));
+      memset(emit_sink, 0, nr_nodes * sizeof(*emit_sink));
    }
+
    for (unsigned i = 0; i < nr_nodes; ++i)
       uf[i] = i;
 
-   nir_alu_instr **arr = util_dynarray_begin(&nodes);
+   nir_alu_instr **arr = util_dynarray_begin(&s->nodes);
+   const struct aff_entry *entries = util_dynarray_begin(&s->entries);
    for (unsigned i = 0; i < nr_nodes; ++i) {
       nir_alu_instr *alu = arr[i];
-      nir_scalar s = nir_get_scalar(&alu->def, 0);
+      nir_scalar sc = nir_get_scalar(&alu->def, 0);
       unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
       for (unsigned k = 0; k < nsrcs; ++k) {
-         nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, k));
+         nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, k));
          if (src.def->num_components == 1 && src.def->index < ssa_alloc &&
-             node_id[src.def->index] >= 0) {
-            uf_union(uf, i, (unsigned)node_id[src.def->index]);
+             s->node_id[src.def->index] >= 0) {
+            uf_union(uf, i, (unsigned)s->node_id[src.def->index]);
          }
       }
 
@@ -642,41 +860,36 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
          }
          nir_instr *ui = nir_src_use_instr(u);
          nir_def *udef = nir_instr_def(ui);
-         if (!udef || udef->index >= ssa_alloc || node_id[udef->index] < 0) {
+         if (!udef || udef->index >= ssa_alloc || s->node_id[udef->index] < 0) {
             is_sink[i] = true;
             break;
          }
       }
    }
 
-   /* Pass 3: evaluate each component for strict divergent ALU savings. */
-   bool *visited = calloc(nr_nodes, sizeof(*visited));
-   bool *emit_sink = calloc(nr_nodes, sizeof(*emit_sink));
-   if (!visited || !emit_sink) {
-      free(emit_sink);
-      free(visited);
-      free(is_sink);
-      free(uf);
-      goto cleanup;
+   /* Build O(N) intrusive per-root component lists in program order. */
+   for (unsigned i = 0; i < nr_nodes; ++i)
+      comp_head[i] = -1;
+   for (unsigned j = nr_nodes; j-- > 0;) {
+      unsigned root = uf_find(uf, j);
+      comp_next[j] = comp_head[root];
+      comp_head[root] = (int32_t)j;
    }
 
-   for (unsigned i = 0; i < nr_nodes; ++i) {
-      unsigned root = uf_find(uf, i);
-      if (visited[root])
+   /* Pass 3: evaluate each component for strict divergent ALU savings. */
+   for (unsigned root = 0; root < nr_nodes; ++root) {
+      if (comp_head[root] < 0)
          continue;
-      visited[root] = true;
 
       unsigned old_ops = 0;
       unsigned new_ops = 0;
       unsigned nr_sinks = 0;
       unsigned max_nbasis = 0;
 
-      for (unsigned j = 0; j < nr_nodes; ++j) {
-         if (uf_find(uf, j) != root)
-            continue;
+      for (int32_t j = comp_head[root]; j >= 0; j = comp_next[j]) {
          old_ops++;
          if (is_sink[j]) {
-            const struct aff_entry *e = &table[arr[j]->def.index];
+            const struct aff_entry *e = &entries[j];
             nr_sinks++;
             max_nbasis = MAX2(max_nbasis, e->nbasis);
             new_ops += aff_eval_ops(e);
@@ -698,43 +911,47 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
        * preamble uniform scalars as divergent ALU ops they eliminate: when the
        * uniform file is tight or saturated, unhoisted or high-uniform
        * coefficients spill back into main-shader ALU/copies and bloat code. */
-      bool *seen = calloc(ctx.nr_uexpr, sizeof(*seen));
-      bool *seen_out = calloc(ctx.nr_uexpr, sizeof(*seen_out));
-      if (!seen || !seen_out) {
-         free(seen_out);
-         free(seen);
+      if (!umm_scratch_ensure_seen(s, ctx.nr_uexpr))
          continue;
+      if (s->gen == UINT32_MAX) {
+         memset(s->seen_gen, 0, s->seen_cap * sizeof(*s->seen_gen));
+         memset(s->seen_out_gen, 0, s->seen_cap * sizeof(*s->seen_out_gen));
+         s->gen = 0;
       }
+      const uint32_t cur_gen = ++s->gen;
+      uint32_t *seen_gen = s->seen_gen;
+      uint32_t *seen_out_gen = s->seen_out_gen;
+      const struct uexpr *pool = s->pool;
+
       unsigned dag_uexpr_ops = 0;
       unsigned new_uexpr_outputs = 0;
-      for (unsigned j = 0; j < nr_nodes; ++j) {
-         if (uf_find(uf, j) != root || !is_sink[j])
+      for (int32_t j = comp_head[root]; j >= 0; j = comp_next[j]) {
+         if (!is_sink[j])
             continue;
-         const struct aff_entry *e = &table[arr[j]->def.index];
-         dag_uexpr_ops += uexpr_count_dag_ops(&ctx, e->bias, seen);
-         if (e->bias >= 3 && ctx.pool[e->bias].kind != UEXPR_DEF &&
-             !seen_out[e->bias]) {
-            seen_out[e->bias] = true;
+         const struct aff_entry *e = &entries[j];
+         dag_uexpr_ops += uexpr_count_dag_ops(&ctx, e->bias, seen_gen, cur_gen);
+         if (e->bias >= 3 && pool[e->bias].kind != UEXPR_DEF &&
+             seen_out_gen[e->bias] != cur_gen) {
+            seen_out_gen[e->bias] = cur_gen;
             new_uexpr_outputs++;
          }
          for (unsigned b = 0; b < e->nbasis; ++b) {
             int32_t cid = e->coeff[b];
-            dag_uexpr_ops += uexpr_count_dag_ops(&ctx, cid, seen);
-            if (cid >= 3 && ctx.pool[cid].kind != UEXPR_DEF && !seen_out[cid]) {
-               seen_out[cid] = true;
+            dag_uexpr_ops += uexpr_count_dag_ops(&ctx, cid, seen_gen, cur_gen);
+            if (cid >= 3 && pool[cid].kind != UEXPR_DEF &&
+                seen_out_gen[cid] != cur_gen) {
+               seen_out_gen[cid] = cur_gen;
                new_uexpr_outputs++;
             }
          }
       }
-      free(seen_out);
-      free(seen);
       if (dag_uexpr_ops > 512 ||
           (new_uexpr_outputs > 24u &&
            new_uexpr_outputs > 2u * (old_ops - new_ops)))
          continue;
 
-      for (unsigned j = 0; j < nr_nodes; ++j) {
-         if (uf_find(uf, j) == root && is_sink[j])
+      for (int32_t j = comp_head[root]; j >= 0; j = comp_next[j]) {
+         if (is_sink[j])
             emit_sink[j] = true;
       }
    }
@@ -747,7 +964,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
          continue;
 
       nir_alu_instr *alu = arr[j];
-      const struct aff_entry *e = &table[alu->def.index];
+      const struct aff_entry *e = &entries[j];
       nir_builder b = nir_builder_at(nir_before_instr(&alu->instr));
       b.fp_math_ctrl = nir_fp_fast_math;
 
@@ -780,23 +997,29 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
       progress = true;
    }
 
-   free(emit_sink);
-   free(visited);
-   free(is_sink);
-   free(uf);
+   if (heap_nodes) {
+      free(comp_next);
+      free(comp_head);
+      free(emit_sink);
+      free(is_sink);
+      free(uf);
+   }
 
 cleanup:
-   util_dynarray_fini(&nodes);
-   free(node_id);
-   free(table);
-   free(pool);
+   /* Clear only the entries written for this block so multi-block shaders stay
+    * O(instructions) instead of O(blocks * ssa_alloc). */
+   util_dynarray_foreach(&s->nodes, nir_alu_instr *, alup) {
+      s->node_id[(*alup)->def.index] = -1;
+   }
+   s->pool[UEXPR_ZERO].emitted = NULL;
+   s->pool[UEXPR_ONE].emitted = NULL;
+   s->pool[UEXPR_NEG_ONE].emitted = NULL;
    return progress;
 }
 
 bool
 agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
 {
-   struct hash_table *pm_cache = _mesa_pointer_hash_table_create(NULL);
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
@@ -805,13 +1028,44 @@ agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
          continue;
       }
 
-      nir_index_ssa_defs(impl);
-      unsigned ssa_alloc = impl->ssa_alloc;
+      bool has_rewritable_block = false;
+      nir_foreach_block(block, impl) {
+         if (block_has_candidate_fp32_alu(block, 6)) {
+            has_rewritable_block = true;
+            break;
+         }
+      }
+      if (!has_rewritable_block) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      unsigned ssa_alloc = 0;
       bool impl_progress = false;
 
+      struct umm_scratch scratch;
+      scratch.inited = false;
+      scratch.nodes = UTIL_DYNARRAY_INIT;
+      scratch.entries = UTIL_DYNARRAY_INIT;
+
       nir_foreach_block(block, impl) {
-         impl_progress |= opt_block(block, ssa_alloc, pm_cache, preserve_scalar_dma);
+         if (!block_has_candidate_fp32_alu(block, 1))
+            continue;
+
+         if (!scratch.inited) {
+            nir_index_ssa_defs(impl);
+            ssa_alloc = impl->ssa_alloc;
+            if (!umm_scratch_init(&scratch, ssa_alloc))
+               break;
+         } else if (impl->ssa_alloc > scratch.pm_cap) {
+            umm_scratch_ensure_pm(&scratch, impl->ssa_alloc);
+         }
+
+         impl_progress |=
+            opt_block(block, ssa_alloc, preserve_scalar_dma, &scratch);
       }
+
+      umm_scratch_fini(&scratch);
 
       if (impl_progress) {
          nir_progress(true, impl, nir_metadata_control_flow);
@@ -821,6 +1075,5 @@ agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
       }
    }
 
-   _mesa_hash_table_destroy(pm_cache, NULL);
    return progress;
 }

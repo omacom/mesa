@@ -86,19 +86,21 @@ struct hk_bvh_instance_node {
    mat3x4 otw_matrix;
 };
 
-/* 56 bytes */
+/* 64 bytes (one cache line; keeps every internal node 64-byte aligned). */
 struct hk_bvh_box_node {
    vk_aabb bounds[2];
    uint32_t children[2];
+   uint32_t padding[2];
 };
 
 /*
- * The traversal prefetches a whole node unconditionally before it knows the
- * node type, so the allocation is padded to a multiple of this and every node
- * type must be no larger than a box node.
+ * Every node type is padded/sized to fit cleanly within a 64-byte cache line
+ * (aside from 120-byte instance nodes) and allocations align to this granule.
  */
-#define HK_BVH_NODE_PREFETCH_SIZE 56
+#define HK_BVH_NODE_PREFETCH_SIZE 64
 
+/* 64 bytes so HK_BVH_ROOT_NODE_OFFSET and all following box nodes are 64-byte
+ * aligned relative to the 256-byte-aligned AS buffer base. */
 struct hk_bvh_header {
    vk_aabb bounds;
 
@@ -106,6 +108,11 @@ struct hk_bvh_header {
    uint32_t serialization_size;
    uint32_t instance_count;
    uint32_t leaf_nodes_offset;
+   /* Byte offset of the bottom-up refit parent table inside the AS, or 0 when
+    * built without ALLOW_UPDATE_BIT_KHR. */
+   uint32_t parent_table_offset;
+   uint32_t internal_node_count;
+   uint32_t padding[4];
 };
 
 /* The root node is the first node after the header. */
@@ -114,14 +121,15 @@ struct hk_bvh_header {
 #define HK_BVH_INVALID_NODE     0xFFFFFFFF
 
 /*
- * Traversal stack depth.  A ray query keeps this many uints live in shader
- * temporaries, so the numbers directly set register pressure: G17P has a
- * known scratch/spill gap, and these are the first knob to turn if the
- * traversal spills badly.  They bound how deep the encoder is allowed to make
- * the tree, not just how deep traversal may go.
+ * Traversal stack depth.  At 72 entries (288 bytes > AGX_SCRATCH_ARRAY_THRESHOLD_B),
+ * nir_lower_vars_to_scratch() places the stack in L1-cached per-thread scratch
+ * memory (one indexed load/store per push or pop) rather than keeping 53 live
+ * GPRs behind 53-way binary select trees in the traversal loop.  This matches
+ * the native AGX3C software-fallback traversal stack sizing and also deepens
+ * the stack for unbalanced PLOC/H-PLOC trees.
  */
 #define HK_MAX_TLAS_DEPTH 24
-#define HK_MAX_BLAS_DEPTH 29
+#define HK_MAX_BLAS_DEPTH 48
 
 /*
  * TODO: PLOC builds can exceed HK_MAX_TLAS_DEPTH + HK_MAX_BLAS_DEPTH because

@@ -7,8 +7,9 @@
  * Stages compile into compute shader(s) with SBT dispatch lowered to group
  * index switches (AGX3 has no command-stream indirect branch). Pipelines up to
  * HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH inline and unroll recursion; deeper
- * pipelines split stages into continuations driven by a scheduler loop with
- * return records on the invocation's scratch stack.
+ * pipelines, and shallower ones whose inlining would copy 64-bit float code,
+ * split stages into continuations driven by a scheduler loop with return
+ * records on the invocation's scratch stack.
  */
 
 #ifndef HK_RAY_TRACING_PIPELINE_H
@@ -35,6 +36,7 @@ struct nir_shader;
 struct hk_rt_stage_nir {
    uint32_t ref_cnt;
    struct nir_shader *nir;
+   mesa_shader_stage stage;
    uint32_t bcsel_exp;
    uint32_t used_hit_fields;
    bool used_hit_fields_valid;
@@ -99,6 +101,17 @@ struct hk_ray_tracing_pipeline {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_ray_tracing_pipeline, base.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE);
+
+enum hk_rt_rq_profile {
+   HK_RT_RQ_PROFILE_NONE,
+   HK_RT_RQ_PROFILE_COMPACT,
+   HK_RT_RQ_PROFILE_CANDIDATE,
+   HK_RT_RQ_PROFILE_MIXED,
+};
+
+enum hk_rt_rq_profile
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
+                                bool gen1_rq_instances);
 
 void hk_rt_device_finish(struct hk_device *dev);
 

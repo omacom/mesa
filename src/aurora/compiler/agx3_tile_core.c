@@ -393,21 +393,6 @@ agx3_tile_store_f13(enum agx_isa_encoding enc, uint16_t data,
 }
 
 bool
-agx3_tile_store_f13_g18g(enum agx_isa_encoding enc, uint16_t data,
-                         enum agx3_tile_width width, uint8_t chan_mask,
-                         uint16_t tile_off, struct agx3_tile_sample sample,
-                         uint16_t wait_mask, bool f13,
-                         uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
-{
-   /* The explicit C/D register-sample path receives the caller's data
-    * lifetime bit. Preserve legacy whole-pixel and G17P behavior. */
-   return agx3_tile_store_f13(enc, data, width, chan_mask, tile_off, sample,
-                              wait_mask,
-                              f13 || (!is_b(enc) && !sample.g17_register),
-                              out, len);
-}
-
-bool
 agx3_tile_store_explicit(enum agx_isa_encoding enc, uint16_t data,
                          enum agx3_tile_width width, uint8_t chan_mask,
                          uint16_t tile_off, uint16_t coords, bool last,

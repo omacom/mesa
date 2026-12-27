@@ -345,6 +345,199 @@ check_ioto_range_patch(void)
    return failures;
 }
 
+/* All eight smp scoreboard wait fields (f62..f69, slots 1..8) must survive
+ * AGX3C -> AGX3D transcoding unchanged. In particular, slot 8 (f69) must not
+ * fold into slot 1 (f62). */
+static unsigned
+check_smp_wait_slots(void)
+{
+   unsigned failures = 0;
+
+   static const struct {
+      const char *name;
+      unsigned len;
+      uint8_t bytes[24];
+   } templates[] = {
+      {"sample_array_level_zero", 22,
+       {0x0f, 0x04, 0x12, 0x00, 0x05, 0x84, 0x60, 0x28, 0x89, 0x08, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00}},
+      {"read_array_uniform", 10,
+       {0x0f, 0x06, 0x1a, 0x00, 0x41, 0x80, 0x60, 0x28, 0x08, 0x00}},
+   };
+   static const uint8_t masks[] = {
+      0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x81, 0xc0,
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(templates); ++t) {
+      uint64_t base[AGX3_MAX_FIELDS];
+      if (agx3_decode(&agx3c_table, templates[t].bytes, templates[t].len,
+                      AGX3_MN_smp, base) < 0) {
+         fprintf(stderr, "smp_wait_slots: failed to decode %s template\n",
+                 templates[t].name);
+         failures++;
+         continue;
+      }
+
+      for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+         uint64_t fin[AGX3_MAX_FIELDS];
+         memcpy(fin, base, sizeof(fin));
+         for (unsigned bit = 0; bit < 8; ++bit)
+            fin[62 + bit] = (masks[m] >> bit) & 1u;
+
+         uint8_t g17g[32];
+         const int32_t form =
+            agx3_compose_apple_order(&agx3c_table, AGX3_MN_smp, fin, g17g);
+         if (form < 0) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x failed AGX3C compose\n",
+                    templates[t].name, masks[m]);
+            failures++;
+            continue;
+         }
+
+         uint8_t out[64];
+         unsigned out_len = 0;
+         const char *why = NULL;
+         if (!transcode(g17g, agx3c_table.forms[form].size, NULL, out, &out_len,
+                        &why)) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x transcode failed: %s\n",
+                    templates[t].name, masks[m], why ? why : "?");
+            failures++;
+            continue;
+         }
+
+         uint64_t fout[AGX3_MAX_FIELDS];
+         if (agx3_decode(&agx3d_table, out, out_len, AGX3_MN_smp, fout) < 0) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x AGX3D decode failed\n",
+                    templates[t].name, masks[m]);
+            failures++;
+            continue;
+         }
+
+         uint8_t got_mask = 0;
+         for (unsigned bit = 0; bit < 8; ++bit)
+            got_mask |= (uint8_t)((fout[62 + bit] != 0) << bit);
+
+         if (got_mask != masks[m]) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x decoded as 0x%02x\n",
+                    templates[t].name, masks[m], got_mask);
+            failures++;
+         }
+      }
+   }
+
+   return failures;
+}
+
+static unsigned
+check_ioto_classify_ldimm(void)
+{
+   unsigned failures = 0;
+
+   /* Encode three AGX3C ldimm instructions with immediates 0, 0x0010, and
+    * 0x12345678, followed by TERMINATE, and transcode them to AGX3D with
+    * offset relocation. Expect forms 0 (2B), 1 (4B, 16-bit verbatim), and
+    * 2/3 (6B/10B, 32-bit verbatim). */
+   const uint32_t vals[3] = {0u, 0x0010u, 0x12345678u};
+   uint8_t agx3c[3 * 8 + 2];
+   unsigned offs[3] = {0};
+   size_t pos = 0;
+   for (unsigned i = 0; i < 3; ++i) {
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      f[2] = 2u * i;
+      f[9] = 2;
+      f[10] = 2;
+      f[14] = vals[i];
+      f[15] = 3;
+      f[16] = 105;
+      const int32_t form = agx3_compose_apple_order(&agx3c_table, AGX3_MN_ldimm,
+                                                    f, agx3c + pos);
+      if (form < 0) {
+         fprintf(stderr, "classify_ldimm: AGX3C ldimm %u compose failed\n", i);
+         return 1;
+      }
+      offs[i] = (unsigned)pos;
+      pos += agx3c_table.forms[form].size;
+   }
+
+   struct util_dynarray code;
+   util_dynarray_init(&code, NULL);
+   memcpy(util_dynarray_grow_bytes(&code, 1, pos), agx3c, pos);
+   const struct agx3_transcode_ioto ioto = {.api_program = true,
+                                            .shader_gprs = 16};
+   const char *why = NULL;
+   unsigned at = 0;
+   if (!agx3_transcode_agx3d_ioto_with_offsets(&code, 0, &ioto, offs, 3, &why,
+                                               &at)) {
+      fprintf(stderr, "classify_ldimm: transcode failed: %s at %u\n",
+              why ? why : "?", at);
+      util_dynarray_fini(&code);
+      return 1;
+   }
+
+   const uint8_t want_bytes[3] = {0, 2, 4};
+   uint16_t imm_off[3] = {0};
+   uint8_t imm_bytes[3] = {0};
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!agx3d_ioto_classify_ldimm(code.data, code.size, offs[i], vals[i],
+                                     &imm_off[i], &imm_bytes[i]) ||
+          imm_bytes[i] != want_bytes[i]) {
+         fprintf(stderr,
+                 "classify_ldimm: entry %u expected %u bytes, got %u\n", i,
+                 want_bytes[i], imm_bytes[i]);
+         failures++;
+      }
+      /* Wrong expected immediate must be rejected. */
+      uint16_t bad_off = 0;
+      uint8_t bad_bytes = 0;
+      if (agx3d_ioto_classify_ldimm(code.data, code.size, offs[i],
+                                    vals[i] ^ 1u, &bad_off, &bad_bytes)) {
+         fprintf(stderr, "classify_ldimm: entry %u accepted wrong imm\n", i);
+         failures++;
+      }
+   }
+
+   /* Patch the 16-bit and 32-bit verbatim immediates in place and re-decode. */
+   if (failures == 0) {
+      const uint16_t new16_cases[3] = {0x0000u, 0x0042u, 0xffffu};
+      for (unsigned c = 0; c < 3; ++c) {
+         memcpy((uint8_t *)code.data + imm_off[1], &new16_cases[c], 2);
+         uint64_t df[AGX3_MAX_FIELDS];
+         const signed n = agx3d_instr_length((const uint8_t *)code.data + offs[1],
+                                             code.size - offs[1], NULL);
+         if (n != 4 ||
+             agx3_decode(&agx3d_table, (const uint8_t *)code.data + offs[1],
+                         (unsigned)n, AGX3_MN_ldimm, df) < 0 ||
+             df[14] != (uint64_t)new16_cases[c]) {
+            fprintf(stderr, "classify_ldimm: 16-bit patch 0x%x decode failed\n",
+                    new16_cases[c]);
+            failures++;
+         }
+      }
+      const uint32_t new32_cases[3] = {0x00000000u, 0x0000abcd, 0xdeadbeefu};
+      for (unsigned c = 0; c < 3; ++c) {
+         memcpy((uint8_t *)code.data + imm_off[2], &new32_cases[c], 4);
+         uint64_t df[AGX3_MAX_FIELDS];
+         const signed n = agx3d_instr_length((const uint8_t *)code.data + offs[2],
+                                             code.size - offs[2], NULL);
+         if ((n != 6 && n != 10) ||
+             agx3_decode(&agx3d_table, (const uint8_t *)code.data + offs[2],
+                         (unsigned)n, AGX3_MN_ldimm, df) < 0 ||
+             df[14] != (uint64_t)new32_cases[c]) {
+            fprintf(stderr, "classify_ldimm: 32-bit patch 0x%x decode failed\n",
+                    new32_cases[c]);
+            failures++;
+         }
+      }
+   }
+
+   util_dynarray_fini(&code);
+   return failures;
+}
+
 int
 main(void)
 {
@@ -568,6 +761,8 @@ main(void)
 
    failures += check_ioto_find_ldimm_u32();
    failures += check_ioto_range_patch();
+   failures += check_smp_wait_slots();
+   failures += check_ioto_classify_ldimm();
 
    printf("agx3_transcode: %u Apple vectors, %u branches in %u programs, "
           "%u failures\n",

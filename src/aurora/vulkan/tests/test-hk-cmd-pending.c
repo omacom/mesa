@@ -126,6 +126,59 @@ test_healthy_reuse(void)
 }
 
 static void
+test_retained_set_growth(void)
+{
+   struct hk_device dev;
+   struct hk_cmd_pool pool;
+   struct hk_cmd_buffer cmd;
+   init_test_device(&dev, AGX_CHIP_G17S);
+   init_test_pool(&pool, &dev);
+   init_test_cmd(&cmd, &pool);
+
+   /* Fill the initial 256-slot table to its insertion threshold. */
+   const unsigned count = 128;
+   struct agx_bo *bos = calloc(count + 1, sizeof(*bos));
+   assert(bos);
+   for (unsigned i = 0; i <= count; ++i)
+      bos[i].refcnt = 1;
+   for (unsigned i = 0; i < count; ++i)
+      hk_cmd_buffer_retain_bo(&cmd, &bos[i]);
+   assert(cmd.retained_set_count == count);
+   assert(cmd.retained_set_capacity == 2 * count);
+
+   /* Force a lookup independent of pointer alignment and cache collisions. */
+   memset(cmd.recent_retained_bos, 0, sizeof(cmd.recent_retained_bos));
+   for (unsigned i = 0; i < count; ++i)
+      hk_cmd_buffer_retain_bo(&cmd, &bos[i]);
+   assert(cmd.retained_set_capacity == 2 * count);
+   assert(cmd.retained_set_count == count);
+   assert(util_dynarray_num_elements(&cmd.large_bos, struct agx_bo *) == count);
+
+   /* Only a new BO grows the set. Probe every entry again, including the
+    * one inserted after rehashing, without help from the recent cache. */
+   hk_cmd_buffer_retain_bo(&cmd, &bos[count]);
+   assert(cmd.retained_set_capacity == 4 * count);
+   memset(cmd.recent_retained_bos, 0, sizeof(cmd.recent_retained_bos));
+   for (unsigned i = 0; i <= count; ++i) {
+      hk_cmd_buffer_retain_bo(&cmd, &bos[i]);
+      assert(p_atomic_read(&bos[i].refcnt) == 2);
+   }
+   assert(cmd.retained_set_count == count + 1);
+   assert(util_dynarray_num_elements(&cmd.large_bos, struct agx_bo *) ==
+          count + 1);
+
+   hk_cmd_buffer_release_bos(&cmd, &dev.dev);
+   for (unsigned i = 0; i <= count; ++i)
+      assert(p_atomic_read(&bos[i].refcnt) == 1);
+   util_dynarray_fini(&cmd.large_bos);
+   free(cmd.retained_set);
+   free(bos);
+   hk_cmd_pending_finish(&dev);
+   simple_mtx_destroy(&dev.cmd_pending_lock);
+   simple_mtx_destroy(&dev.dev.bo_map_lock);
+}
+
+static void
 test_lost_quarantine(enum agx_chip chip, bool vm_status_loss)
 {
    struct hk_device dev;
@@ -398,6 +451,7 @@ int
 main(void)
 {
    test_healthy_reuse();
+   test_retained_set_growth();
    test_lost_quarantine(AGX_CHIP_G17S, false);
    test_lost_quarantine(AGX_CHIP_G16G, true);
    test_vm_status_mirror_fast_reap();

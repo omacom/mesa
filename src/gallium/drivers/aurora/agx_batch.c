@@ -371,10 +371,18 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
    const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
    const uint64_t cdm_base = batch->cdm.bo->va->addr;
 
+   uint16_t cur_vdm_barrier = vdm_barrier;
+   uint16_t cur_cdm_barrier = cdm_barrier;
+
    for (unsigned i = first; i < end; ++i) {
+      if (i > first &&
+          !(cdm_dispatch[i].overlap && cdm_dispatch[i - 1].overlap &&
+            !cdm_dispatch[i - 1].overlap_end)) {
+         cur_vdm_barrier = 0;
+         cur_cdm_barrier = nr_cdm + (i - first);
+      }
       struct drm_asahi_cmd_header header =
-         agx_cmd_header(true, i == first ? vdm_barrier : 0,
-                        i == first ? cdm_barrier : nr_cdm + (i - first));
+         agx_cmd_header(true, cur_vdm_barrier, cur_cdm_barrier);
       struct drm_asahi_cmd_compute one = *compute;
       one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
       one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
@@ -542,6 +550,7 @@ agx_batch_init(struct agx_context *ctx,
    memset(batch->bo_list.recent_range_idx, 0,
           sizeof(batch->bo_list.recent_range_idx));
    batch->bo_list.recent_range_next = 0;
+   batch->seq = p_atomic_inc_return(&agx_screen(ctx->base.screen)->batch_seq);
    batch->submitted_has_vdm = false;
    batch->submitted_has_cdm = false;
    batch->has_vdm_end_ts = false;
@@ -1629,8 +1638,10 @@ agx_batch_compute_barriers(struct agx_context *ctx, struct agx_batch *batch,
 
    const struct agx_barrier_state state =
       entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
-   /* Keep the existing cross-ioctl ordering on non-native queues. */
-   const bool exact = agx_chip_native_agx3(dev->chip);
+   /* Keep the existing cross-ioctl ordering on non-native queues without
+    * explicit M5 render-resource tracking. */
+   const bool exact =
+      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev);
    bool need_vdm = !exact, need_cdm = !exact;
    unsigned i;
    foreach_submitted(ctx, i) {

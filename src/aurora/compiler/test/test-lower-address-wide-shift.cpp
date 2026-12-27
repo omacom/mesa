@@ -514,4 +514,133 @@ TEST(LowerAddressWideShift, WideShiftBecomesAnIndex)
    ralloc_free(b.shader);
 }
 
+/* Range-proven 64-bit wide shifts and scaled multiplies fold directly into a
+ * zero-extended 32-bit hardware index (even when the byte offset exceeds 4 GiB
+ * or under checked_offsets), while unbounded or potentially negative indices
+ * stay in 64-bit arithmetic and preserve exact addresses. */
+TEST(LowerAddressWideShift, BoundedWideBdaIndexFoldsSoundly)
+{
+   const uint64_t p_val = 0x0000123400000000ull;
+   const uint32_t test_xs[] = {0u,          1u,          7u,
+                               0x0000ffffu, 0x0fffffffu, 0x203fffffu,
+                               0x55555555u, 0x55555556u, 0x7fffffffu,
+                               0x80000000u, 0xfffffffeu, 0xffffffffu};
+
+   enum bda_kind {
+      U64_SHL5_BOUNDED,     /* ((p + (u2u64(x & 0x203fffff) << 5)) + 16) */
+      U64_SHL5_UNBOUNDED,   /* p + (u2u64(x) << 5) -- must NOT fold */
+      I64_MUL12_BOUNDED,    /* p + imul_2x32_64(x & 0x0fffffff, 12) */
+      I64_MUL12_UNBOUNDED,  /* p + imul_2x32_64(x, 12) -- must NOT fold */
+      I64_MUL12_OVERFLOW,   /* p + imul_2x32_64(x & 0x7fffffff, 12) -- must NOT fold */
+      I64_MUL_NEG_STRIDE,   /* p + imul_2x32_64(x & 0xffff, -12) -- must NOT fold */
+   };
+
+   for (int kind = 0; kind <= I64_MUL_NEG_STRIDE; ++kind) {
+      for (bool checked : {false, true}) {
+         for (uint32_t xv : test_xs) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "bounded_bda");
+            nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+            nir_def *addr = NULL;
+            uint64_t expected = 0;
+
+            switch (kind) {
+            case U64_SHL5_BOUNDED: {
+               nir_def *mx = nir_iand_imm(&b, x, 0x203fffffu);
+               addr = nir_iadd_imm(&b, nir_iadd(&b, p, nir_ishl_imm(&b, nir_u2u64(&b, mx), 5)), 16);
+               expected = p_val + ((uint64_t)(xv & 0x203fffffu) << 5) + 16u;
+               break;
+            }
+            case U64_SHL5_UNBOUNDED:
+               addr = nir_iadd(&b, p, nir_ishl_imm(&b, nir_u2u64(&b, x), 5));
+               expected = p_val + ((uint64_t)xv << 5);
+               break;
+            case I64_MUL12_BOUNDED: {
+               nir_def *mx = nir_iand_imm(&b, x, 0x0fffffffu);
+               addr = nir_iadd(&b, p, nir_imul_2x32_64(&b, mx, nir_imm_int(&b, 12)));
+               expected = p_val + (uint64_t)((int64_t)(int32_t)(xv & 0x0fffffffu) * 12);
+               break;
+            }
+            case I64_MUL12_UNBOUNDED:
+               addr = nir_iadd(&b, p, nir_imul_2x32_64(&b, x, nir_imm_int(&b, 12)));
+               expected = p_val + (uint64_t)((int64_t)(int32_t)xv * 12);
+               break;
+            case I64_MUL12_OVERFLOW: {
+               nir_def *mx = nir_iand_imm(&b, x, 0x7fffffffu);
+               addr = nir_iadd(&b, p, nir_imul_2x32_64(&b, mx, nir_imm_int(&b, 12)));
+               expected = p_val + (uint64_t)((int64_t)(int32_t)(xv & 0x7fffffffu) * 12);
+               break;
+            }
+            case I64_MUL_NEG_STRIDE: {
+               nir_def *mx = nir_iand_imm(&b, x, 0xffffu);
+               addr = nir_iadd(&b, p, nir_imul_2x32_64(&b, mx, nir_imm_int(&b, -12)));
+               expected = p_val + (uint64_t)((int64_t)(int32_t)(xv & 0xffffu) * -12);
+               break;
+            }
+            }
+
+            nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+            nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                             .align_mul = 4);
+
+            agx_nir_lower_address(b.shader, false, true, checked);
+
+            nir_intrinsic_instr *ld = NULL;
+            nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(instr)->intrinsic ==
+                         nir_intrinsic_load_agx)
+                     ld = nir_instr_as_intrinsic(instr);
+               }
+            }
+            ASSERT_NE(ld, nullptr);
+
+            const bool should_fold =
+               (kind == U64_SHL5_BOUNDED || kind == I64_MUL12_BOUNDED);
+            if (should_fold) {
+               EXPECT_EQ(ld->src[0].ssa, p)
+                  << "kind " << kind << " checked " << checked;
+               EXPECT_FALSE(nir_intrinsic_sign_extend(ld))
+                  << "kind " << kind << " checked " << checked;
+               if (kind == U64_SHL5_BOUNDED) {
+                  EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >>
+                                      AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                            16);
+               }
+            } else {
+               EXPECT_NE(ld->src[0].ssa, p)
+                  << "kind " << kind << " checked " << checked;
+            }
+
+            b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+            nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
+            nir_def_rewrite_uses(x, nir_imm_int(&b, xv));
+            nir_opt_constant_folding(b.shader);
+            ASSERT_TRUE(nir_src_is_const(ld->src[0]) &&
+                        nir_src_is_const(ld->src[1]));
+            const unsigned mem_base = nir_intrinsic_base(ld);
+            const unsigned fs = util_logbase2(
+               util_format_get_blocksize(nir_intrinsic_format(ld)));
+            const uint32_t idx = nir_src_as_uint(ld->src[1]);
+            const uint64_t ext = nir_intrinsic_sign_extend(ld)
+                                    ? (uint64_t)(int64_t)(int32_t)idx
+                                    : (uint64_t)idx;
+            const unsigned scale = (mem_base & AGX_NIR_MEMORY_INDEX_BYTES)
+                                      ? 0
+                                      : fs + (mem_base & 7);
+            const uint64_t got =
+               nir_src_as_uint(ld->src[0]) + (ext << scale) +
+               (uint64_t)(int64_t)(int16_t)(mem_base >>
+                                            AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+            EXPECT_EQ(got, expected)
+               << std::hex << "kind " << kind << " checked " << checked
+               << " x 0x" << xv;
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 } // namespace

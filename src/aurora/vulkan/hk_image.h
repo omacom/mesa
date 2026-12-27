@@ -51,11 +51,14 @@ VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling);
 
-/* An AX03 plane (hk_ax03.c): the compressed payload and metadata in the
- * memory binding, decoded into the plane's linear layout at addr. */
+/* An Apple Interchange plane (hk_ax03.c) for 10-bit AX03 (P010/P030,
+ * R16/R16G16, 1280/640 B slots) or 8-bit AX12 (NV12, R8/R8G8, 1024/512 B
+ * slots): the compressed payload and metadata in the memory binding, decoded
+ * into the plane's linear layout at addr. */
 struct hk_ax03_plane {
    bool enabled;
    bool uv;
+   bool is_8bit;
    uint32_t cols, rows, meta_cols, meta_rows;
    uint32_t out_w, out_h;
    /* Payload region, then the metadata region right after it. */
@@ -127,6 +130,11 @@ struct hk_image {
     */
    bool swapchain_memory;
 
+   /* True when the application requested COLOR_ATTACHMENT or
+    * DEPTH_STENCIL_ATTACHMENT usage (before TRANSFER_DST adds COLOR_ATTACHMENT
+    * internally for meta operations). */
+   bool app_attachment;
+
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
@@ -149,6 +157,7 @@ struct hk_image {
    /* Atomic count of real decompresses on this image; once >= threshold,
     * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
     * fills and leave tile_uncompressed metadata intact. */
+   uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
@@ -443,7 +452,7 @@ bool hk_can_compress_format(const struct agx_device *dev, VkFormat format);
 /* DRM_FORMAT_MOD_APPLE_INTERCHANGE: single-level, single-layer,
  * single-sample 2D colour images of the 32-bit 8-bit and 10-bit RGB/RGBA
  * formats the display coprocessor scans out, gated by
- * AGX_CAP_GEN9_INTERCHANGE. pNext may be NULL (format queries). */
+ * agx_chip_gen9_interchange(). pNext may be NULL (format queries). */
 bool hk_interchange_format(const struct agx_device *dev, VkFormat format);
 
 /* Bytes of the memory binding a plane covers: its layout, or for an AX03

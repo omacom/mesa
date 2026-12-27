@@ -24,6 +24,7 @@
 #include "aurora/lib/agx3_code_container_core.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx3b_compression.h"
 #include "aurora/lib/agx3b_draw_state_upload.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx3c_va.h"
@@ -5903,11 +5904,6 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       agx_gallium_preprocess_nir(dev, nir);
    }
 
-   /* The native stack protocol only encodes whole words; Honeykrisp gets
-    * this from agx_preprocess_nir_g17p(). */
-   if (agx_chip_native_agx3(dev->chip))
-      agx3_nir_lower_scratch_words(nir);
-
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        (nir->info.inputs_read & VARYING_BITS_TEX_ANY)) {
 
@@ -8379,6 +8375,63 @@ agx_upload_g17p_spilled_rt_table(struct agx_batch *batch, const void *pairs,
    return address ? agx_pool_upload_aligned(&batch->pool, &address, 8, 8) : 0;
 }
 
+void
+agx_decode_video_interchange(struct agx_batch *batch, struct agx_resource *rsrc,
+                             enum agx_barrier barrier)
+{
+   struct agx_interchange_video *iv = &rsrc->interchange;
+   if (!iv->enabled)
+      return;
+
+   if (p_atomic_read(&iv->last_decode_seq) == batch->seq)
+      return;
+
+   struct agx_device *dev = agx_device(batch->ctx->base.screen);
+   if (!batch->cdm.bo)
+      batch->cdm = agx_encoder_allocate(batch, dev);
+
+   const uint32_t slot_B = agx_video_interchange_slot_B(iv->is_ax12, iv->uv);
+   const uint32_t tiles = iv->cols * iv->rows;
+   const uint32_t data_words = (uint32_t)((uint64_t)tiles * slot_B / 4);
+   const uint32_t meta_words = (uint32_t)(iv->meta_size_B / 4);
+   const uint64_t data = iv->src_bo->va->addr + iv->src_offset_B;
+   const uint64_t meta = data + iv->data_size_B;
+   const uint32_t stride_B = ail_get_linear_stride_B(&rsrc->layout, 0);
+
+   /* Adding src_bo (AGX_BO_SHARED) makes agx_batch_submit() import AVD's
+    * dma-buf implicit fence as an in_sync so the GPU waits asynchronously. */
+   agx_batch_add_bo(batch, iv->src_bo);
+   agx_batch_writes(batch, rsrc, 0);
+
+   if (iv->is_ax12) {
+      if (iv->uv) {
+         libagx_ax12_decode_uv(batch, agx_1d(tiles * 8), barrier, data,
+                               meta, rsrc->bo->va->addr, data_words, meta_words,
+                               stride_B, iv->cols, iv->rows, iv->meta_cols,
+                               iv->meta_rows, iv->out_w, iv->out_h);
+      } else {
+         libagx_ax12_decode_y(batch, agx_1d(tiles * 32), barrier, data,
+                              meta, rsrc->bo->va->addr, data_words, meta_words,
+                              stride_B, iv->cols, iv->rows, iv->meta_cols,
+                              iv->meta_rows, iv->out_w, iv->out_h);
+      }
+   } else {
+      if (iv->uv) {
+         libagx_ax03_decode_uv(batch, agx_1d(tiles * 8), barrier, data,
+                               meta, rsrc->bo->va->addr, data_words, meta_words,
+                               stride_B, iv->cols, iv->rows, iv->meta_cols,
+                               iv->meta_rows, iv->out_w, iv->out_h);
+      } else {
+         libagx_ax03_decode_y(batch, agx_1d(tiles * 32), barrier, data,
+                              meta, rsrc->bo->va->addr, data_words, meta_words,
+                              stride_B, iv->cols, iv->rows, iv->meta_cols,
+                              iv->meta_rows, iv->out_w, iv->out_h);
+      }
+   }
+
+   p_atomic_set(&iv->last_decode_seq, batch->seq);
+}
+
 static void
 agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
                     mesa_shader_stage stage)
@@ -8437,6 +8490,39 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       agx_gallium_texture_descriptor_size(descriptor_generation);
    if (!descriptor_size)
       agx_native_descriptor_unsupported(dev, "texture heap geometry");
+
+   struct agx_resource *to_decode[PIPE_MAX_SAMPLERS];
+   unsigned nr_decode = 0;
+
+   for (unsigned i = 0; i < MIN2(nr_textures, nr_active_textures); ++i) {
+      struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
+      if (!tex || !tex->rsrc->interchange.enabled)
+         continue;
+      if (p_atomic_read(&tex->rsrc->interchange.last_decode_seq) == batch->seq)
+         continue;
+      bool seen = false;
+      for (unsigned k = 0; k < nr_decode; ++k) {
+         if (to_decode[k] == tex->rsrc) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      if (nr_decode < ARRAY_SIZE(to_decode))
+         to_decode[nr_decode++] = tex->rsrc;
+      else
+         agx_decode_video_interchange(batch, tex->rsrc, AGX_BARRIER_ALL);
+   }
+
+   for (unsigned k = 0; k < nr_decode; ++k) {
+      const enum agx_barrier barrier =
+         nr_decode == 1
+            ? AGX_BARRIER_ALL
+            : (k + 1 < nr_decode ? AGX_BARRIER_OVERLAP
+                                 : (AGX_BARRIER_ALL | AGX_BARRIER_OVERLAP));
+      agx_decode_video_interchange(batch, to_decode[k], barrier);
+   }
 
    struct agx_ptr T_tex = agx_pool_alloc_aligned(
       &batch->pool, descriptor_size * nr_tex_descriptors, 64);
@@ -12621,6 +12707,20 @@ agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
  * a tessellated draw feeds. Indirect patch draws are read back on the CPU,
  * so the indirect tessellation setup is never needed. */
 static bool
+agx_m5_precomp_video_decode(enum libagx_program program)
+{
+   switch (program) {
+   case LIBAGX_AX03_DECODE_Y:
+   case LIBAGX_AX03_DECODE_UV:
+   case LIBAGX_AX12_DECODE_Y:
+   case LIBAGX_AX12_DECODE_UV:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
    switch (program) {
@@ -12647,6 +12747,7 @@ agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
  * its own command (agx_batch_submit()), as on the API compute path. */
 static void
 agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
+                          enum agx_barrier barrier,
                           const struct agx_precompiled_shader *cs,
                           const void *args, size_t arg_size)
 {
@@ -12770,6 +12871,15 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                                 grid)) {
       agx_native_descriptor_reject_batch(batch, "compute dispatch allocation");
       return;
+   }
+
+   if (barrier & AGX_BARRIER_OVERLAP) {
+      struct agx_cdm_dispatch *dispatch = util_dynarray_element(
+         &batch->cdm_dispatch, struct agx_cdm_dispatch,
+         util_dynarray_num_elements(&batch->cdm_dispatch,
+                                    struct agx_cdm_dispatch) - 1);
+      dispatch->overlap = true;
+      dispatch->overlap_end = (barrier & AGX_BARRIER_ALL) != 0;
    }
 
    /* The spill frame and threadgroup memory, as hk_m5_compute_resources()
@@ -12971,13 +13081,15 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   /* M5 launches the tessellation and geometry kernels (as hk does) and
-    * refuses the batch for every other one, instead of dereferencing a
-    * missing program on the AGX2 path below. */
+   /* M5 launches AVD video decode kernels (independent of GPU tessellation)
+    * and the tessellation/geometry kernels (as hk does), refusing the batch
+    * for every other one instead of dereferencing a missing program on the
+    * AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
-      if (cs && agx_m5_gpu_tess(batch->ctx) &&
-          agx_m5_precomp_admitted(program, batch->ctx->in_tess))
-         agx_launch_precomp_g17_m5(batch, grid, cs, args, arg_size);
+      if (cs && (agx_m5_precomp_video_decode(program) ||
+                 (agx_m5_gpu_tess(batch->ctx) &&
+                  agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
+         agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
       else
          agx_native_descriptor_reject_batch(batch, "precompiled compute program");
       return;

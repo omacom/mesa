@@ -86,12 +86,6 @@ bool agx_ioto_state_tail_pack(
    enum agx_chip chip, const struct agx_ioto_state_tail *tail,
    struct agx_ioto_state_tail_output *output);
 
-/* Exact type-0 state tail from the live G17S minimal root-uniform/no-texture
- * compute path.  No shader-info counts are inferred into the zero payload
- * fields.  `tail` is unchanged on failure. */
-bool agx_ioto_g17s_minimal_compute_tail_build(
-   uint64_t shader_va, struct agx_ioto_state_tail *tail);
-
 /* Pack the minimal G17P LDSHDR used by compiler-generated graphics and
  * compute programs directly. This is equivalent to the semantic state with
  * only f0=shader_va, f1=fetch_span and required f23=1 populated. `output` is

@@ -287,16 +287,17 @@ check_pool_size_overflow_and_slab_bounds(void)
    struct agx_pool pool;
    agx_pool_init(&pool, &dev, "pool-overflow", 0, false);
 
-   /* Positive control 1: exact slab fill (offset + sz == POOL_SLAB_SIZE)
+   /* Positive control 1: exact initial slab fill (offset + sz == 32 KiB)
     * fits in the existing BO without forcing an extra slab. */
    struct agx_bo *bo1 = NULL;
    struct agx_ptr p1 = agx_pool_alloc_aligned_with_bo(&pool, 64, 16, &bo1);
    CHECK(bo1 != NULL && p1.gpu != 0 && !pool.failed);
+   CHECK(bo1->size == AGX_POOL_INITIAL_SLAB_SIZE);
    const unsigned allocs_after_first = pool_mock.alloc_calls;
 
    struct agx_bo *bo_exact = NULL;
    struct agx_ptr p_exact = agx_pool_alloc_aligned_with_bo(
-      &pool, (256u * 1024u) - 64u, 16, &bo_exact);
+      &pool, AGX_POOL_INITIAL_SLAB_SIZE - 64u, 16, &bo_exact);
    CHECK(bo_exact == bo1 && p_exact.gpu == p1.gpu + 64u && !pool.failed);
    CHECK(pool_mock.alloc_calls == allocs_after_first);
 
@@ -402,6 +403,86 @@ check_pool_null_va_and_cleanup(void)
    pool_mock_device_finish(&dev);
 }
 
+static void
+check_pool_progressive_slabs(void)
+{
+   struct agx_device dev;
+   pool_mock_device_init(&dev);
+
+   /* 1. Lazy pool grows slabs progressively: 32 -> 64 -> 128 -> 256 -> 256 KiB. */
+   struct agx_pool pool;
+   agx_pool_init(&pool, &dev, "pool-progressive", 0, false);
+   CHECK(pool.transient_bo == NULL && pool.next_slab_size == 32u * 1024u);
+
+   const size_t expected_slabs[] = {
+      32u * 1024u,
+      64u * 1024u,
+      128u * 1024u,
+      256u * 1024u,
+      256u * 1024u,
+   };
+   struct agx_bo *prev_bo = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(expected_slabs); ++i) {
+      struct agx_bo *bo = NULL;
+      struct agx_ptr p = agx_pool_alloc_aligned_with_bo(&pool, 64, 16, &bo);
+      CHECK(bo != NULL && bo != prev_bo && p.gpu != 0 && !pool.failed);
+      CHECK(bo->size == expected_slabs[i]);
+
+      /* Fill the rest of this slab so the next iteration forces a new slab. */
+      struct agx_bo *bo_rest = NULL;
+      struct agx_ptr p_rest = agx_pool_alloc_aligned_with_bo(
+         &pool, expected_slabs[i] - 64u, 16, &bo_rest);
+      CHECK(bo_rest == bo && p_rest.gpu == p.gpu + 64u && !pool.failed);
+      prev_bo = bo;
+   }
+   agx_pool_cleanup(&pool);
+   CHECK(pool.next_slab_size == AGX_POOL_INITIAL_SLAB_SIZE);
+   agx_bo_cache_evict_all(&dev);
+
+   /* 2. prealloc=true starts with 32 KiB (not 256 KiB) and doubles to 64 KiB
+    * when spilled, saving 224 KiB on small pools like agx_bg_eot. */
+   struct agx_pool pre;
+   agx_pool_init(&pre, &dev, "pool-prealloc", 0, true);
+   CHECK(pre.transient_bo != NULL && pre.transient_bo->size == 32u * 1024u);
+   CHECK(pre.next_slab_size == 64u * 1024u);
+   const unsigned allocs_after_pre = pool_mock.alloc_calls;
+
+   struct agx_bo *bo_small = NULL;
+   struct agx_ptr p_small =
+      agx_pool_alloc_aligned_with_bo(&pre, 16u * 1024u, 128, &bo_small);
+   CHECK(bo_small == pre.transient_bo && p_small.gpu != 0 && !pre.failed);
+   CHECK(pool_mock.alloc_calls == allocs_after_pre);
+
+   struct agx_bo *bo_spill = NULL;
+   struct agx_ptr p_spill =
+      agx_pool_alloc_aligned_with_bo(&pre, 24u * 1024u, 128, &bo_spill);
+   CHECK(bo_spill != NULL && bo_spill != bo_small && p_spill.gpu != 0 &&
+         !pre.failed);
+   CHECK(bo_spill->size == 64u * 1024u);
+   agx_pool_cleanup(&pre);
+   agx_bo_cache_evict_all(&dev);
+
+   /* 3. A single allocation larger than the current progressive slab size
+    * succeeds with an exact page-aligned BO while still advancing progression. */
+   struct agx_pool big;
+   agx_pool_init(&big, &dev, "pool-big-first", 0, false);
+   struct agx_bo *bo_big = NULL;
+   struct agx_ptr p_big =
+      agx_pool_alloc_aligned_with_bo(&big, 96u * 1024u, 64, &bo_big);
+   CHECK(bo_big != NULL && p_big.gpu != 0 && !big.failed);
+   CHECK(bo_big->size == 96u * 1024u);
+   CHECK(big.next_slab_size == 64u * 1024u);
+
+   struct agx_bo *bo_next = NULL;
+   struct agx_ptr p_next =
+      agx_pool_alloc_aligned_with_bo(&big, 64, 64, &bo_next);
+   CHECK(bo_next != NULL && bo_next != bo_big && p_next.gpu != 0 && !big.failed);
+   CHECK(bo_next->size == 64u * 1024u);
+   agx_pool_cleanup(&big);
+
+   pool_mock_device_finish(&dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -414,6 +495,8 @@ main(int argc, char **argv)
          check_pool_size_overflow_and_slab_bounds();
       } else if (!strcmp(argv[1], "--check-pool-null-va-and-cleanup")) {
          check_pool_null_va_and_cleanup();
+      } else if (!strcmp(argv[1], "--check-pool-progressive-slabs")) {
+         check_pool_progressive_slabs();
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -513,6 +596,7 @@ main(int argc, char **argv)
    check_pool_align_zero_and_large();
    check_pool_size_overflow_and_slab_bounds();
    check_pool_null_va_and_cleanup();
+   check_pool_progressive_slabs();
 
    if (failures) {
       fprintf(stderr, "agx_dev_native_compute_preamble: %u of %u checks failed\n",

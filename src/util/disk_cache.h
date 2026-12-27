@@ -165,6 +165,11 @@ struct disk_cache *
 disk_cache_create(const char *gpu_name, const char *timestamp,
                   uint64_t driver_flags);
 
+/* Runtime and build-time cache limits take precedence over default_size. */
+struct disk_cache *
+disk_cache_create_with_default_size(const char *gpu_name, const char *driver_id,
+                                    uint64_t driver_flags, uint64_t default_size);
+
 struct disk_cache *
 disk_cache_create_custom(const char *gpu_name, const char *driver_id,
                          uint64_t driver_flags, const char *cache_dir_name,
@@ -275,6 +280,13 @@ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
 static inline struct disk_cache *
 disk_cache_create(const char *gpu_name, const char *timestamp,
                   uint64_t driver_flags)
+{
+   return NULL;
+}
+
+static inline struct disk_cache *
+disk_cache_create_with_default_size(const char *gpu_name, const char *driver_id,
+                                    uint64_t driver_flags, uint64_t default_size)
 {
    return NULL;
 }

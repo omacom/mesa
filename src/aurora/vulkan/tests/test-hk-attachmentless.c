@@ -92,6 +92,54 @@ test_vkd3d_multisample_bounded_layer_zero(void)
 }
 
 static void
+test_vkd3d_m5_layered_native_imageblock_bounded_layer_zero(void)
+{
+   /* M5's layered native-imageblock layout reserves one empty 8-byte sample
+    * without colour attachments; it must still collapse from its draws. */
+   struct hk_cs cs = make_attachmentless_cs(16384, 16384, 2048);
+   cs.tib.nr_samples = 1;
+   cs.tib.native_imageblock = true;
+   cs.tib.layered = true;
+   cs.tib.sample_size_B = 8;
+   cs.stats.cmds = 2;
+   cs.layer_zero_draws = 2;
+   cs.attachmentless_bounded_draws = 2;
+   cs.attachmentless_max_x = 1280;
+   cs.attachmentless_max_y = 720;
+   CHECK(hk_attachmentless_render(&cs),
+         "M5 1x layered native-imageblock pass without attachments");
+
+   uint32_t w = 0, h = 0, layers = 0;
+   hk_attachmentless_vdm_bounds(&cs, &w, &h, &layers);
+   CHECK(w == 1280 && h == 720 && layers == 1,
+         "M5 layered attachmentless bounds to 1280x720x1, got %ux%ux%u",
+         w, h, layers);
+
+   cs.tib.logical_format[0] = PIPE_FORMAT_R32_FLOAT;
+   CHECK(!hk_attachmentless_render(&cs),
+         "M5 layered native-imageblock colour attachment");
+
+   cs.tib.logical_format[0] = PIPE_FORMAT_NONE;
+   cs.tib.sample_size_B = 16;
+   CHECK(!hk_attachmentless_render(&cs),
+         "M5 layered native-imageblock layout with 16-byte storage");
+
+   cs.tib.sample_size_B = 8;
+   cs.tib.layered = false;
+   CHECK(!hk_attachmentless_render(&cs),
+         "M5 unlayered native-imageblock layout with storage");
+
+   cs.tib.native_imageblock = false;
+   cs.tib.layered = true;
+   CHECK(!hk_attachmentless_render(&cs),
+         "non-native-imageblock layered 1x layout with storage");
+
+   cs.tib.layered = false;
+   CHECK(!hk_attachmentless_render(&cs),
+         "non-native-imageblock unlayered 1x layout with storage");
+}
+
+static void
 test_rasterizer_discard_clamps_to_1x1(void)
 {
    struct hk_cs cs = make_attachmentless_cs(16384, 16384, 2048);
@@ -190,6 +238,7 @@ main(void)
    test_empty_attachmentless();
    test_vkd3d_bounded_layer_zero();
    test_vkd3d_multisample_bounded_layer_zero();
+   test_vkd3d_m5_layered_native_imageblock_bounded_layer_zero();
    test_rasterizer_discard_clamps_to_1x1();
    test_multiview_keeps_layers_but_bounds_xy();
    test_untracked_emitter_disqualifies_both();

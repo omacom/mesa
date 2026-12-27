@@ -216,14 +216,16 @@ bda_nuw_span_ok(nir_scalar first_off, nir_scalar last_off, uint64_t span)
 }
 
 static bool
-bda_run_cannot_wrap(nir_shader *shader, struct hash_table *ranges,
+bda_run_cannot_wrap(nir_shader *shader, struct hash_table **ranges,
                     nir_intrinsic_instr *first_intr, nir_scalar first_off,
                     nir_scalar last_off, uint64_t span)
 {
-   if (agx_lin_u32_offset_cannot_wrap(shader, ranges, first_off, span))
-      return true;
    if ((nir_intrinsic_access(first_intr) & ACCESS_IN_BOUNDS) &&
        bda_nuw_span_ok(first_off, last_off, span))
+      return true;
+   if (!*ranges)
+      *ranges = _mesa_pointer_hash_table_create(NULL);
+   if (agx_lin_u32_offset_cannot_wrap(shader, *ranges, first_off, span))
       return true;
    return false;
 }
@@ -360,7 +362,7 @@ u8_load_has_free_unpack(nir_intrinsic_instr *load)
 }
 
 static bool
-merge_block(nir_shader *shader, struct hash_table *ranges, nir_block *block,
+merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
             struct util_dynarray *reads, bool checked_offsets)
 {
    const bool in_loop = block_in_any_loop(block);
@@ -624,7 +626,7 @@ stores_can_merge(nir_instr *first, nir_instr *last,
 }
 
 static bool
-merge_block_stores(nir_shader *shader, struct hash_table *ranges,
+merge_block_stores(nir_shader *shader, struct hash_table **ranges,
                    nir_block *block, struct util_dynarray *stores,
                    bool checked_offsets)
 {
@@ -760,30 +762,99 @@ merge_block_stores(nir_shader *shader, struct hash_table *ranges,
    return progress;
 }
 
+static void
+impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
+                           bool *has_reads_out, bool *has_stores_out)
+{
+   bool has_reads = false;
+   bool has_stores = false;
+
+   nir_foreach_block(block, impl) {
+      unsigned block_reads = 0;
+      unsigned block_stores = 0;
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (!has_reads &&
+             (in->intrinsic == nir_intrinsic_load_global ||
+              in->intrinsic == nir_intrinsic_load_global_constant) &&
+             in->num_components == 1 &&
+             (in->def.bit_size == 8 || in->def.bit_size == 16 ||
+              in->def.bit_size == 32) &&
+             !(nir_intrinsic_access(in) &
+               (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) &&
+             (!checked_offsets ||
+              (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&
+             nir_intrinsic_align(in) >= in->def.bit_size / 8) {
+            if (++block_reads >= 2)
+               has_reads = true;
+         } else if (!has_stores &&
+                    in->intrinsic == nir_intrinsic_store_global &&
+                    nir_src_num_components(in->src[0]) == 1 &&
+                    nir_intrinsic_write_mask(in) == 1) {
+            unsigned elem_bits = nir_src_bit_size(in->src[0]);
+            if ((elem_bits == 8 || elem_bits == 16 || elem_bits == 32) &&
+                !(nir_intrinsic_access(in) &
+                  (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) &&
+                (!checked_offsets ||
+                 (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&
+                nir_intrinsic_align(in) >= elem_bits / 8) {
+               if (++block_stores >= 2)
+                  has_stores = true;
+            }
+         }
+         if (has_reads && has_stores)
+            break;
+      }
+      if (has_reads && has_stores)
+         break;
+   }
+
+   *has_reads_out = has_reads;
+   *has_stores_out = has_stores;
+}
+
 bool
 agx_nir_merge_global_words_ex(nir_shader *shader, bool checked_offsets)
 {
    bool any = false;
-   struct util_dynarray reads;
-   struct util_dynarray stores;
-   util_dynarray_init(&reads, NULL);
-   util_dynarray_init(&stores, NULL);
+   struct util_dynarray reads = UTIL_DYNARRAY_INIT;
+   struct util_dynarray stores = UTIL_DYNARRAY_INIT;
 
    nir_foreach_function_impl(impl, shader) {
+      bool has_reads = false;
+      bool has_stores = false;
+      impl_find_merge_candidates(impl, checked_offsets, &has_reads,
+                                 &has_stores);
+      if (!has_reads && !has_stores) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_index_ssa_defs(impl);
       nir_index_instrs(impl);
-      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+      struct hash_table *ranges = NULL;
       bool progress = false;
-      nir_foreach_block(block, impl)
-         progress |= merge_block(shader, ranges, block, &reads, checked_offsets);
-      if (progress) {
-         nir_index_ssa_defs(impl);
-         _mesa_hash_table_clear(ranges, NULL);
+      if (has_reads) {
+         nir_foreach_block(block, impl)
+            progress |=
+               merge_block(shader, &ranges, block, &reads, checked_offsets);
       }
-      nir_foreach_block(block, impl)
-         progress |=
-            merge_block_stores(shader, ranges, block, &stores, checked_offsets);
-      _mesa_hash_table_destroy(ranges, NULL);
+      if (has_stores) {
+         if (progress) {
+            nir_index_ssa_defs(impl);
+            if (ranges)
+               _mesa_hash_table_clear(ranges, NULL);
+         }
+         nir_foreach_block(block, impl)
+            progress |=
+               merge_block_stores(shader, &ranges, block, &stores,
+                                  checked_offsets);
+      }
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 

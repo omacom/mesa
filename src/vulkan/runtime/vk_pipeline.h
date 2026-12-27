@@ -76,7 +76,8 @@ struct vk_pipeline_robustness_state {
    VkPipelineRobustnessImageBehaviorEXT images;
    bool null_uniform_buffer_descriptor;
    bool null_storage_buffer_descriptor;
-   bool _pad[2];
+   bool shader_64bit_indexing;
+   bool _pad[1];
 };
 PRAGMA_DIAGNOSTIC_POP
 

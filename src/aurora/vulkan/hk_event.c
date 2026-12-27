@@ -341,6 +341,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
    if (unlikely(pDependencyInfo->pNext)) {
@@ -355,6 +356,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
@@ -381,6 +383,8 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
       cs = cmd->current_cs.cs;
    }
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       if (!hk_cmd_alias_scope(cmd)) {
          hk_cdm_note_alias_site(cmd, cs);
       } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
@@ -412,8 +416,10 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
@@ -463,7 +469,9 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
+   hk_sync_fold_att_barrier(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    if (cmd->current_cs.gfx)
       hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
@@ -572,6 +580,10 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          cmd, &pDependencyInfos[i],
          hk_event_wait_polls(dev) ? 0 : src_kinds, &init_dst);
 
+      if (cmd->current_cs.cs) {
+         cmd->current_cs.cs->app_dispatch_end = NULL;
+         cmd->current_cs.cs->overlap_precomp_end = NULL;
+      }
       /* AGX2 has no polling wait; this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the
        * trailing edge of the open compute stream when it closes). */

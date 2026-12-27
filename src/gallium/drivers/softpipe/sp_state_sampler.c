@@ -117,10 +117,19 @@ softpipe_set_sampler_views(struct pipe_context *pipe,
       struct sp_sampler_view *sp_sviewdst =
          &softpipe->tgsi.sampler[shader]->sp_sview[start + i];
       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+      struct softpipe_tex_tile_cache **cache = &softpipe->tex_cache[shader][start + i];
+      struct pipe_sampler_view *view = views[i];
 
-      pipe_sampler_view_reference(pview, views[i]);
-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
-                                         views[i]);
+      if (view && !*cache) {
+         *cache = sp_create_tex_tile_cache(pipe);
+         if (!*cache)
+            view = NULL; /* out of memory: leave the slot unbound */
+      }
+
+      pipe_sampler_view_reference(pview, view);
+      if (*cache)
+         sp_tex_tile_cache_set_sampler_view(*cache, view);
+
       /*
        * We don't really have variants, however some bits are different per shader,
        * so just copy?
@@ -130,7 +139,7 @@ softpipe_set_sampler_views(struct pipe_context *pipe,
          memcpy(sp_sviewdst, sp_sviewsrc, sizeof(*sp_sviewsrc));
          sp_sviewdst->compute_lambda = softpipe_get_lambda_func(&sp_sviewdst->base, shader);
          sp_sviewdst->compute_lambda_from_grad = softpipe_get_lambda_from_grad_func(&sp_sviewdst->base, shader);
-         sp_sviewdst->cache = softpipe->tex_cache[shader][start + i];
+         sp_sviewdst->cache = *cache;
       }
       else {
          memset(sp_sviewdst, 0,  sizeof(*sp_sviewsrc));
@@ -139,8 +148,9 @@ softpipe_set_sampler_views(struct pipe_context *pipe,
    for (; i < num + unbind_num_trailing_slots; i++) {
       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
       pipe_sampler_view_reference(pview, NULL);
-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
-                                         NULL);
+      if (softpipe->tex_cache[shader][start + i])
+         sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+                                            NULL);
    }
 
 

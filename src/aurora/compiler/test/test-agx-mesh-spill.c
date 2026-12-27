@@ -129,10 +129,141 @@ lower(bool m5, unsigned shared_B, unsigned vec4s, unsigned vertices,
    return ok;
 }
 
+/* The 128-vertex grid with thirteen vec4s and four clip distances needs
+ * 64 UVS words with fragment copies, 60 with only the fixed planes. Check
+ * both the values written and the source of every fixed UVST batch. */
+static void
+agx3c_fixed_clip(unsigned vec4s, unsigned clips, unsigned live, unsigned culls,
+                 unsigned shared_B, bool fits)
+{
+   nir_shader *s = mesh_shader(shared_B, vec4s, 128, 128);
+   s->info.workgroup_size[0] = 128;
+   s->info.clip_distance_array_size = clips;
+   s->info.cull_distance_array_size = culls;
+   nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+   unsigned user[2] = {0};
+   for (unsigned c = 0; c < clips + culls; ++c) {
+      unsigned slot = VARYING_SLOT_CLIP_DIST0 + c / 4;
+      s->info.outputs_written |= BITFIELD64_BIT(slot);
+      bool read = live & BITFIELD_BIT(c);
+      if (read || c >= clips)
+         user[c / 4] = c % 4 + 1;
+      nir_store_per_vertex_output(&b, nir_imm_float(&b, c - 0.5f),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 0), .write_mask = 1,
+         .component = c % 4, .src_type = nir_type_float32,
+         .io_semantics = {.location = slot, .num_slots = 1,
+                          .no_varying = !read});
+   }
+
+   struct agx_m5_mesh_varyings v;
+   assert(agx_m5_mesh_gather_varyings(s, &v));
+   unsigned first = 4 + 4 * vec4s + user[0] + user[1];
+   assert(v.components[VARYING_SLOT_CLIP_DIST0] == user[0]);
+   assert(v.components[VARYING_SLOT_CLIP_DIST1] == user[1]);
+   assert(v.clip_distance_first == first && v.size == first + clips);
+   v.spill_root_B = shared_B ? ROOT_B : 0;
+   assert(agx_nir_lower_m5_mesh(s, &v) == fits);
+   if (!fits) {
+      ralloc_free(s);
+      return;
+   }
+
+   const unsigned position = 128 * 3 + 16, stride = 128 * 4;
+   unsigned bytes = ALIGN_POT(position + v.size * stride, 64);
+   assert(s->info.shared_size == bytes && v.spill_B == (shared_B ? bytes : 0));
+   nir_opt_constant_folding(s);
+   unsigned written = 0, copies = 0, batches[4] = {0};
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(in, block) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+         if (!shared_B && i->intrinsic == nir_intrinsic_store_shared &&
+             i->src[0].ssa->bit_size == 32 && nir_src_is_const(i->src[1]) &&
+             nir_src_is_const(i->src[0])) {
+            unsigned address = nir_src_as_uint(i->src[1]);
+            if (address < position)
+               continue;
+            unsigned plane = (address - position) / stride;
+            assert(address == position + plane * stride);
+            if (plane < first) {
+               /* A dead user write must never alias position. */
+               assert(plane >= 4 && plane < 4 + user[0] + user[1]);
+               unsigned c = plane < 4 + user[0] ? plane - 4 : plane - user[0];
+               assert(!(copies & BITFIELD_BIT(c)));
+               assert(nir_src_as_float(i->src[0]) == c - 0.5f);
+               copies |= BITFIELD_BIT(c);
+               continue;
+            }
+            unsigned c = plane - first;
+            assert(c < clips && !(written & BITFIELD_BIT(c)));
+            assert(nir_src_as_float(i->src[0]) == c - 0.5f);
+            written |= BITFIELD_BIT(c);
+         }
+         if (i->intrinsic != nir_intrinsic_store_mesh_uvb_agx ||
+             nir_intrinsic_flags(i) || !nir_src_is_const(i->src[0]))
+            continue;
+         unsigned target = nir_src_comp_as_uint(i->src[0], 0);
+         unsigned vertex = target >> 16, plane = target & 0xffff;
+         if (plane < first)
+            continue;
+         unsigned c = plane - first;
+         assert(vertex < 128 && vertex % 32 == 0 && c < clips);
+         assert(!(batches[vertex / 32] & BITFIELD_BIT(c)));
+         batches[vertex / 32] |= BITFIELD_BIT(c);
+         assert(nir_src_comp_as_uint(i->src[0], 1) ==
+                position + plane * stride + 4 * vertex);
+      }
+   }
+   if (!shared_B) {
+      assert(written == BITFIELD_MASK(clips));
+      assert(copies == (live | (BITFIELD_MASK(culls) << clips)));
+   }
+   for (unsigned j = 0; j < 4; ++j)
+      assert(batches[j] == BITFIELD_MASK(clips));
+   ralloc_free(s);
+}
+
+/* A single vector store can straddle the clip/cull boundary. Only the
+ * all-clip variant may drop its entire user slot. */
+static void
+agx3c_clip_vector(unsigned clips)
+{
+   nir_shader *s = mesh_shader(0, 13, 128, 128);
+   s->info.clip_distance_array_size = clips;
+   s->info.cull_distance_array_size = 4 - clips;
+   s->info.outputs_written |= VARYING_BIT_CLIP_DIST0;
+   nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+   nir_store_per_vertex_output(&b, nir_imm_vec4(&b, 1, 2, 3, 4),
+      nir_imm_int(&b, 0), nir_imm_int(&b, 0), .write_mask = 15,
+      .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_CLIP_DIST0, .num_slots = 1,
+                       .no_varying = 1});
+
+   struct agx_m5_mesh_varyings v;
+   assert(agx_m5_mesh_gather_varyings(s, &v));
+   assert(v.components[VARYING_SLOT_CLIP_DIST0] == (clips == 4 ? 0 : 4));
+   assert(v.clip_distance_count == clips);
+   ralloc_free(s);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   agx3c_fixed_clip(13, 4, 0, 0, 0, true);
+   agx3c_fixed_clip(13, 4, 0, 0, 4096, true);
+   agx3c_fixed_clip(13, 4, 1, 0, 0, true);
+   agx3c_fixed_clip(13, 4, 15, 0, 0, false);
+   agx3c_fixed_clip(12, 6, 0, 0, 0, true);
+   agx3c_fixed_clip(12, 6, 32, 0, 0, true);
+   agx3c_fixed_clip(12, 8, 0, 0, 0, true);
+   agx3c_fixed_clip(12, 4, 15, 0, 0, true);
+   agx3c_fixed_clip(12, 3, 0, 1, 0, true);
+   agx3c_fixed_clip(14, 4, 0, 0, 0, false);
+   agx3c_clip_vector(4);
+   agx3c_clip_vector(3);
+
    for (unsigned m5 = 0; m5 < 2; ++m5) {
       const char *name = m5 ? "M5" : "G17P";
       unsigned spill_B, tg_B;

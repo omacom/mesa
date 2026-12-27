@@ -11,6 +11,17 @@ hk_retained_set_hash(const struct agx_bo *bo)
    return (uint32_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
 }
 
+/* Find bo or the first empty slot. The set is at most half full. */
+static inline uint32_t
+hk_retained_set_slot(const struct hk_cmd_buffer *cmd, const struct agx_bo *bo)
+{
+   const uint32_t mask = cmd->retained_set_capacity - 1;
+   uint32_t slot = hk_retained_set_hash(bo) & mask;
+   while (cmd->retained_set[slot] && cmd->retained_set[slot] != bo)
+      slot = (slot + 1) & mask;
+   return slot;
+}
+
 static bool
 hk_retained_set_grow(struct hk_cmd_buffer *cmd)
 {
@@ -101,21 +112,24 @@ hk_cmd_buffer_retain_bo(struct hk_cmd_buffer *cmd, struct agx_bo *bo)
    if (cmd->recent_retained_bos[cache_index] == bo)
       return;
 
-   /* Keep the load factor at or below one half. */
-   if ((cmd->retained_set_count + 1) * 2 > cmd->retained_set_capacity &&
-       !hk_retained_set_grow(cmd)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   /* A recent-cache miss may still be a duplicate. At half capacity,
+    * growing before the lookup would rehash the whole set and could even
+    * fail a recording that needs no new reference.
+    */
+   uint32_t slot = hk_retained_set_slot(cmd, bo);
+   if (cmd->retained_set[slot]) {
+      cmd->recent_retained_bos[cache_index] = bo;
       return;
    }
 
-   const uint32_t mask = cmd->retained_set_capacity - 1;
-   uint32_t slot = hk_retained_set_hash(bo) & mask;
-   while (cmd->retained_set[slot]) {
-      if (cmd->retained_set[slot] == bo) {
-         cmd->recent_retained_bos[cache_index] = bo;
+   if (cmd->retained_set_count >= cmd->retained_set_capacity / 2) {
+      if (!hk_retained_set_grow(cmd)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
-      slot = (slot + 1) & mask;
+
+      /* Rehashing changed the mask and the probe chain. */
+      slot = hk_retained_set_slot(cmd, bo);
    }
 
    agx_bo_reference(bo);

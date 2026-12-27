@@ -815,15 +815,14 @@ dump_value(const nir_algebraic_table *table, const nir_search_value *val)
 }
 
 static void
-add_uses_to_worklist(nir_instr *instr,
+add_uses_to_worklist(nir_def *def, struct list_head *first,
                      nir_instr_worklist *worklist,
                      struct util_dynarray *states,
                      const struct per_op_table *pass_op_table)
 {
-   nir_def *def = nir_instr_def(instr);
-
-   nir_foreach_use_safe(use_src, def) {
-      if (nir_algebraic_automaton(nir_src_use_instr(use_src), states, pass_op_table))
+   list_for_each_entry_from(nir_src, use_src, first, &def->uses, use_link) {
+      if (!nir_src_is_if(use_src) &&
+          nir_algebraic_automaton(nir_src_use_instr(use_src), states, pass_op_table))
          nir_instr_worklist_push_tail(worklist, nir_src_use_instr(use_src));
    }
 }
@@ -836,7 +835,7 @@ state_has_transforms(const nir_algebraic_table *table, uint16_t xform_idx)
 }
 
 static void
-nir_algebraic_update_automaton(nir_instr *new_instr,
+nir_algebraic_update_automaton(nir_def *replacement, struct list_head *first,
                                nir_instr_worklist *algebraic_worklist,
                                struct util_dynarray *states,
                                const nir_algebraic_table *table)
@@ -849,7 +848,8 @@ nir_algebraic_update_automaton(nir_instr *new_instr,
    /* Walk through the tree of uses of our new instruction's SSA value,
     * recursively updating the automaton state until it stabilizes.
     */
-   add_uses_to_worklist(new_instr, &automaton_worklist, states, pass_op_table);
+   add_uses_to_worklist(replacement, first, &automaton_worklist, states,
+                        pass_op_table);
 
    nir_instr *instr;
    while ((instr = nir_instr_worklist_pop_head(&automaton_worklist))) {
@@ -859,7 +859,9 @@ nir_algebraic_update_automaton(nir_instr *new_instr,
          if (state_has_transforms(table, xform_idx))
             nir_instr_worklist_push_tail(algebraic_worklist, instr);
       }
-      add_uses_to_worklist(instr, &automaton_worklist, states, pass_op_table);
+      nir_def *def = nir_instr_def(instr);
+      add_uses_to_worklist(def, def->uses.next, &automaton_worklist, states,
+                           pass_op_table);
    }
 
    nir_instr_worklist_fini(&automaton_worklist);
@@ -1047,9 +1049,16 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
                                      instr->def.bit_size,
                                      state, &instr->instr);
 
+   nir_invalidate_fp_analysis_uses(state->state->range_ht, &instr->def);
+
    /* Note that NIR builder will elide the MOV if it's a no-op, which may
     * allow more work to be done in a single pass through algebraic.
+    *
+    * nir_src_rewrite appends to the replacement's use list. When folding
+    * many expressions to the same SSA value, rescanning all its old users
+    * on every rewrite is quadratic. Only the appended users changed inputs.
     */
+   struct list_head *old_tail = val.src.ssa->uses.prev;
    nir_def *mov = nir_def_rewrite_uses_with_alu_src(build, &instr->def, val);
 
    if (mov) {
@@ -1058,8 +1067,8 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
    }
 
    /* Recurse through the uses updating the automaton's state. */
-   nir_algebraic_update_automaton(nir_def_instr(val.src.ssa), algebraic_worklist,
-                                  states, table);
+   nir_algebraic_update_automaton(val.src.ssa, old_tail->next,
+                                  algebraic_worklist, states, table);
 
    /* Nothing uses the instr any more, so drop it out of the program.  Note
     * that the instr may be in the worklist still, so we can't free it
@@ -1070,7 +1079,6 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
    nir_instr_remove(&instr->instr);
    exec_list_push_tail(dead_instrs, &instr->instr.node);
 
-   nir_invalidate_fp_analysis_state(state->state->range_ht);
    nir_num_lsb_cache_clear(state->state->numlsb);
 }
 

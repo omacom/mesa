@@ -128,6 +128,32 @@ TEST_F(CProgCertificate, RuntimeCertificateVersionAndMetadata) {
    info.preamble_scratch_size=36;info.agx3_preamble_inputs.halves[0]=0;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
 }
 
+TEST_F(CProgCertificate, RuntimeComputeCertificate) {
+   info.stage=MESA_SHADER_COMPUTE;info.preamble_scratch_size=36;
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_CS_STATIC_SPILL_VERSION;
+   EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
+   /* Never another stage's tag. */
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_STATIC_SPILL_VERSION;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_FS_STATIC_SPILL_VERSION;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_CS_STATIC_SPILL_VERSION;
+   info.preamble_scratch_size=AGX3_CPROG_CS_STATIC_SPILL_MAX_B;EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
+   info.preamble_scratch_size=AGX3_CPROG_CS_STATIC_SPILL_MAX_B+4;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+}
+
+TEST_F(CProgCertificate, RuntimeMeshCertificate) {
+   info.stage=MESA_SHADER_MESH;info.preamble_scratch_size=36;
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_MESH_STATIC_SPILL_VERSION;
+   EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
+   /* Never another stage's tag. */
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_STATIC_SPILL_VERSION;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_FS_STATIC_SPILL_VERSION;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_CS_STATIC_SPILL_VERSION;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.agx3_preamble_static_spill_version=AGX3_CPROG_MESH_STATIC_SPILL_VERSION;
+   info.preamble_scratch_size=32;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.preamble_scratch_size=AGX3_CPROG_MESH_STATIC_SPILL_MAX_B;EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
+   info.preamble_scratch_size=AGX3_CPROG_MESH_STATIC_SPILL_MAX_B+4;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+}
+
 TEST_F(CProgCertificate, PackBoundaryDependencyChain) {
    import();ASSERT_TRUE(agx3_cprog_spill_provenance(b->shader));
    spill(4096,4092);

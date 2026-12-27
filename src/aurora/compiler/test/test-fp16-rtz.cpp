@@ -3,6 +3,9 @@
 #include <gtest/gtest.h>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/half_float.h"
+
+#include <cmath>
 
 extern "C" {
 #include "agx_compile.h"
@@ -126,6 +129,150 @@ TEST(Fp16Rtz, ExactAddMulFmaEdgeCases)
    /* Fused FMA: (0x0001 * 0x8001) + 1.0h -> negative tiny product pulls 1.0h
     * down to 0x3bff; single-rounded. */
    EXPECT_EQ(eval_ffma_rtz(0x0001, 0x8001, 0x3c00), 0x3bffu);
+}
+
+static uint16_t
+eval_f2f16(float value, bool native)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_rtz_f2f16");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16;
+   nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_store_global(&b, nir_f2f16(&b, nir_imm_float(&b, value)), p,
+                    .align_mul = 2);
+   EXPECT_TRUE(agx_nir_lower_fp16_rtz_ex(b.shader, native));
+   nir_validate_shader(b.shader, "fp16_rtz_f2f16");
+   uint16_t out = fold_u16_result(b.shader);
+   ralloc_free(b.shader);
+   return out;
+}
+
+static void
+count_narrowings(nir_shader *s, unsigned *rtz, unsigned *rtne,
+                 unsigned *pack_half)
+{
+   *rtz = *rtne = *pack_half = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            *rtz += op == nir_op_f2f16_rtz;
+            *rtne += op == nir_op_f2f16_rtne;
+            *pack_half += op == nir_op_pack_half_2x16_split ||
+                          op == nir_op_pack_half_2x16_rtz_split;
+         }
+      }
+   }
+}
+
+/* On AGX3B and AGX3C the fp16 toward-zero mode narrows f32 with one
+ * f2f16_rtz, which the backend packs as a single f32add (field 15). */
+TEST(Fp16Rtz, NativeNarrowingIsOneF2f16Rtz)
+{
+   for (bool native : {false, true}) {
+      SCOPED_TRACE(native);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_rtz_native");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16;
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+      nir_store_global(&b, nir_f2f16(&b, x), nir_iadd_imm(&b, p, 4),
+                       .align_mul = 2);
+      EXPECT_TRUE(agx_nir_lower_fp16_rtz_ex(b.shader, native));
+      nir_validate_shader(b.shader, "fp16_rtz_native");
+      unsigned rtz, rtne, pack_half;
+      count_narrowings(b.shader, &rtz, &rtne, &pack_half);
+      EXPECT_EQ(rtz, native ? 1u : 0u);
+      EXPECT_EQ(rtne, native ? 0u : 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* The native narrowing and the software step-back give the same bits. */
+TEST(Fp16Rtz, NativeAndSoftwareNarrowingAgree)
+{
+   const float values[] = {
+      1.000732421875f, -1.000732421875f, 1.0f, 0.1f, -0.1f, 3.14159265f,
+      65504.0f, 65519.99f, 65520.0f, -65520.0f, 1e10f, -1e10f, INFINITY,
+      -INFINITY, 0.0f, -0.0f, ldexpf(1.0f, -14), ldexpf(1.5f, -15),
+      ldexpf(1.0f, -24), ldexpf(1.5f, -24), ldexpf(1.0f, -25),
+      ldexpf(-1.5f, -24), ldexpf(1.0f, -130),
+   };
+   for (float v : values) {
+      SCOPED_TRACE(v);
+      const uint16_t want = _mesa_float_to_float16_rtz(v);
+      EXPECT_EQ(eval_f2f16(v, true), want);
+      EXPECT_EQ(eval_f2f16(v, false), want);
+   }
+   const uint16_t nan_native = eval_f2f16(NAN, true);
+   const uint16_t nan_soft = eval_f2f16(NAN, false);
+   EXPECT_EQ(nan_native & 0x7c00u, 0x7c00u);
+   EXPECT_NE(nan_native & 0x3ffu, 0u);
+   EXPECT_EQ(nan_soft & 0x7c00u, 0x7c00u);
+   EXPECT_NE(nan_soft & 0x3ffu, 0u);
+}
+
+/* packHalf2x16 truncates; the late algebraic pass leaves f2f16_rtz for the
+ * backend and agx_nir_lower_f2f16_rtz() steps back where it cannot. */
+TEST(Fp16Rtz, PackHalfNarrowsTowardZeroOnEveryPath)
+{
+   for (bool lower : {false, true}) {
+      SCOPED_TRACE(lower);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_rtz_pack");
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+      nir_def *y = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, p, 4),
+                                   .align_mul = 4);
+      nir_store_global(&b, nir_pack_half_2x16_split(&b, x, y),
+                       nir_iadd_imm(&b, p, 8), .align_mul = 4);
+      nir_store_global(&b, nir_pack_half_2x16_rtz_split(&b, x, y),
+                       nir_iadd_imm(&b, p, 12), .align_mul = 4);
+      nir_store_global(
+         &b,
+         nir_pack_half_2x16_rtz_split(&b, nir_imm_float(&b, 1.000732421875f),
+                                      nir_imm_float(&b, -65520.0f)),
+         nir_iadd_imm(&b, p, 16), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_algebraic_late(b.shader));
+      if (lower) {
+         EXPECT_TRUE(agx_nir_lower_f2f16_rtz(b.shader));
+      }
+      nir_validate_shader(b.shader, "fp16_rtz_pack");
+      unsigned rtz, rtne, pack_half;
+      count_narrowings(b.shader, &rtz, &rtne, &pack_half);
+      EXPECT_EQ(pack_half, 0u);
+      /* Two narrowings per variable pack (the constant one may fold). */
+      if (lower) {
+         EXPECT_EQ(rtz, 0u);
+      } else {
+         EXPECT_GE(rtz, 4u);
+      }
+
+      nir_opt_constant_folding(b.shader);
+      bool found = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic ||
+                   nir_instr_as_intrinsic(instr)->intrinsic !=
+                      nir_intrinsic_store_global)
+                  continue;
+               nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+               if (!nir_src_is_const(st->src[0]))
+                  continue;
+               EXPECT_EQ(nir_src_as_uint(st->src[0]), 0xfbff3c00u);
+               found = true;
+            }
+         }
+      }
+      EXPECT_TRUE(found);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(Fp16Rtz, PreservesExplicitRtneOverrideAndLowersDefaultConvert)

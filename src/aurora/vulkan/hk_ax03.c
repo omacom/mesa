@@ -4,25 +4,29 @@
  */
 
 /*
- * Import of AVD AX03 frames (10-bit 4:2:0, DRM_FORMAT_MOD_APPLE_INTERCHANGE).
+ * Import of AVD Interchange frames (DRM_FORMAT_MOD_APPLE_INTERCHANGE): 10-bit
+ * 4:2:0 AX03 (P010/P030) and 8-bit 4:2:0 AX12 (NV12).
  *
- * The texture unit cannot sample AX03. An AX03 image is an import that the
- * driver decodes: its memory binding holds the compressed payload and
- * metadata of each plane, and the image planes the views and descriptors see
- * are linear R16 (luma) and R16G16 (CbCr) shadows the driver owns. The shadow
- * holds P010 samples (code << 6). A queue family acquire of the image from
+ * The texture unit cannot sample Interchange directly. An Interchange image is
+ * an import that the driver decodes: its memory binding holds the compressed
+ * payload and metadata of each plane, and the image planes the views and
+ * descriptors see are linear shadows the driver owns -- R16 (luma) and R16G16
+ * (CbCr, P010 code << 6) for 10-bit AX03, or R8 (luma) and R8G8 (CbCr) for
+ * 8-bit AX12. A queue family acquire of the image from
  * VK_QUEUE_FAMILY_FOREIGN_EXT or VK_QUEUE_FAMILY_EXTERNAL records the decode
  * (libagx/ax03.cl) as the barrier's layout transition. Nothing else decodes:
  * the exporter releases the frame, the importer acquires it.
  *
- * A sub-block whose metadata byte is zero has no payload and the decode
- * writes nothing for it: those shadow samples keep the previous decode of
- * this image, or zero in a fresh shadow (AGX_BO_ZERO_ON_REUSE).
+ * A sub-block whose metadata byte is zero has no payload; the decode
+ * explicitly writes zero for it so reused shadow BOs never retain stale
+ * samples from a previous frame.
  *
  * Plane geometry follows the exporter (libva interchange_layout()): for a
- * plane of w x h units, tile 32 (luma, 10 bits) or 16 (CbCr pairs, 20 bits),
+ * plane of w x h units, tile 32 (luma) or 16 (CbCr pairs),
  *    cols = ceil(w / tile), rows = ceil(h / tile)
- *    data = align128(cols * rows * slot), slot 1280 or 640 bytes
+ *    data = align128(cols * rows * slot)
+ *       AX03 (10-bit): slot 1280 (luma) or 640 (CbCr) bytes
+ *       AX12 (8-bit):  slot 1024 (luma) or 512 (CbCr) bytes
  *    meta = align128(pow2(cols) * pow2(rows) * meta), 32 or 8 bytes a tile
  * with the metadata right after the data, at the plane's DRM offset. The DRM
  * row pitch is nominal and not used.
@@ -64,19 +68,42 @@
 
 #define HK_AX03_MAX_DIM 16384
 
+static bool
+hk_ax03_format_is_8bit(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static uint32_t
+hk_ax03_slot_B(bool uv, bool is_8bit)
+{
+   return is_8bit ? (uv ? 512 : 1024) : (uv ? 640 : 1280);
+}
+
 bool
 hk_ax03_format(const struct agx_device *dev, VkFormat format)
 {
-   if (!dev->libagx_programs ||
-       !dev->libagx_programs[LIBAGX_AX03_DECODE_Y] ||
-       !dev->libagx_programs[LIBAGX_AX03_DECODE_UV])
+   if (!dev->libagx_programs)
       return false;
+
+   if (hk_ax03_format_is_8bit(format)) {
+      return dev->libagx_programs[LIBAGX_AX12_DECODE_Y] &&
+             dev->libagx_programs[LIBAGX_AX12_DECODE_UV];
+   }
 
    switch (format) {
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16G16_UNORM:
    case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
-      return true;
+      return dev->libagx_programs[LIBAGX_AX03_DECODE_Y] &&
+             dev->libagx_programs[LIBAGX_AX03_DECODE_UV];
    default:
       return false;
    }
@@ -110,12 +137,13 @@ hk_ax03_supported(const struct agx_device *dev, VkFormat format,
 
 static void
 hk_ax03_plane_geometry(struct hk_ax03_plane *g, uint32_t w, uint32_t h,
-                       bool uv)
+                       bool uv, bool is_8bit)
 {
    const unsigned tile = uv ? 16 : 32;
 
    g->enabled = true;
    g->uv = uv;
+   g->is_8bit = is_8bit;
    g->out_w = w;
    g->out_h = h;
    g->cols = DIV_ROUND_UP(w, tile);
@@ -123,7 +151,7 @@ hk_ax03_plane_geometry(struct hk_ax03_plane *g, uint32_t w, uint32_t h,
    g->meta_cols = util_next_power_of_two(g->cols);
    g->meta_rows = util_next_power_of_two(g->rows);
    g->data_size_B =
-      align64((uint64_t)g->cols * g->rows * (uv ? 640 : 1280), 128);
+      align64((uint64_t)g->cols * g->rows * hk_ax03_slot_B(uv, is_8bit), 128);
    g->meta_size_B =
       align64((uint64_t)g->meta_cols * g->meta_rows * (uv ? 8 : 32), 128);
    g->src_addr = 0;
@@ -174,12 +202,15 @@ hk_ax03_image_init(struct hk_device *dev, struct hk_image *image,
          return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
                           "AX03 plane %u is empty", p);
 
-      /* The CbCr plane: plane 1 of the 2-plane format, or an R16G16 image.
+      /* The CbCr plane: plane 1 of the 2-plane format, or an R16G16/R8G8 image.
        * Not by component count: X6R10 (plane 0 of the 2-plane format)
        * counts its padding as a component.
        */
-      const bool uv = ycbcr ? p == 1 : info->format == VK_FORMAT_R16G16_UNORM;
-      hk_ax03_plane_geometry(&plane->ax03, w, h, uv);
+      const bool is_8bit = hk_ax03_format_is_8bit(info->format);
+      const bool uv = ycbcr ? p == 1
+                            : (info->format == VK_FORMAT_R16G16_UNORM ||
+                               info->format == VK_FORMAT_R8G8_UNORM);
+      hk_ax03_plane_geometry(&plane->ax03, w, h, uv, is_8bit);
       /* The row pitch is nominal (not used); the list form reports 0 */
       plane->ax03.pitch_B =
          explicit_info ? explicit_info->pPlaneLayouts[p].rowPitch : 0;
@@ -310,21 +341,37 @@ hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image)
          return;
       }
 
-      const uint32_t slot_B = g->uv ? 640 : 1280;
+      const uint32_t slot_B = hk_ax03_slot_B(g->uv, g->is_8bit);
       const uint32_t tiles = g->cols * g->rows;
       const uint32_t data_words = (uint32_t)((uint64_t)tiles * slot_B / 4);
       const uint32_t meta_words = (uint32_t)(g->meta_size_B / 4);
       const uint64_t data = g->src_addr;
       const uint64_t meta = g->src_addr + g->data_size_B;
       const uint32_t stride_B = ail_get_linear_stride_B(&plane->layout, 0);
+      /* The planes write disjoint shadow ranges and nothing between the
+       * decodes reads them, so overlap every plane's dispatch and let
+       * brl_discard_init_record() emit one trailing visibility flush for all
+       * acquired images in the barrier.
+       */
+      const enum agx_barrier barrier = AGX_BARRIER_OVERLAP;
 
-      if (g->uv) {
-         libagx_ax03_decode_uv(cmd, agx_1d(tiles * 8), AGX_BARRIER_ALL, data,
+      if (g->is_8bit && g->uv) {
+         libagx_ax12_decode_uv(cmd, agx_1d(tiles * 8), barrier, data,
+                               meta, plane->addr, data_words, meta_words,
+                               stride_B, g->cols, g->rows, g->meta_cols,
+                               g->meta_rows, g->out_w, g->out_h);
+      } else if (g->is_8bit) {
+         libagx_ax12_decode_y(cmd, agx_1d(tiles * 32), barrier, data,
+                              meta, plane->addr, data_words, meta_words,
+                              stride_B, g->cols, g->rows, g->meta_cols,
+                              g->meta_rows, g->out_w, g->out_h);
+      } else if (g->uv) {
+         libagx_ax03_decode_uv(cmd, agx_1d(tiles * 8), barrier, data,
                                meta, plane->addr, data_words, meta_words,
                                stride_B, g->cols, g->rows, g->meta_cols,
                                g->meta_rows, g->out_w, g->out_h);
       } else {
-         libagx_ax03_decode_y(cmd, agx_1d(tiles * 32), AGX_BARRIER_ALL, data,
+         libagx_ax03_decode_y(cmd, agx_1d(tiles * 32), barrier, data,
                               meta, plane->addr, data_words, meta_words,
                               stride_B, g->cols, g->rows, g->meta_cols,
                               g->meta_rows, g->out_w, g->out_h);

@@ -467,28 +467,72 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       }
    }
 
+   unsigned stack_ready[PCOPY_STACK_ENTRIES * 2];
+   unsigned stack_active[PCOPY_STACK_ENTRIES];
+   uint8_t stack_in_ready[PCOPY_STACK_ENTRIES];
+   unsigned *ready = stack_ready;
+   unsigned *active = stack_active;
+   uint8_t *in_ready = stack_in_ready;
+   void *ready_heap = NULL;
+   if (entry_cap > PCOPY_STACK_ENTRIES) {
+      const size_t ready_bytes = (size_t)entry_cap * 2 * sizeof(unsigned);
+      const size_t active_bytes = (size_t)entry_cap * sizeof(unsigned);
+      ready_heap = malloc(ready_bytes + active_bytes + entry_cap);
+      if (ready_heap) {
+         ready = ready_heap;
+         active = (unsigned *)((uint8_t *)ready_heap + ready_bytes);
+         in_ready = (uint8_t *)ready_heap + ready_bytes + active_bytes;
+      }
+   }
+   const bool use_fast_queue = ready_heap || entry_cap <= PCOPY_STACK_ENTRIES;
+   unsigned ready_head = 0, ready_tail = 0;
+   unsigned active_count = 0;
+   bool active_built = false;
+
+   if (use_fast_queue) {
+      memset(in_ready, 0, entry_cap);
+      for (unsigned i = 0; i < ctx->entry_count; i++) {
+         struct agx_copy *entry = &ctx->entries[i];
+         if (!entry->done && !entry_blocked(entry, ctx)) {
+            in_ready[i] = 1;
+            ready[ready_tail++] = i;
+         }
+      }
+   }
+
    bool progress = true;
    while (progress) {
       progress = false;
 
-      /* Step 1: resolve paths in the transfer graph. This means finding
-       * copies whose destination aren't blocked by something else and then
-       * emitting them, continuing this process until every copy is blocked
-       * and there are only cycles left.
-       *
-       * TODO: We should note that src is also available in dest to unblock
-       * cycles that src is involved in.
+      /* Step 1: resolve paths in the transfer graph in O(N) using a persistent
+       * ready queue woken directly via ctx->physreg_dest[r] whenever a
+       * register's use count drops to 0.
        */
+      if (use_fast_queue) {
+         while (ready_head < ready_tail) {
+            const unsigned i = ready[ready_head++];
+            in_ready[i] = 0;
+            struct agx_copy *entry = &ctx->entries[i];
+            if (entry->done || entry_blocked(entry, ctx))
+               continue;
 
-      for (unsigned i = 0; i < ctx->entry_count; i++) {
-         struct agx_copy *entry = &ctx->entries[i];
-         if (!entry->done && !entry_blocked(entry, ctx)) {
             entry->done = true;
             progress = true;
             do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
             for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
-               if (is_real(entry))
-                  ctx->physreg_use_count[entry->src.value + j]--;
+               if (is_real(entry)) {
+                  const unsigned r = entry->src.value + j;
+                  if (--ctx->physreg_use_count[r] == 0) {
+                     struct agx_copy *u = ctx->physreg_dest[r];
+                     if (u && !u->done && !entry_blocked(u, ctx)) {
+                        const unsigned ui = (unsigned)(u - ctx->entries);
+                        if (!in_ready[ui]) {
+                           in_ready[ui] = 1;
+                           ready[ready_tail++] = ui;
+                        }
+                     }
+                  }
+               }
                ctx->physreg_dest[entry->dest + j] = NULL;
             }
 
@@ -508,9 +552,77 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                      do_copy_cached(b, other, &scratch_valid, &scratch_src);
                      for (unsigned j = 0;
                           j < agx_size_align_16(other->src.size); j++) {
-                        if (is_real(other))
-                           ctx->physreg_use_count[other->src.value + j]--;
+                        if (is_real(other)) {
+                           const unsigned r = other->src.value + j;
+                           if (--ctx->physreg_use_count[r] == 0) {
+                              struct agx_copy *u = ctx->physreg_dest[r];
+                              if (u && !u->done && !entry_blocked(u, ctx)) {
+                                 const unsigned ui = (unsigned)(u - ctx->entries);
+                                 if (!in_ready[ui]) {
+                                    in_ready[ui] = 1;
+                                    ready[ready_tail++] = ui;
+                                 }
+                              }
+                           }
+                        }
                         ctx->physreg_dest[other->dest + j] = NULL;
+                     }
+                  }
+               }
+            }
+         }
+         ready_head = 0;
+         ready_tail = 0;
+
+         /* Lazily build or compact the active list of remaining undone entries
+          * in original index order so Step 2 / 2b / 3 never rescan done work. */
+         if (!active_built) {
+            for (unsigned i = 0; i < ctx->entry_count; i++) {
+               if (!ctx->entries[i].done)
+                  active[active_count++] = i;
+            }
+            active_built = true;
+         } else {
+            unsigned out = 0;
+            for (unsigned a = 0; a < active_count; a++) {
+               const unsigned idx = active[a];
+               if (!ctx->entries[idx].done)
+                  active[out++] = idx;
+            }
+            active_count = out;
+         }
+
+         if (active_count == 0)
+            break;
+      } else {
+         for (unsigned i = 0; i < ctx->entry_count; i++) {
+            struct agx_copy *entry = &ctx->entries[i];
+            if (!entry->done && !entry_blocked(entry, ctx)) {
+               entry->done = true;
+               progress = true;
+               do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
+               for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
+                  if (is_real(entry))
+                     ctx->physreg_use_count[entry->src.value + j]--;
+                  ctx->physreg_dest[entry->dest + j] = NULL;
+               }
+               if (cls && scratch_valid && same_src_head && i < initial_count) {
+                  int head = same_src_head[i];
+                  if (head >= 0 && same_src_next[head] >= 0) {
+                     for (int k = head; k >= 0 && scratch_valid;
+                          k = same_src_next[k]) {
+                        struct agx_copy *other = &ctx->entries[k];
+                        if (other->done || entry_blocked(other, ctx) ||
+                            !scratch_src_matches(&scratch_src, &other->src))
+                           continue;
+                        other->done = true;
+                        do_copy_cached(b, other, &scratch_valid, &scratch_src);
+                        for (unsigned j = 0;
+                             j < agx_size_align_16(other->src.size); j++) {
+                           if (is_real(other))
+                              ctx->physreg_use_count[other->src.value + j]--;
+                           ctx->physreg_dest[other->dest + j] = NULL;
+                        }
                      }
                   }
                }
@@ -518,8 +630,9 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          }
       }
 
-      if (progress)
+      if (progress && !use_fast_queue)
          continue;
+      progress = false;
 
       /* Step 2: Find partially blocked copies and split them. In the
        * mergedregs case, we can 32-bit copies which are only blocked on one
@@ -531,16 +644,44 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
        * should still be resolved eventually in step 1 because they can't be
        * part of a cycle.
        */
-      for (unsigned i = 0; i < ctx->entry_count; i++) {
-         struct agx_copy *entry = &ctx->entries[i];
-         if (entry->done || (agx_size_align_16(entry->src.size) != 2))
-            continue;
+      if (use_fast_queue) {
+         const unsigned cur_active = active_count;
+         for (unsigned a = 0; a < cur_active; a++) {
+            const unsigned i = active[a];
+            struct agx_copy *entry = &ctx->entries[i];
+            if (entry->done || (agx_size_align_16(entry->src.size) != 2))
+               continue;
 
-         if (((ctx->physreg_use_count[entry->dest] == 0 ||
-               ctx->physreg_use_count[entry->dest + 1] == 0)) &&
-             is_real(entry)) {
-            split_32bit_copy(ctx, entry);
-            progress = true;
+            if (((ctx->physreg_use_count[entry->dest] == 0 ||
+                  ctx->physreg_use_count[entry->dest + 1] == 0)) &&
+                is_real(entry)) {
+               const unsigned new_idx = ctx->entry_count;
+               split_32bit_copy(ctx, entry);
+               active[active_count++] = new_idx;
+               if (!entry_blocked(entry, ctx) && !in_ready[i]) {
+                  in_ready[i] = 1;
+                  ready[ready_tail++] = i;
+               }
+               if (!entry_blocked(&ctx->entries[new_idx], ctx) &&
+                   !in_ready[new_idx]) {
+                  in_ready[new_idx] = 1;
+                  ready[ready_tail++] = new_idx;
+               }
+               progress = true;
+            }
+         }
+      } else {
+         for (unsigned i = 0; i < ctx->entry_count; i++) {
+            struct agx_copy *entry = &ctx->entries[i];
+            if (entry->done || (agx_size_align_16(entry->src.size) != 2))
+               continue;
+
+            if (((ctx->physreg_use_count[entry->dest] == 0 ||
+                  ctx->physreg_use_count[entry->dest + 1] == 0)) &&
+                is_real(entry)) {
+               split_32bit_copy(ctx, entry);
+               progress = true;
+            }
          }
       }
 
@@ -553,7 +694,9 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
        * The cycle is then a path, so step 1 resumes.  Costs k + 1 moves for a
        * k-element cycle instead of 3 (k - 1) XORs.
        */
-      for (unsigned i = 0; i < ctx->entry_count; i++) {
+      const unsigned scan_count = use_fast_queue ? active_count : ctx->entry_count;
+      for (unsigned a = 0; a < scan_count; a++) {
+         const unsigned i = use_fast_queue ? active[a] : a;
          struct agx_copy *entry = &ctx->entries[i];
          if (entry->done)
             continue;
@@ -573,43 +716,92 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          do_copy(b, entry);
          entry->done = true;
          for (unsigned j = 0; j < width; j++) {
-            ctx->physreg_use_count[entry->src.value + j]--;
             ctx->physreg_dest[entry->dest + j] = NULL;
+         }
+         for (unsigned j = 0; j < width; j++) {
+            const unsigned r = entry->src.value + j;
+            if (--ctx->physreg_use_count[r] == 0 && use_fast_queue) {
+               struct agx_copy *u = ctx->physreg_dest[r];
+               if (u && !u->done && !entry_blocked(u, ctx)) {
+                  const unsigned ui = (unsigned)(u - ctx->entries);
+                  if (!in_ready[ui]) {
+                     in_ready[ui] = 1;
+                     ready[ready_tail++] = ui;
+                  }
+               }
+            }
          }
 
          /* Copies whose source lay (wholly or partly) inside the destination
           * now read the saved value.  A 32-bit reader straddling the
           * destination boundary is split first so each half can be redirected
           * independently. */
-         for (unsigned j = 0; j < ctx->entry_count; j++) {
-            struct agx_copy *blocking = &ctx->entries[j];
-            if (blocking->done || !is_real(blocking) ||
-                agx_size_align_16(blocking->src.size) != 2)
-               continue;
-            const bool overlaps = blocking->src.value < entry->dest + width &&
-                                  blocking->src.value + 2 > entry->dest;
-            const bool contained = blocking->src.value >= entry->dest &&
-                                   blocking->src.value + 2 <= entry->dest + width;
-            if (overlaps && !contained)
-               split_32bit_copy(ctx, blocking);
-         }
+         if (use_fast_queue) {
+            const unsigned cur_active = active_count;
+            for (unsigned aj = 0; aj < cur_active; aj++) {
+               struct agx_copy *blocking = &ctx->entries[active[aj]];
+               if (blocking->done || !is_real(blocking) ||
+                   agx_size_align_16(blocking->src.size) != 2)
+                  continue;
+               const bool overlaps = blocking->src.value < entry->dest + width &&
+                                     blocking->src.value + 2 > entry->dest;
+               const bool contained = blocking->src.value >= entry->dest &&
+                                      blocking->src.value + 2 <= entry->dest + width;
+               if (overlaps && !contained) {
+                  const unsigned new_idx = ctx->entry_count;
+                  split_32bit_copy(ctx, blocking);
+                  active[active_count++] = new_idx;
+               }
+            }
 
-         for (unsigned j = 0; j < ctx->entry_count; j++) {
-            struct agx_copy *blocking = &ctx->entries[j];
-            if (blocking->done || !is_real(blocking))
-               continue;
-            if (blocking->src.value >= entry->dest &&
-                blocking->src.value < entry->dest + width) {
-               const unsigned offset = blocking->src.value - entry->dest;
-               const unsigned bw = agx_size_align_16(blocking->src.size);
-               /* The temporary is live until the retargeted copies drain,
-                * which step 1 does before the next cycle break: the cycle is
-                * now a path whose every copy becomes unblocked in order. */
-               for (unsigned k = 0; k < bw; ++k)
-                  ctx->physreg_use_count[blocking->src.value + k]--;
-               blocking->src.value = temp.value + offset;
-               for (unsigned k = 0; k < bw; ++k)
-                  ctx->physreg_use_count[blocking->src.value + k]++;
+            for (unsigned aj = 0; aj < active_count; aj++) {
+               const unsigned ji = active[aj];
+               struct agx_copy *blocking = &ctx->entries[ji];
+               if (blocking->done || !is_real(blocking))
+                  continue;
+               if (blocking->src.value >= entry->dest &&
+                   blocking->src.value < entry->dest + width) {
+                  const unsigned offset = blocking->src.value - entry->dest;
+                  const unsigned bw = agx_size_align_16(blocking->src.size);
+                  for (unsigned k = 0; k < bw; ++k)
+                     ctx->physreg_use_count[blocking->src.value + k]--;
+                  blocking->src.value = temp.value + offset;
+                  for (unsigned k = 0; k < bw; ++k)
+                     ctx->physreg_use_count[blocking->src.value + k]++;
+               }
+               if (!entry_blocked(blocking, ctx) && !in_ready[ji]) {
+                  in_ready[ji] = 1;
+                  ready[ready_tail++] = ji;
+               }
+            }
+         } else {
+            for (unsigned j = 0; j < ctx->entry_count; j++) {
+               struct agx_copy *blocking = &ctx->entries[j];
+               if (blocking->done || !is_real(blocking) ||
+                   agx_size_align_16(blocking->src.size) != 2)
+                  continue;
+               const bool overlaps = blocking->src.value < entry->dest + width &&
+                                     blocking->src.value + 2 > entry->dest;
+               const bool contained = blocking->src.value >= entry->dest &&
+                                      blocking->src.value + 2 <= entry->dest + width;
+               if (overlaps && !contained)
+                  split_32bit_copy(ctx, blocking);
+            }
+
+            for (unsigned j = 0; j < ctx->entry_count; j++) {
+               struct agx_copy *blocking = &ctx->entries[j];
+               if (blocking->done || !is_real(blocking))
+                  continue;
+               if (blocking->src.value >= entry->dest &&
+                   blocking->src.value < entry->dest + width) {
+                  const unsigned offset = blocking->src.value - entry->dest;
+                  const unsigned bw = agx_size_align_16(blocking->src.size);
+                  for (unsigned k = 0; k < bw; ++k)
+                     ctx->physreg_use_count[blocking->src.value + k]--;
+                  blocking->src.value = temp.value + offset;
+                  for (unsigned k = 0; k < bw; ++k)
+                     ctx->physreg_use_count[blocking->src.value + k]++;
+               }
             }
          }
 
@@ -618,93 +810,107 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       }
    }
 
-   /* Step 3: resolve cycles through swapping.
-    *
-    * At this point, the transfer graph should consist of only cycles.
-    * The reason is that, given any physreg n_1 that's the source of a
-    * remaining entry, it has a destination n_2, which (because every
-    * copy is blocked) is the source of some other copy whose destination
-    * is n_3, and so we can follow the chain until we get a cycle. If we
-    * reached some other node than n_1:
-    *
-    *  n_1 -> n_2 -> ... -> n_i
-    *          ^             |
-    *          |-------------|
-    *
-    *  then n_2 would be the destination of 2 copies, which is illegal
-    *  (checked above in an assert). So n_1 must be part of a cycle:
-    *
-    *  n_1 -> n_2 -> ... -> n_i
-    *  ^                     |
-    *  |---------------------|
-    *
-    *  and this must be only cycle n_1 is involved in, because any other
-    *  path starting from n_1 would also have to end in n_1, resulting in
-    *  a node somewhere along the way being the destination of 2 copies
-    *  when the 2 paths merge.
-    *
-    *  The way we resolve the cycle is through picking a copy (n_1, n_2)
-    *  and swapping n_1 and n_2. This moves n_1 to n_2, so n_2 is taken
-    *  out of the cycle:
-    *
-    *  n_1 -> ... -> n_i
-    *  ^              |
-    *  |--------------|
-    *
-    *  and we can keep repeating this until the cycle is empty.
-    */
+   /* Step 3: resolve cycles through swapping. */
+   if (use_fast_queue) {
+      for (unsigned ai = 0; ai < active_count; ai++) {
+         struct agx_copy *entry = &ctx->entries[active[ai]];
+         if (entry->done)
+            continue;
 
-   for (unsigned i = 0; i < ctx->entry_count; i++) {
-      struct agx_copy *entry = &ctx->entries[i];
-      if (entry->done)
-         continue;
+         assert(is_real(entry));
 
-      assert(is_real(entry));
+         if (entry->dest == entry->src.value) {
+            entry->done = true;
+            continue;
+         }
 
-      /* catch trivial copies */
-      if (entry->dest == entry->src.value) {
-         entry->done = true;
-         continue;
-      }
+         do_swap(b, entry);
 
-      do_swap(b, entry);
+         if (agx_size_align_16(entry->src.size) == 1) {
+            const unsigned cur_active = active_count;
+            for (unsigned aj = ai + 1; aj < cur_active; aj++) {
+               struct agx_copy *blocking = &ctx->entries[active[aj]];
+               if (blocking->done)
+                  continue;
 
-      /* Split any blocking copies whose sources are only partially
-       * contained within our destination.
-       */
-      if (agx_size_align_16(entry->src.size) == 1) {
-         for (unsigned j = 0; j < ctx->entry_count; j++) {
-            struct agx_copy *blocking = &ctx->entries[j];
-
-            if (blocking->done)
-               continue;
-
-            if (blocking->src.value <= entry->dest &&
-                blocking->src.value + 1 >= entry->dest &&
-                agx_size_align_16(blocking->src.size) == 2) {
-               split_32bit_copy(ctx, blocking);
+               if (blocking->src.value <= entry->dest &&
+                   blocking->src.value + 1 >= entry->dest &&
+                   agx_size_align_16(blocking->src.size) == 2) {
+                  const unsigned new_idx = ctx->entry_count;
+                  split_32bit_copy(ctx, blocking);
+                  active[active_count++] = new_idx;
+               }
             }
          }
-      }
 
-      /* Update sources of blocking copies.
-       *
-       * Note: at this point, every blocking copy's source should be
-       * contained within our destination.
-       */
-      for (unsigned j = 0; j < ctx->entry_count; j++) {
-         struct agx_copy *blocking = &ctx->entries[j];
-         if (blocking->src.value >= entry->dest &&
-             blocking->src.value <
-                entry->dest + agx_size_align_16(entry->src.size)) {
-            blocking->src.value =
-               entry->src.value + (blocking->src.value - entry->dest);
+         const unsigned width = agx_size_align_16(entry->src.size);
+         for (unsigned aj = ai + 1; aj < active_count; aj++) {
+            struct agx_copy *blocking = &ctx->entries[active[aj]];
+            if (blocking->done)
+               continue;
+            if (blocking->src.value >= entry->dest &&
+                blocking->src.value < entry->dest + width) {
+               blocking->src.value =
+                  entry->src.value + (blocking->src.value - entry->dest);
+            }
          }
-      }
 
-      entry->done = true;
+         entry->done = true;
+      }
+   } else {
+      for (unsigned i = 0; i < ctx->entry_count; i++) {
+         struct agx_copy *entry = &ctx->entries[i];
+         if (entry->done)
+            continue;
+
+         assert(is_real(entry));
+
+         /* catch trivial copies */
+         if (entry->dest == entry->src.value) {
+            entry->done = true;
+            continue;
+         }
+
+         do_swap(b, entry);
+
+         /* Split any blocking copies whose sources are only partially
+          * contained within our destination.
+          */
+         if (agx_size_align_16(entry->src.size) == 1) {
+            for (unsigned j = 0; j < ctx->entry_count; j++) {
+               struct agx_copy *blocking = &ctx->entries[j];
+
+               if (blocking->done)
+                  continue;
+
+               if (blocking->src.value <= entry->dest &&
+                   blocking->src.value + 1 >= entry->dest &&
+                   agx_size_align_16(blocking->src.size) == 2) {
+                  split_32bit_copy(ctx, blocking);
+               }
+            }
+         }
+
+         /* Update sources of blocking copies.
+          *
+          * Note: at this point, every blocking copy's source should be
+          * contained within our destination.
+          */
+         for (unsigned j = 0; j < ctx->entry_count; j++) {
+            struct agx_copy *blocking = &ctx->entries[j];
+            if (blocking->src.value >= entry->dest &&
+                blocking->src.value <
+                   entry->dest + agx_size_align_16(entry->src.size)) {
+               blocking->src.value =
+                  entry->src.value + (blocking->src.value - entry->dest);
+            }
+         }
+
+         entry->done = true;
+      }
    }
 
+   free(ready_heap);
    free(same_heap);
    free(heap_buf);
 }

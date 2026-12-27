@@ -99,6 +99,10 @@ main(void)
    EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
                                          nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
           cb_base | (1u << 2) | (2u << 4) | (0xf0u << 18));
+   /* -X major: kx = 2 (z), ky = 1 (y). */
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0x3c), v3(-2, 1, 0))),
+          cb_base | (2u << 2) | (1u << 4) | (0x3cu << 18));
    /* -Y major: kx = 0 (x), ky = 2 (z). */
    EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
                                          nir_imm_int(&b, 1), v3(0, -3, 1))),
@@ -226,6 +230,17 @@ main(void)
    ray.root_min = v3(NAN, NAN, NAN);
    ray.root_max = v3(NAN, NAN, NAN);
    EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (1u << 18));
+   /* Zero distance and +inf distance root bounds match encode_bound(d*2^-20 + 1). */
+   ray.origin = v3(1, 2, 3);
+   ray.direction = v3(0, 0.5f, 1);
+   ray.root_min = v3(1, 2, 3);
+   ray.root_max = v3(1, 2, 3);
+   EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (1u << 18));
+   ray.origin = v3(0, 0, 0);
+   ray.direction = v3(0, 0.5f, 1);
+   ray.root_min = v3(-INFINITY, -1, -1);
+   ray.root_max = v3(1, 1, 1);
+   EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (0x3fc1u << 18));
 
    /* Dynamic (non-constant) root bounds must keep a NaN-preserving guard
     * through nir_opt_algebraic; otherwise feq(d, d) folds to true and empty

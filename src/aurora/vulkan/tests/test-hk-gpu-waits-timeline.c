@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/hash_table.h"
 #include "hk_device.h"
 #include "hk_gpu_waits.h"
 #include "hk_physical_device.h"
@@ -560,6 +561,64 @@ test_destroy(void)
 }
 
 static void
+test_timeline_collisions(void)
+{
+   struct fixture *f = new_fixture();
+   /* Force three distinct payloads into one probe chain regardless of
+    * allocator alignment or address randomization. */
+   struct vk_sync candidates[2 * HK_GPU_WAIT_TIMELINES + 1] = {0};
+   struct vk_sync *first[HK_GPU_WAIT_TIMELINES] = {0};
+   struct vk_sync *second[HK_GPU_WAIT_TIMELINES] = {0};
+   struct vk_sync *a = NULL, *b = NULL, *c = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(candidates); ++i) {
+      struct vk_sync *sync = &candidates[i];
+      const unsigned home = _mesa_hash_pointer(sync) % HK_GPU_WAIT_TIMELINES;
+      if (!first[home]) {
+         first[home] = sync;
+      } else if (!second[home]) {
+         second[home] = sync;
+      } else {
+         a = first[home];
+         b = second[home];
+         c = sync;
+         break;
+      }
+   }
+   if (!c)
+      abort();
+
+   init_timeline(f, a, 0);
+   init_timeline(f, b, 0);
+   init_timeline(f, c, 0);
+   signal_ok(f, &f->q1, 3, a, 1);
+   signal_ok(f, &f->q1, 5, b, 1);
+   signal_ok(f, &f->q1, 7, c, 1);
+
+   /* Move the last record twice while its next signal is in flight. */
+   const struct vk_sync_signal signal = {.sync = c, .signal_value = 2};
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   hk_gpu_waits_forget_destroyed(&f->dev, b, NULL);
+   hk_gpu_waits_forget_destroyed(&f->dev, a, NULL);
+   const unsigned bucket = _mesa_hash_pointer(c) % HK_GPU_WAIT_TIMELINES;
+   T("the survivor moves back to its home slot",
+     f->dev.gpu_waits.timelines[bucket].sync == c);
+   uint64_t cdm = 0, max_value = 0;
+   T("removed payloads cannot take a colliding record",
+     !take(f, &f->q1, a, 1, NULL) && !take(f, &f->q1, b, 1, NULL));
+   T("relocation preserves the earlier signal and pending GPU watermark",
+     take(f, &f->q1, c, 1, &cdm) && cdm == 7 &&
+     hk_gpu_waits_timeline_gpu_max(&f->dev, c, &max_value) && max_value == 2);
+   init_timeline(f, b, 0);
+   f->q1.sync.submitted[HK_SYNC_CDM] = 9;
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &signal, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   T("the reservation follows its sync through removal and address reuse",
+     take(f, &f->q1, c, 2, &cdm) && cdm == 9 &&
+     !take(f, &f->q1, b, 1, NULL));
+   free_fixture(f);
+}
+
+static void
 test_untracked(void)
 {
    struct fixture *f = new_fixture();
@@ -591,17 +650,34 @@ test_untracked(void)
      take(f, &f->q1, &many[0], 1, &cdm) && cdm == 10);
    T("the new timeline is tracked",
      take(f, &f->q1, &many[HK_GPU_WAIT_TIMELINES], 1, &cdm) && cdm == 99);
+   /* Delete from a full table after LRU replacement, then punch holes
+    * throughout it. Every survivor must still resolve to its own floor. */
+   for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; i += 2)
+      hk_gpu_waits_forget_destroyed(&f->dev, &many[i], NULL);
+   for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; ++i) {
+      const bool found = take(f, &f->q1, &many[i], 1, &cdm);
+      T("sparse survivors after eviction",
+        (i > 1 && (i & 1)) ? (found && cdm == 10 + i) : !found);
+   }
+   T("the replacement survives deletion from a full table",
+     take(f, &f->q1, &many[HK_GPU_WAIT_TIMELINES], 1, &cdm) && cdm == 99);
    free(many);
 
-   /* Without exact prior ordinals the tracker is off: no entries. */
+   /* Without exact priors GPU provenance still tracks timeline signals. */
    struct fixture *g = new_fixture();
    g->dev.dev.params.features = 0;
    hk_gpu_waits_finish(&g->dev);
    hk_gpu_waits_init(&g->dev);
    struct vk_sync off;
    init_timeline(g, &off, 0);
-   signal_ok(g, &g->q1, 2, &off, 1);
+   submit_signal(g, &g->q1, 0, 2, &off, 1,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
    T("without exact priors nothing is lowered", !take(g, &g->q1, &off, 1, NULL));
+   const unsigned bucket = _mesa_hash_pointer(&off) % HK_GPU_WAIT_TIMELINES;
+   T("GPU provenance is independent of ordinal lowering",
+     g->dev.gpu_waits.timelines[bucket].sync == &off &&
+     g->dev.gpu_waits.timelines[bucket].gpu_only_value == 1);
    free_fixture(g);
    free_fixture(f);
 }
@@ -774,6 +850,7 @@ main(void)
    test_import_export();
    test_payload_changes();
    test_destroy();
+   test_timeline_collisions();
    test_untracked();
    test_binary_unchanged();
    test_between_begin_and_end();

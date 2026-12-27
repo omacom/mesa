@@ -663,3 +663,101 @@ TEST_F(nir_opt_if_test, opt_if_fuse_successor_break)
       }
    )"));
 }
+
+TEST_F(nir_opt_if_test, opt_if_many_sibling_ifs_shared_condition)
+{
+   /* Exercise the dominated-subtree fast path in opt_if_evaluate_condition_use
+    * (> 64 uses of a shared predicate across many sibling small if-blocks):
+    * verify direct condition replacement, 1-step ALU propagation through an
+    * outer ior/bcsel, and leaving phi-source replacement all work identically
+    * to the full use-list walk.
+    */
+   nir_variable *in2_var =
+      nir_variable_create(b->shader, nir_var_shader_in, glsl_int_type(), "in2");
+   nir_def *in2 = nir_load_var(b, in2_var);
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *cond = nir_ine(b, in_def, zero);
+   nir_def *not_cond = nir_inot(b, cond);
+   nir_def *other = nir_ine(b, in2, zero);
+   nir_def *outer_or = nir_ior(b, cond, other);
+   nir_def *outer_sel = nir_bcsel(b, not_cond, in2, in_def);
+
+   const unsigned num_ifs = 96;
+   for (unsigned i = 0; i < num_ifs; i++) {
+      nir_push_if(b, not_cond);
+      if (i == 0) {
+         /* Inside if (!cond): cond == false, !cond == true,
+          * outer_or = ior(false, other), outer_sel = bcsel(true, in2, in_def). */
+         nir_def *u0 = nir_b2i32(b, cond);
+         nir_def *u1 = nir_b2i32(b, outer_or);
+         nir_store_var(b, out_var,
+                       nir_iadd(b, u0, nir_iadd(b, u1, outer_sel)), 1);
+      } else {
+         nir_store_var(b, out_var, nir_imm_int(b, (int)i), 1);
+      }
+      nir_push_else(b, NULL);
+      if (i == 1) {
+         /* Inside else of if (!cond): cond == true, !cond == false. */
+         nir_def *u0 = nir_b2i32(b, not_cond);
+         nir_store_var(b, out_var, u0, 1);
+      }
+      nir_pop_if(b, NULL);
+   }
+
+   ASSERT_TRUE(nir_opt_if(b->shader, (nir_opt_if_options) 0));
+   nir_validate_shader(b->shader, NULL);
+
+   /* After constant folding + copy prop, outer_or's propagated copy inside
+    * branch 0 simplifies to other (cond -> false), outer_sel's propagated copy
+    * simplifies to in2 (not_cond -> true), and direct uses of cond / not_cond
+    * inside branches 0 and 1 become constants.
+    */
+   nir_opt_constant_folding(b->shader);
+   nir_opt_algebraic(b->shader);
+   nir_opt_dce(b->shader);
+   nir_validate_shader(b->shader, NULL);
+
+   /* Neither outer_or nor outer_sel should remain referenced after their
+    * propagated copies fold away.
+    */
+   bool found_outer_or = false;
+   bool found_outer_sel = false;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr == &nir_def_as_alu(outer_or)->instr)
+            found_outer_or = true;
+         if (instr == &nir_def_as_alu(outer_sel)->instr)
+            found_outer_sel = true;
+      }
+   }
+   EXPECT_FALSE(found_outer_or);
+   EXPECT_FALSE(found_outer_sel);
+}
+
+TEST_F(nir_opt_if_test, opt_if_many_sibling_ifs_rewrite_comp)
+{
+   /* Exercise the small-branch fast path in rewrite_comp_uses_within_if
+    * when the tested SSA def has > 64 uses across sibling ifs.
+    */
+   nir_def *target = nir_imm_int(b, 42);
+   nir_def *cmp = nir_ieq(b, in_def, target);
+
+   const unsigned num_ifs = 96;
+   for (unsigned i = 0; i < num_ifs; i++) {
+      nir_push_if(b, cmp);
+      nir_store_var(b, out_var, nir_iadd_imm(b, in_def, (int)i), 1);
+      nir_pop_if(b, NULL);
+   }
+
+   ASSERT_TRUE(nir_opt_if(b->shader, (nir_opt_if_options) 0));
+   nir_validate_shader(b->shader, NULL);
+
+   /* Every in_def use inside the then-branches should have been rewritten to
+    * target (42), leaving only the single use in `cmp`.
+    */
+   unsigned remaining_uses = 0;
+   nir_foreach_use_including_if(_, in_def)
+      remaining_uses++;
+   EXPECT_EQ(remaining_uses, 1u);
+}

@@ -237,6 +237,11 @@ encode_internal(uint32_t index, uint32_t internal_count,
          DEREF(dst).children[child] =
             (leaf_nodes_offset + leaf_index * out_size) |
             output_leaf_node_type();
+         if (args.parent_table_offset != 0) {
+            DEREF(INDEX(uint32_t,
+                        OFFSET(args.output_bvh, args.parent_table_offset),
+                        internal_count + leaf_index)) = (index << 1) | child;
+         }
       } else {
          uint32_t src_index =
             (ir_child_offset - args.root_offset) / SIZEOF(vk_ir_box_node);
@@ -244,6 +249,11 @@ encode_internal(uint32_t index, uint32_t internal_count,
          DEREF(dst).children[child] =
             (SIZEOF(hk_bvh_header) + dst_index * SIZEOF(hk_bvh_box_node)) |
             hk_bvh_node_internal;
+         if (args.parent_table_offset != 0) {
+            DEREF(INDEX(uint32_t,
+                        OFFSET(args.output_bvh, args.parent_table_offset),
+                        dst_index)) = (index << 1) | child;
+         }
       }
    }
 }
@@ -272,9 +282,16 @@ main()
       DEREF(header).instance_count =
          args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? leaf_count : 0;
       DEREF(header).leaf_nodes_offset = leaf_nodes_offset;
+      DEREF(header).parent_table_offset = args.parent_table_offset;
+      DEREF(header).internal_node_count = internal_count;
       DEREF(header).serialization_size =
          SIZEOF(vk_accel_struct_serialization_header) +
          8 * DEREF(header).instance_count + args.as_size;
+      if (args.parent_table_offset != 0) {
+         DEREF(INDEX(uint32_t,
+                     OFFSET(args.output_bvh, args.parent_table_offset), 0)) =
+            0xFFFFFFFFu;
+      }
    }
 
    if (id < internal_count)

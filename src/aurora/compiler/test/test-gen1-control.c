@@ -79,17 +79,22 @@ int main(void)
     * CullOpaque 0x40, CullNoOpaque 0x80, SkipTriangles 0x100, SkipAABBs
     * 0x200. */
    static const struct { unsigned flags; uint32_t control; } cases[] = {
-      /* Nothing software has to decide for an opaque triangle: the hardware
-       * commits those and queues the rest. */
-      {0, 0x0142}, {4, 0x0142}, {8, 0x0142}, {0x200, 0x0142}, {0x20c, 0x0142},
-      /* Opaque rays commit every triangle hit: the hardware commits them
-       * all and queues none. */
-      {1, 0x4942}, {5, 0x4942}, {9, 0x4942}, {0x201, 0x4942}, {0x20d, 0x4942},
-      /* Software has to see every triangle hit. */
-      {2, 0x9142}, {3, 0x9142}, {0x10, 0x9142}, {0x11, 0x9142},
-      {0x20, 0x9142}, {0x21, 0x9142}, {0x40, 0x9142}, {0x41, 0x9142},
-      {0x80, 0x9142}, {0x81, 0x9142}, {0x100, 0x9142}, {0x101, 0x9142},
-      {0x15, 0x9142}, {0x3ff, 0x9142},
+      /* Default opaque-commit + facing-cull / TerminateOnFirstHit / SkipAABB:
+       * facing cull and TerminateOnFirstHit live in ray core words. */
+      {0, 0x0142}, {4, 0x0142}, {8, 0x0142}, {0x10, 0x0142}, {0x20, 0x0142},
+      {0x200, 0x0142}, {0x20c, 0x0142},
+      /* Force-opaque rays commit every triangle hit in hardware. */
+      {1, 0x4942}, {5, 0x4942}, {9, 0x4942}, {0x11, 0x4942}, {0x15, 0x4942},
+      {0x21, 0x4942}, {0x201, 0x4942}, {0x20d, 0x4942},
+      /* Force-no-opaque queues every triangle hit. */
+      {2, 0x9142}, {3, 0x9142},
+      /* Single opacity cull (0x40 -> 1<<17, 0x80 -> 2<<17). */
+      {0x40, 0x00020142}, {0x41, 0x00024942},
+      {0x80, 0x00040142}, {0x81, 0x00044942},
+      /* SkipTriangles (0x100 -> 1<<30). */
+      {0x100, 0x40000142}, {0x101, 0x40004942},
+      /* Dual opacity cull (CullOpaque | CullNoOpaque) falls back to queue. */
+      {0xc0, 0x9142}, {0x3ff, 0x9142},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
       CHECK(control_word(cases[i].flags) == cases[i].control);

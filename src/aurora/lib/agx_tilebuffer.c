@@ -1279,6 +1279,10 @@ agx_tilebuffer_compact(const struct agx_tilebuffer_layout *src,
    return count;
 }
 
+static enum agx_g17p_mrt_layout
+agx_g17p_classify_mrt_compact(const struct agx_tilebuffer_layout *tib,
+                              unsigned active_count);
+
 bool
 agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
 {
@@ -1287,19 +1291,32 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
 
    /* Compaction only carries the spill flag of an occupied target, so read
     * the flags before it: a spilled slot with no format is inconsistent
-    * metadata and must not be silently dropped. */
+    * metadata and must not be silently dropped. Count active targets and
+    * detect already-compact layouts in the same pass to avoid copying the
+    * struct on the common contiguous path. */
+   unsigned count = 0;
+   bool already_compact = true;
    for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
       if (tib->spilled[rt])
          return false;
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE) {
+         if (rt != count)
+            already_compact = false;
+         ++count;
+      }
    }
 
    struct agx_tilebuffer_layout compact;
-   const unsigned count = agx_tilebuffer_compact(tib, &compact, NULL);
-   tib = &compact;
-   /* No attachment supplies a sample count. Draw-time state completes this
-    * layout; the empty BG/EOT programs use the single-sample form. */
-   if (count == 0 && compact.nr_samples == 0)
+   if (!already_compact) {
+      agx_tilebuffer_compact(tib, &compact, NULL);
+      tib = &compact;
+   } else if (count == 0 && tib->nr_samples == 0) {
+      /* No attachment supplies a sample count. Draw-time state completes this
+       * layout; the empty BG/EOT programs use the single-sample form. */
+      compact = *tib;
       compact.nr_samples = 1;
+      tib = &compact;
+   }
    if ((tib->nr_samples != 1 && tib->nr_samples != 2 &&
         tib->nr_samples != 4) ||
        tib->layered || tib->spilled[0])
@@ -1309,7 +1326,8 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
     * limit is strictly smaller. Keep the generic allocator's valid 32x16
     * layout; BG/EOT use pixel coordinates and the render UAPI publishes the
     * utile geometry to firmware. */
-   const enum agx_g17p_mrt_layout mrt = agx_g17p_classify_mrt(tib);
+   const enum agx_g17p_mrt_layout mrt =
+      agx_g17p_classify_mrt_compact(tib, count);
    const bool raw32 = mrt == AGX_G17P_MRT_RGBA32 ||
                      mrt == AGX_G17P_MRT_R32_QUAD;
    /* A multisample tile of a 16-byte sample fits only 16x16. */
@@ -1378,6 +1396,7 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
       return tib->sample_size_B == (tib->nr_samples > 1 ? 8 : 0);
 
    const enum pipe_format format = tib->logical_format[0];
+   const enum pipe_format phys0 = agx_tilebuffer_physical_format(tib, 0);
    const bool scalar_r32f = format == PIPE_FORMAT_R32_FLOAT;
    const bool scalar_r32i = format == PIPE_FORMAT_R32_SINT;
    const bool pair_r32f = format == PIPE_FORMAT_R32G32_FLOAT;
@@ -1392,25 +1411,25 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
    /* API RGB32 surfaces use the four-lane RGBX physical family. The unused
     * lane has the same tile footprint and EOT protocol as RGBA32. */
    const bool rgbx32u = tib->sample_size_B == 16 &&
-      (tib->logical_format[0] == PIPE_FORMAT_R32G32B32A32_UINT ||
-       tib->logical_format[0] == PIPE_FORMAT_R32G32B32X32_UINT) &&
-      agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R32_UINT;
+      (format == PIPE_FORMAT_R32G32B32A32_UINT ||
+       format == PIPE_FORMAT_R32G32B32X32_UINT) &&
+      phys0 == PIPE_FORMAT_R32_UINT;
    const bool rgbx32i = tib->sample_size_B == 16 &&
-      (tib->logical_format[0] == PIPE_FORMAT_R32G32B32A32_SINT ||
-       tib->logical_format[0] == PIPE_FORMAT_R32G32B32X32_SINT) &&
-      agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R32_UINT;
+      (format == PIPE_FORMAT_R32G32B32A32_SINT ||
+       format == PIPE_FORMAT_R32G32B32X32_SINT) &&
+      phys0 == PIPE_FORMAT_R32_UINT;
    const bool rgbx32f = tib->sample_size_B == 16 &&
-      (tib->logical_format[0] == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-       tib->logical_format[0] == PIPE_FORMAT_R32G32B32X32_FLOAT) &&
-      agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R32_UINT;
+      (format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+       format == PIPE_FORMAT_R32G32B32X32_FLOAT) &&
+      phys0 == PIPE_FORMAT_R32_UINT;
    /* At any sample count: the sweep draws this one through an integer
     * fragment output and reads every sample back with an integer sampler, and
     * all four are the drawn value. KHR-GL33.texture_size_promotion renders to
     * it multisampled. */
    const bool rgb10a2u = tib->sample_size_B == 8 &&
-      (tib->logical_format[0] == PIPE_FORMAT_R10G10B10A2_UINT ||
-       tib->logical_format[0] == PIPE_FORMAT_B10G10R10A2_UINT) &&
-      agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R16_UINT;
+      (format == PIPE_FORMAT_R10G10B10A2_UINT ||
+       format == PIPE_FORMAT_B10G10R10A2_UINT) &&
+      phys0 == PIPE_FORMAT_R16_UINT;
    /* The packed float tile is eight bytes per sample at any sample count, and
     * KHR-GL30.framebuffer_blit.multisampled_to_singlesampled_blit_color_config
     * exercises it at four samples through GL_R11F_G11F_B10F. Whether such a
@@ -1418,28 +1437,26 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
     * from whether the layout is admissible; restricting admission to one
     * sample refuses that conformance case outright. */
    const bool r11g11b10f = tib->sample_size_B == 8 &&
-      tib->logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT &&
-      agx_tilebuffer_physical_format(tib, 0) ==
-         PIPE_FORMAT_R11G11B10_FLOAT;
+      format == PIPE_FORMAT_R11G11B10_FLOAT &&
+      phys0 == PIPE_FORMAT_R11G11B10_FLOAT;
    /* RGB9E5 keeps multisample words too; its resolve runs after the pass
     * (hk_agx3_g17p_direct_color_resolve_supported). */
    const bool r9g9b9e5f = tib->sample_size_B == 8 &&
-      tib->logical_format[0] == PIPE_FORMAT_R9G9B9E5_FLOAT &&
-      agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R9G9B9E5_FLOAT;
+      format == PIPE_FORMAT_R9G9B9E5_FLOAT &&
+      phys0 == PIPE_FORMAT_R9G9B9E5_FLOAT;
 
    return mrt != AGX_G17P_MRT_NONE || rgbx32u || rgbx32i || rgbx32f ||
           rgb10a2u || r11g11b10f || r9g9b9e5f ||
           (tib->sample_size_B == 8 &&
-           (agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R8_UNORM ||
-            agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R16_FLOAT ||
-            agx_tilebuffer_physical_format(tib, 0) ==
-               PIPE_FORMAT_R10G10B10A2_UNORM ||
+           (phys0 == PIPE_FORMAT_R8_UNORM ||
+            phys0 == PIPE_FORMAT_R16_FLOAT ||
+            phys0 == PIPE_FORMAT_R10G10B10A2_UNORM ||
             /* Every spelling of the signed normalized tiles at once. Naming
              * the physical format admits the BGRA and RGBX forms the logical
              * list had to enumerate and still missed: GL 3.3's
              * texture_size_promotion renders to r8g8b8x8_snorm. */
-            agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R8_SNORM ||
-            agx_tilebuffer_physical_format(tib, 0) == PIPE_FORMAT_R16_SNORM ||
+            phys0 == PIPE_FORMAT_R8_SNORM ||
+            phys0 == PIPE_FORMAT_R16_SNORM ||
             tib->logical_format[0] == PIPE_FORMAT_R16G16_UNORM ||
             tib->logical_format[0] == PIPE_FORMAT_R32_UINT ||
             tib->logical_format[0] == PIPE_FORMAT_R8G8_UINT ||
@@ -1492,8 +1509,10 @@ static enum agx_g17p_mrt_layout
 agx_g17p_classify_mixed_mrt(const struct agx_tilebuffer_layout *tib,
                             unsigned active_count)
 {
-   bool mixed = active_count >= 2 &&
-                active_count <= AGX_MAX_RENDER_TARGETS;
+   if (active_count < 2 || active_count > AGX_MAX_RENDER_TARGETS)
+      return AGX_G17P_MRT_NONE;
+
+   bool mixed = true;
    BITSET_DECLARE(occupied_B, 256) = {0};
    for (unsigned rt = 0; rt < active_count; ++rt) {
       const unsigned offset_B = tib->_offset_B[rt];
@@ -1510,14 +1529,14 @@ agx_g17p_classify_mixed_mrt(const struct agx_tilebuffer_layout *tib,
    return mixed ? AGX_G17P_MRT_MIXED : AGX_G17P_MRT_NONE;
 }
 
-enum agx_g17p_mrt_layout
-agx_g17p_classify_mrt(const struct agx_tilebuffer_layout *tib)
+static enum agx_g17p_mrt_layout
+agx_g17p_classify_mrt_compact(const struct agx_tilebuffer_layout *tib,
+                              unsigned active_count)
 {
-   if (!tib)
+   /* Zero- and single-target passes never use a multi-target layout; bail out
+    * before MRT family checks and mixed-MRT bitset initialization. */
+   if (active_count < 2)
       return AGX_G17P_MRT_NONE;
-   struct agx_tilebuffer_layout compact;
-   const unsigned active_count = agx_tilebuffer_compact(tib, &compact, NULL);
-   tib = &compact;
 
    /* Multisample multi-target layouts take the general mixed-format
     * programs, whose end-of-tile builtin has a multisample form. */
@@ -1599,4 +1618,30 @@ agx_g17p_classify_mrt(const struct agx_tilebuffer_layout *tib)
       return AGX_G17P_MRT_R11G11B10;
 
    return agx_g17p_classify_mixed_mrt(tib, active_count);
+}
+
+enum agx_g17p_mrt_layout
+agx_g17p_classify_mrt(const struct agx_tilebuffer_layout *tib)
+{
+   if (!tib)
+      return AGX_G17P_MRT_NONE;
+
+   unsigned active_count = 0;
+   bool already_compact = true;
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE) {
+         if (rt != active_count)
+            already_compact = false;
+         ++active_count;
+      }
+   }
+   if (active_count < 2)
+      return AGX_G17P_MRT_NONE;
+
+   struct agx_tilebuffer_layout compact;
+   if (!already_compact) {
+      agx_tilebuffer_compact(tib, &compact, NULL);
+      tib = &compact;
+   }
+   return agx_g17p_classify_mrt_compact(tib, active_count);
 }

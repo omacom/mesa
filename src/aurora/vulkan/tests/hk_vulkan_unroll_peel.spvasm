@@ -1,0 +1,69 @@
+; Copyright 2026 Aurora Silicon
+; SPDX-License-Identifier: MIT
+;
+; dst[gid] = XOR over k = 0 .. N-1 of src[gid + k] << (k & 15), written as a
+; do-while loop with an Unroll hint whose body ends in its only exit:
+;
+;    loop Unroll { acc ^= src[gid + k] << (k & 15); k++; if (k == N) break; }
+;
+; N is specialization constant 0. Assemble with
+;    spirv-as --target-env vulkan1.1 -o hk_vulkan_unroll_peel.spv hk_vulkan_unroll_peel.spvasm
+; and regenerate hk_vulkan_unroll_peel_shaders.h from the result.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %words ArrayStride 4
+               OpDecorate %block Block
+               OpMemberDecorate %block 0 Offset 0
+               OpDecorate %src DescriptorSet 0
+               OpDecorate %src Binding 0
+               OpDecorate %src NonWritable
+               OpDecorate %dst DescriptorSet 0
+               OpDecorate %dst Binding 1
+               OpDecorate %n SpecId 0
+       %void = OpTypeVoid
+       %func = OpTypeFunction %void
+       %bool = OpTypeBool
+       %uint = OpTypeInt 32 0
+      %uint3 = OpTypeVector %uint 3
+   %in_uint3 = OpTypePointer Input %uint3
+        %gid = OpVariable %in_uint3 Input
+      %words = OpTypeRuntimeArray %uint
+      %block = OpTypeStruct %words
+  %ssbo_type = OpTypePointer StorageBuffer %block
+  %ssbo_uint = OpTypePointer StorageBuffer %uint
+        %src = OpVariable %ssbo_type StorageBuffer
+        %dst = OpVariable %ssbo_type StorageBuffer
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+    %uint_15 = OpConstant %uint 15
+          %n = OpSpecConstant %uint 8
+       %main = OpFunction %void None %func
+      %entry = OpLabel
+     %gid_xyz = OpLoad %uint3 %gid
+         %x = OpCompositeExtract %uint %gid_xyz 0
+               OpBranch %header
+     %header = OpLabel
+          %k = OpPhi %uint %uint_0 %entry %k_next %continue
+        %acc = OpPhi %uint %uint_0 %entry %acc_next %continue
+               OpLoopMerge %exit %continue Unroll
+               OpBranch %body
+       %body = OpLabel
+      %index = OpIAdd %uint %x %k
+     %src_at = OpAccessChain %ssbo_uint %src %uint_0 %index
+       %word = OpLoad %uint %src_at
+      %shift = OpBitwiseAnd %uint %k %uint_15
+    %shifted = OpShiftLeftLogical %uint %word %shift
+   %acc_next = OpBitwiseXor %uint %shifted %acc
+     %k_next = OpIAdd %uint %k %uint_1
+       %done = OpIEqual %bool %k_next %n
+               OpBranchConditional %done %exit %continue
+   %continue = OpLabel
+               OpBranch %header
+       %exit = OpLabel
+     %dst_at = OpAccessChain %ssbo_uint %dst %uint_0 %x
+               OpStore %dst_at %acc_next
+               OpReturn
+               OpFunctionEnd

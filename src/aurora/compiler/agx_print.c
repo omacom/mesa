@@ -163,6 +163,9 @@ agx_print_instr(const agx_instr *I, FILE *fp)
    if (I->saturate)
       fprintf(fp, ".sat");
 
+   if (I->round_toward_zero)
+      fprintf(fp, ".rtz");
+
    if (I->last)
       fprintf(fp, ".last");
 

@@ -207,16 +207,6 @@ bool hk_pack_fusion_fits_run_limit(uint64_t run_work, unsigned run_loops,
  * buffers must pack. */
 bool hk_pack_admits_strong_tail(enum hk_pack_boundary boundary);
 
-/* Whether streams with global atomics may be packed, before the check of the
- * device's other kernel queues: with `serial_kernel` (G16G, whose kernel
- * runs a VM's compute commands one after another on one firmware queue) by
- * default and unless HK_PACK_ATOMICS (`opt`) says no; otherwise only when
- * `opt` says yes and the queue has a single kernel queue (`queues`). `opt`
- * takes debug_parse_bool_option()'s values plus "on" and "off"; any other
- * value keeps the default. */
-bool hk_pack_atomics_choice(bool serial_kernel, const char *opt,
-                            unsigned queues);
-
 /* Whether `cs` is a clean single-dispatch compute stream eligible to
  * participate as producer or consumer in submit-time compute pair fusion. */
 bool hk_compute_pair_stream_eligible(const struct hk_cs *cs);

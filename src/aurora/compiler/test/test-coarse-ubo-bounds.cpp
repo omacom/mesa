@@ -564,6 +564,115 @@ TEST(UboGranuleZeroPage, Collapses64BGranulesAndRespectsBoundaryEdges)
 
       ralloc_free(b.shader);
    }
+
+   /* 3. Dynamic-offset aligned UBO granule collapse (64B ishl-6, 16B imul-0x50
+    * + iadd-0x10) plus negative guards (non-16B-aligned stride, sign_extend=1,
+    * check_off past granule_B). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ubo granule dyn aligned");
+      b.shader->info.internal = false;
+
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, d0, 0),
+                                             nir_channel(&b, d0, 1));
+      nir_def *size = nir_channel(&b, d0, 2);
+
+      const enum gl_access_qualifier ubo64 =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ACCESS_CAN_SPECULATE |
+                                    ACCESS_UBO_GRANULE_64_AGX);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+
+      /* (a) 64B-aligned dynamic index (tid << 6): 4 vec4s = 16 bounds_agx. */
+      nir_def *idx64 = nir_ishl_imm(&b, tid, 6);
+      nir_def *rem64 = nir_usub_sat(&b, size, idx64);
+      for (unsigned v = 0; v < 4; ++v) {
+         const unsigned field =
+            AGX_NIR_MEMORY_INDEX_BYTES |
+            ((v * 16u) << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         nir_def *ld = nir_load_constant_agx(
+            &b, 4, 32, base, idx64, .access = ubo64, .base = (int)field,
+            .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *w = nir_bounds_agx(&b, nir_channel(&b, ld, c),
+                                        nir_imm_int(&b, v * 16u + c * 4u + 4u),
+                                        rem64);
+            acc = nir_iadd(&b, acc, w);
+         }
+      }
+
+      /* (b) 16B-aligned dynamic index (tid * 0x50 + 0x10): 1 vec4 = 4 checks. */
+      nir_def *idx16 = nir_iadd_imm(&b, nir_imul_imm(&b, tid, 0x50), 0x10);
+      nir_def *rem16 = nir_usub_sat(&b, size, idx16);
+      nir_def *ld16 = nir_load_constant_agx(
+         &b, 4, 32, base, idx16, .access = ubo64,
+         .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+         .sign_extend = 0);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *w = nir_bounds_agx(&b, nir_channel(&b, ld16, c),
+                                     nir_imm_int(&b, c * 4u + 4u), rem16);
+         acc = nir_iadd(&b, acc, w);
+      }
+
+      /* Negative (c): 4B-aligned stride (tid * 12) -> must NOT collapse. */
+      nir_def *idx12 = nir_imul_imm(&b, tid, 12);
+      nir_def *rem12 = nir_usub_sat(&b, size, idx12);
+      nir_def *ld12 = nir_load_constant_agx(
+         &b, 4, 32, base, idx12, .access = ubo64,
+         .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+         .sign_extend = 0);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *w = nir_bounds_agx(&b, nir_channel(&b, ld12, c),
+                                     nir_imm_int(&b, c * 4u + 4u), rem12);
+         acc = nir_iadd(&b, acc, w);
+      }
+
+      /* Negative (d): sign_extend=1 on dynamic index -> must NOT collapse. */
+      nir_def *ld_se = nir_load_constant_agx(
+         &b, 4, 32, base, idx64, .access = ubo64,
+         .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+         .sign_extend = 1);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *w = nir_bounds_agx(&b, nir_channel(&b, ld_se, c),
+                                     nir_imm_int(&b, c * 4u + 4u), rem64);
+         acc = nir_iadd(&b, acc, w);
+      }
+
+      /* Negative (e): checks straddling a 16B granule boundary ({12,16,20,24})
+       * -> must NOT collapse. */
+      nir_def *ld_past = nir_load_constant_agx(
+         &b, 4, 32, base, idx16, .access = ubo64,
+         .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+         .sign_extend = 0);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *w = nir_bounds_agx(&b, nir_channel(&b, ld_past, c),
+                                     nir_imm_int(&b, c * 4u + 12u), rem16);
+         acc = nir_iadd(&b, acc, w);
+      }
+
+      nir_store_global(&b, acc, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 32u);
+      EXPECT_TRUE(agx_nir_opt_ubo_granule_zero_page(b.shader));
+      nir_validate_shader(b.shader, "after dynamic ubo granule zero page");
+      /* 20 valid checks dropped (16 + 4); 12 negative controls preserved. */
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 12u);
+
+      /* End-to-end compilation succeeds cleanly. */
+      struct agx_shader_key key = make_g17p_key();
+      key.no_preamble = true;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(CoarseUboBounds, PeelsUsubSatWindowAndMergesDuplicateDesc)
@@ -1005,6 +1114,381 @@ TEST(CoarseUboBounds, WordBoundsGranule64UpperBoundNoOob)
       EXPECT_TRUE(checked_sum);
 
       ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, FastOutsSkipMetadataWhenInapplicable)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fastout_wave3_plain");
+   b.shader->info.internal = false;
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *y = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *sum = nir_iadd(&b, x, y);
+   nir_store_global(&b, sum, base, .align_mul = 4);
+   nir_validate_shader(b.shader, "before wave3 fastouts");
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds(b.shader, NULL, false));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_share_diamond_guarded_loads(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_narrow_u8_fadd_tree(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_half_bitfield_extract(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_narrow_signed_half(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   ralloc_free(b.shader);
+}
+
+static nir_def *
+emit_test_txl(nir_builder *b, nir_def *u, nir_def *v, nir_def *lod,
+              nir_def *tex_off, nir_def *samp)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(b, u, v));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+static unsigned
+count_ifs_in_cf_list(struct exec_list *list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += 1 + count_ifs_in_cf_list(&nif->then_list) +
+              count_ifs_in_cf_list(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += count_ifs_in_cf_list(&loop->body);
+      }
+   }
+   return n;
+}
+
+TEST(BatchRaymarchTex, BatchesDeepTxlLadderAndRejectsShallowOrDependent)
+{
+   /* 8-step nested raymarch ladder -> 2 batched blocks with batch_size=4. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch ladder 8");
+      /* A successful pass must also account for the untouched preamble. */
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre));
+      nir_store_preamble(&pb, nir_imm_float(&pb, 0.5f), .base = 0);
+      nir_metadata_require(pre, nir_metadata_block_index);
+
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *z = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *dv = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dz = nir_load_preamble(&b, 1, 32, .base = 20);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 24);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 32);
+      nir_def *imm_true = nir_imm_true(&b);
+
+      constexpr unsigned STEPS = 8;
+      nir_if *ifs[STEPS] = {};
+      nir_def *step_u[STEPS] = {}, *step_v[STEPS] = {}, *step_z[STEPS] = {};
+      for (unsigned i = 0; i < STEPS; ++i) {
+         u = nir_fadd(&b, u, du);
+         v = nir_fadd(&b, v, dv);
+         z = nir_fadd(&b, z, dz);
+         nir_def *t = emit_test_txl(&b, u, v, lod, tex_off, samp);
+         nir_def *hit = nir_flt(&b, z, nir_channel(&b, t, 0));
+         step_u[i] = u;
+         step_v[i] = v;
+         step_z[i] = z;
+         ifs[i] = nir_push_if(&b, hit);
+         nir_push_else(&b, ifs[i]);
+      }
+
+      nir_def *res_u = u, *res_v = v, *res_z = z;
+      nir_def *res_hit = nir_imm_false(&b);
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res_u = nir_if_phi(&b, step_u[i], res_u);
+         res_v = nir_if_phi(&b, step_v[i], res_v);
+         res_z = nir_if_phi(&b, step_z[i], res_z);
+         res_hit = nir_if_phi(&b, imm_true, res_hit);
+      }
+
+      nir_def *out =
+         nir_vec4(&b, res_u, res_v, res_z,
+                  nir_bcsel(&b, res_hit, nir_imm_float(&b, 1.0f),
+                            nir_imm_float(&b, 0.0f)));
+      nir_store_global(&b, out, dst, .align_mul = 4);
+
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 8u);
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_TRUE(progress);
+      EXPECT_TRUE(pre->valid_metadata & nir_metadata_block_index);
+      nir_validate_shader(b.shader, "raymarch ladder 8");
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: shallow 2-step ladder must not be touched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch shallow 2");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *t0 = emit_test_txl(&b, u, v, lod, tex_off, samp);
+      nir_if *if0 = nir_push_if(&b, nir_flt(&b, u, nir_channel(&b, t0, 0)));
+      nir_push_else(&b, if0);
+      nir_def *u1 = nir_fadd(&b, u, du);
+      nir_def *t1 = emit_test_txl(&b, u1, v, lod, tex_off, samp);
+      nir_if *if1 = nir_push_if(&b, nir_flt(&b, u1, nir_channel(&b, t1, 0)));
+      nir_push_else(&b, if1);
+      nir_pop_if(&b, if1);
+      nir_def *r1 = nir_if_phi(&b, u1, zero);
+      nir_pop_if(&b, if0);
+      nir_def *r0 = nir_if_phi(&b, u, r1);
+      nir_store_global(&b, r0, dst, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_FALSE(progress);
+      nir_validate_shader(b.shader, "raymarch shallow 2");
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: dependent step txl (coord uses previous txl.x) must not merge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch dependent");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 24);
+
+      nir_if *ifs[5] = {};
+      nir_def *su[5] = {};
+      for (unsigned i = 0; i < 5; ++i) {
+         nir_def *t = emit_test_txl(&b, u, v, lod, tex_off, samp);
+         u = nir_fadd(&b, u, nir_channel(&b, t, 0)); /* dependent! */
+         su[i] = u;
+         ifs[i] = nir_push_if(&b, nir_flt(&b, u, nir_imm_float(&b, 0.5f)));
+         nir_push_else(&b, ifs[i]);
+      }
+      nir_def *res = u;
+      for (int i = 4; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, su[i], res);
+      }
+      nir_store_global(&b, res, dst, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_FALSE(progress);
+      nir_validate_shader(b.shader, "raymarch dependent");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, UboGranuleZeroPageUnwrapsConstUsubSatAndBoundsLt)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "const ubo usub_sat + bounds_lt");
+   b.shader->info.internal = false;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *desc = emit_ubo_desc(&b, tbl, 0);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                          nir_channel(&b, desc, 1));
+   nir_def *size = nir_channel(&b, desc, 2);
+
+   /* vec4 load at offset 16..31 (inside granule 0 = [0, 64)):
+    * ch0 uses bounds_lt_agx(..., 16, size), ch1..3 use bounds_agx(..., 1/5/9,
+    * usub_sat(size, 20)). All four share canonical bound = size, granule = 0. */
+   nir_def *vec = nir_load_constant_agx(
+      &b, 4, 32, base, nir_imm_int(&b, 1),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_UBO_GRANULE_64_AGX),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+   nir_def *rem20 = nir_usub_sat(&b, size, nir_imm_int(&b, 20));
+   nir_def *c0 =
+      nir_bounds_lt_agx(&b, nir_channel(&b, vec, 0), nir_imm_int(&b, 16), size);
+   nir_def *c1 =
+      nir_bounds_agx(&b, nir_channel(&b, vec, 1), nir_imm_int(&b, 1), rem20);
+   nir_def *c2 =
+      nir_bounds_agx(&b, nir_channel(&b, vec, 2), nir_imm_int(&b, 5), rem20);
+   nir_def *c3 =
+      nir_bounds_agx(&b, nir_channel(&b, vec, 3), nir_imm_int(&b, 9), rem20);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, c0, c1), nir_iadd(&b, c2, c3));
+
+   /* Negative test: check_off + const_sub = 65 crosses out of granule 0. */
+   nir_def *vec2 = nir_load_constant_agx(
+      &b, 2, 32, base, nir_imm_int(&b, 0),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_UBO_GRANULE_64_AGX),
+      .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *rem64 = nir_usub_sat(&b, size, nir_imm_int(&b, 64));
+   nir_def *n0 =
+      nir_bounds_agx(&b, nir_channel(&b, vec2, 0), nir_imm_int(&b, 1), rem64);
+   nir_def *n1 =
+      nir_bounds_agx(&b, nir_channel(&b, vec2, 1), nir_imm_int(&b, 5), rem64);
+
+   nir_store_global(&b, nir_iadd(&b, sum, nir_iadd(&b, n0, n1)),
+                    nir_load_preamble(&b, 1, 64, .base = 32), .align_mul = 4);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_ubo_granule_zero_page);
+   EXPECT_TRUE(progress);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "const ubo usub_sat + bounds_lt");
+
+   /* vec's 4 checks collapsed (0 remaining), while vec2's 2 cross-granule
+    * checks stay untouched. */
+   unsigned remaining = 0;
+   nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_bounds_agx || alu->op == nir_op_bounds_lt_agx)
+            remaining++;
+      }
+   }
+   EXPECT_EQ(remaining, 2u);
+   ralloc_free(b.shader);
+
+   /* Regression: inside @preamble, load_preamble(base=16) reads caller input
+    * uniforms even if @preamble also writes store_preamble(..., base=16).
+    * Must never recurse back into @preamble or treat input slot 16 as a UBO
+    * descriptor size. */
+   {
+      nir_builder b2 = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "preamble self-slot no cycle");
+      b2.shader->info.internal = false;
+      nir_function_impl *pre = nir_shader_get_preamble(b2.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre));
+      nir_def *in_sz = nir_load_preamble(&pb, 1, 32, .base = 16);
+      nir_def *pbase = nir_load_preamble(&pb, 1, 64, .base = 20);
+      nir_def *v = nir_load_constant_agx(
+         &pb, 2, 32, pbase, nir_imm_int(&pb, 0),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *rem = nir_usub_sat(&pb, in_sz, nir_imm_int(&pb, 16));
+      nir_def *r0 =
+         nir_bounds_agx(&pb, nir_channel(&pb, v, 0), nir_imm_int(&pb, 1), rem);
+      nir_def *r1 =
+         nir_bounds_agx(&pb, nir_channel(&pb, v, 1), nir_imm_int(&pb, 5), rem);
+      nir_store_preamble(&pb, nir_iadd(&pb, r0, r1), .base = 16);
+      nir_store_preamble(&pb, rem, .base = 16);
+
+      nir_store_global(&b2, nir_load_preamble(&b2, 1, 32, .base = 16),
+                       nir_load_preamble(&b2, 1, 64, .base = 32),
+                       .align_mul = 4);
+
+      bool p2 = false;
+      NIR_PASS(p2, b2.shader, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_FALSE(p2);
+      nir_validate_shader(b2.shader, "preamble self-slot no cycle");
+      ralloc_free(b2.shader);
+   }
+
+   /* Dynamic UBO load whose granule offset sits in the dynamic index
+    * (e.g. idx = base_idx + 1 with base=2, byte_off=0, checks 20..32 against
+    * usub_sat(desc.z, elem * 80)) collapses cleanly on granule 16. */
+   {
+      nir_builder b3 = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "dyn ubo indexed granule");
+      nir_def *root = nir_load_preamble(&b3, 1, 64, .base = 0);
+      nir_def *desc = nir_load_constant_agx(
+         &b3, 4, 32, root, nir_imm_int(&b3, 132),
+         .access = (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                              ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *elem = nir_load_preamble(&b3, 1, 32, .base = 8);
+      nir_def *sub = nir_imul_imm(&b3, elem, 80);
+      nir_def *rem = nir_usub_sat(&b3, nir_channel(&b3, desc, 2), sub);
+      nir_def *base = nir_pack_64_2x32_split(&b3, nir_channel(&b3, desc, 0),
+                                             nir_channel(&b3, desc, 1));
+      nir_def *idx = nir_iadd_imm(&b3, nir_imul_imm(&b3, elem, 5), 1);
+      nir_def *v = nir_load_constant_agx(
+         &b3, 4, 32, base, idx,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *c0 =
+         nir_bounds_agx(&b3, nir_channel(&b3, v, 0), nir_imm_int(&b3, 20), rem);
+      nir_def *c1 =
+         nir_bounds_agx(&b3, nir_channel(&b3, v, 1), nir_imm_int(&b3, 24), rem);
+      nir_def *c2 =
+         nir_bounds_agx(&b3, nir_channel(&b3, v, 2), nir_imm_int(&b3, 28), rem);
+      nir_def *c3 =
+         nir_bounds_agx(&b3, nir_channel(&b3, v, 3), nir_imm_int(&b3, 32), rem);
+      nir_store_global(&b3, nir_vec4(&b3, c0, c1, c2, c3),
+                       nir_load_preamble(&b3, 1, 64, .base = 16),
+                       .align_mul = 4);
+
+      bool p3 = false;
+      NIR_PASS(p3, b3.shader, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_TRUE(p3);
+      nir_validate_shader(b3.shader, "dyn ubo indexed granule");
+      unsigned bounds_left = 0;
+      nir_foreach_block(block, b3.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_bounds_agx)
+               bounds_left++;
+         }
+      }
+      EXPECT_EQ(bounds_left, 0u);
+      ralloc_free(b3.shader);
    }
 }
 

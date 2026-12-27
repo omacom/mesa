@@ -42,9 +42,26 @@
 #define EARLY VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT
 
 static unsigned translations, backends, shader_destroys, live_nir;
+static unsigned fail_backend, off_thread;
+static thrd_t creator;
 static nir_shader *tracked_nir[64];
 static VkResult backend_result = VK_SUCCESS;
 static unsigned fail_translation;
+static unsigned reject_expansions, expansion_checks;
+
+bool __real_hk_rt_inlining_fits(nir_shader *, uint32_t);
+bool __wrap_hk_rt_inlining_fits(nir_shader *, uint32_t);
+
+bool
+__wrap_hk_rt_inlining_fits(nir_shader *nir, uint32_t limit)
+{
+   expansion_checks++;
+   if (reject_expansions) {
+      reject_expansions--;
+      return false;
+   }
+   return __real_hk_rt_inlining_fits(nir, limit);
+}
 
 VkResult __real_vk_pipeline_shader_stage_to_nir(
    struct vk_device *, VkPipelineCreateFlags2KHR,
@@ -116,8 +133,16 @@ __wrap_hk_compile_shader(struct hk_device *dev,
                          const VkAllocationCallbacks *alloc,
                          struct hk_api_shader **out)
 {
-   backends++;
+   unsigned call = __atomic_add_fetch(&backends, 1, __ATOMIC_RELAXED);
+   if (dev->rt_compile_queue_ok && !thrd_equal(creator, thrd_current())) {
+      CHECK(!alloc);
+      CHECK(info->robustness->storage_buffers ==
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
+      __atomic_add_fetch(&off_thread, 1, __ATOMIC_RELAXED);
+   }
    ralloc_free(info->nir);
+   if (call == fail_backend)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (backend_result != VK_SUCCESS)
       return backend_result;
    *out = calloc(1, sizeof(**out));
@@ -532,9 +557,11 @@ static void
 check_rt_library_overflow_and_nulls(void)
 {
    /* Positive control: valid library creation and linking succeed. */
+   const unsigned live_before = live_nir;
    VkRayTracingPipelineCreateInfoKHR lib_ci = info(LIB);
    VkPipeline real_lib = VK_NULL_HANDLE;
    CHECK(create(VK_NULL_HANDLE, &lib_ci, &real_lib) == VK_SUCCESS);
+   CHECK(live_nir == live_before + 1);
 
    VkPipelineLibraryCreateInfoKHR valid_libs = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
@@ -550,7 +577,22 @@ check_rt_library_overflow_and_nulls(void)
 
    VkPipeline linked = VK_NULL_HANDLE;
    CHECK(create(VK_NULL_HANDLE, &link_ci, &linked) == VK_SUCCESS);
+   /* Executable pipelines drop their reference to imported library NIR
+    * immediately after linking, while the source library retains its NIR. */
+   struct hk_ray_tracing_pipeline *linked_obj =
+      hk_ray_tracing_pipeline_from_handle(linked);
+   CHECK(linked_obj->stage_count == 1 && linked_obj->stages[0]->nir == NULL);
+   CHECK(hk_ray_tracing_pipeline_from_handle(real_lib)->stages[0]->ref_cnt == 1);
+   CHECK(hk_ray_tracing_pipeline_from_handle(real_lib)->stages[0]->nir != NULL);
    destroy(linked);
+
+   /* Standalone executable pipeline releases its stage NIR before returning. */
+   VkRayTracingPipelineCreateInfoKHR standalone_ci = info(0);
+   VkPipeline standalone = VK_NULL_HANDLE;
+   CHECK(create(VK_NULL_HANDLE, &standalone_ci, &standalone) == VK_SUCCESS);
+   CHECK(hk_ray_tracing_pipeline_from_handle(standalone)->stages[0]->nir == NULL);
+   CHECK(live_nir == live_before + 1); /* only real_lib still holds NIR */
+   destroy(standalone);
 
    /* Negative control A: 32-bit stage_count / group_count overflow across
     * linked libraries must fail cleanly instead of wrapping calloc to 0 and
@@ -645,6 +687,77 @@ check_rt_library_overflow_and_nulls(void)
    destroy(real_lib);
 }
 
+/* Exercise the retry without materializing a million instructions. */
+static void
+check_rt_expansion_retry(void)
+{
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   VkPipeline pipe;
+   const unsigned before = backends;
+
+   expansion_checks = 0;
+   reject_expansions = 1;
+   CHECK(create(VK_NULL_HANDLE, &ci, &pipe) == VK_SUCCESS);
+   CHECK(expansion_checks == 2 && backends == before + 1);
+   destroy(pipe);
+
+   expansion_checks = 0;
+   reject_expansions = 2;
+   CHECK(create(VK_NULL_HANDLE, &ci, &pipe) == VK_ERROR_OUT_OF_HOST_MEMORY);
+   CHECK(expansion_checks == 2 && backends == before + 1);
+   CHECK(pipe == VK_NULL_HANDLE && live_nir == 0);
+}
+
+static void
+check_parallel_raygen(void)
+{
+   creator = thrd_current();
+   CHECK(util_queue_init(&dev.rt_compile_queue, "rt-test", 1, 3, 0, &dev));
+   dev.rt_compile_queue_ok = true;
+   mtx_init(&dev.reopt.pause_mtx, mtx_plain);
+   cnd_init(&dev.reopt.pause_cnd);
+   dev.reopt.pause_count = 0;
+   dev.reopt.initialized = true;
+
+   VkRayTracingShaderGroupCreateInfoKHR groups[] = {group, group, group, group};
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.groupCount = ARRAY_SIZE(groups);
+   ci.pGroups = groups;
+   VkPipeline pipe;
+
+   /* A failure between successful jobs must drain the queue, free all
+    * successful outputs, resume reopt, and leave the device ready. */
+   const unsigned before = shader_destroys;
+   fail_backend = backends + 2;
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                        1, &ci, NULL, &pipe) ==
+         VK_ERROR_OUT_OF_HOST_MEMORY);
+   CHECK(!pipe && off_thread == 4 && shader_destroys == before + 3);
+   CHECK(live_nir == 0 && dev.reopt.pause_count == 0);
+   fail_backend = 0;
+
+   /* Multi-raygen parallel compilation succeeds and preserves group slots. */
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                        1, &ci, NULL, &pipe) == VK_SUCCESS);
+   struct hk_ray_tracing_pipeline *p = hk_ray_tracing_pipeline_from_handle(pipe);
+   CHECK(off_thread == 8 && p->kernel_count == 4 && dev.reopt.pause_count == 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      CHECK(p->kernels[i].shader);
+      CHECK(p->kernels[i].raygen_handle_index == p->groups[i].handle.index);
+   }
+   p->base.ops->destroy(&dev.vk, &p->base, NULL);
+   CHECK(shader_destroys == before + 7 && live_nir == 0);
+
+   /* Application allocation callbacks must stay on the caller. */
+   CHECK(create(VK_NULL_HANDLE, &ci, &pipe) == VK_SUCCESS);
+   destroy(pipe);
+   CHECK(off_thread == 8 && shader_destroys == before + 11);
+   dev.reopt.initialized = false;
+   cnd_destroy(&dev.reopt.pause_cnd);
+   mtx_destroy(&dev.reopt.pause_mtx);
+   util_queue_destroy(&dev.rt_compile_queue);
+   dev.rt_compile_queue_ok = false;
+}
 static void
 check_rt_binary_load_and_api_null_guards(void)
 {
@@ -676,6 +789,24 @@ check_rt_binary_load_and_api_null_guards(void)
    /* Positive control: createInfoCount == 0 with NULL arrays succeeds. */
    CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
                                          0, NULL, &alloc, NULL) == VK_SUCCESS);
+
+   /* All pipeline work completes on the calling thread. A deferral
+    * request changes the success code only, never a failure. */
+   VkDeferredOperationKHR op;
+   CHECK(vk_common_CreateDeferredOperationKHR(device, &alloc, &op) == VK_SUCCESS);
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &ci,
+                                         &alloc, &pipe) ==
+         VK_OPERATION_NOT_DEFERRED_KHR);
+   CHECK(pipe != VK_NULL_HANDLE);
+   CHECK(vk_common_GetDeferredOperationResultKHR(device, op) == VK_SUCCESS);
+   destroy(pipe);
+   VkRayTracingPipelineCreateInfoKHR broken = ci;
+   broken.pStages = NULL;
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &broken,
+                                         &alloc, &pipe) ==
+         VK_ERROR_INITIALIZATION_FAILED);
+   CHECK(pipe == VK_NULL_HANDLE);
+   vk_common_DestroyDeferredOperationKHR(device, op, &alloc);
 
    /* Capture a valid 1-raygen executable pipeline binary, then tamper with
     * kernel_count = 0 (truncating the serialized kernel) and verify
@@ -872,6 +1003,8 @@ main(int argc, char **argv)
    check_rt_replay_handle_overread_and_zeropage();
    check_rt_group_handle_bounds_and_stack_size();
    check_rt_library_overflow_and_nulls();
+   check_parallel_raygen();
+   check_rt_expansion_retry();
    check_rt_binary_load_and_api_null_guards();
    serialized = 0;
    restored = 0;
@@ -980,8 +1113,16 @@ main(int argc, char **argv)
                   p->kernels[0].raygen_handle_index);
          CHECK(!memcmp(r->groups, p->groups,
                        p->group_count * sizeof(p->groups[0])));
-         CHECK(r->stages[0]->nir->info.stage ==
-               vk_to_mesa_shader_stage(stages[st]));
+         CHECK(r->stages[0]->stage == vk_to_mesa_shader_stage(stages[st]));
+         if (library) {
+            CHECK(p->stages[0]->nir != NULL);
+            CHECK(r->stages[0]->nir != NULL &&
+                  r->stages[0]->nir->info.stage ==
+                     vk_to_mesa_shader_stage(stages[st]));
+         } else {
+            CHECK(p->stages[0]->nir == NULL);
+            CHECK(r->stages[0]->nir == NULL);
+         }
          /* A restored library can still supply NIR to a subsequent executable. */
          if (library) {
             VkPipelineLibraryCreateInfoKHR libs = {

@@ -342,6 +342,22 @@ vertex_output_slot(nir_intrinsic_instr *i)
    return nir_intrinsic_io_semantics(i).location + nir_src_as_uint(i->src[2]);
 }
 
+/* nir_opt_varyings marks clip distances with no fragment consumer as
+ * no_varying. Keep their fixed raster planes, but omit the duplicate user
+ * words from both the UVS and the shared arena. Cull distances can follow
+ * clip distances in the same slot and have no fixed plane. */
+static bool
+fixed_clip_only(nir_intrinsic_instr *i, unsigned slot, unsigned clips)
+{
+   if ((slot != VARYING_SLOT_CLIP_DIST0 && slot != VARYING_SLOT_CLIP_DIST1) ||
+       !nir_intrinsic_io_semantics(i).no_varying)
+      return false;
+
+   const unsigned end = nir_intrinsic_component(i) +
+                        util_last_bit(nir_intrinsic_write_mask(i));
+   return 4 * (slot - VARYING_SLOT_CLIP_DIST0) + end <= clips;
+}
+
 /* Plane (UVS word) of the first component of a per-vertex output slot. */
 static unsigned
 first_plane(const struct agx_m5_mesh_varyings *varyings, unsigned slot)
@@ -384,10 +400,15 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
          agx_mesh_spill_store(b, layout->spill, layer, nir_iadd_imm(b, element,
             vertex_plane_address(layout, layout->varyings->lv_first)), 4);
       }
-      u_foreach_bit(c,nir_intrinsic_write_mask(i)) {
-         nir_def *address=nir_iadd_imm(b,element,
-            vertex_plane_address(layout,first+component+c));
-         agx_mesh_spill_store(b, layout->spill,nir_channel(b,value,c),address, 4);
+      const bool fixed_only =
+         fixed_clip_only(i, slot, layout->varyings->clip_distance_count);
+      u_foreach_bit(c, nir_intrinsic_write_mask(i)) {
+         if (!fixed_only) {
+            nir_def *address = nir_iadd_imm(b, element,
+               vertex_plane_address(layout, first + component + c));
+            agx_mesh_spill_store(b, layout->spill, nir_channel(b, value, c),
+                                 address, 4);
+         }
          if (slot == VARYING_SLOT_CLIP_DIST0 ||
              slot == VARYING_SLOT_CLIP_DIST1) {
             const unsigned clip =
@@ -548,7 +569,8 @@ agx_m5_mesh_gather_varyings(const nir_shader *s,
                                  util_last_bit(nir_intrinsic_write_mask(i));
             if (end > 4)
                return false;
-            varyings->components[slot] = MAX2(varyings->components[slot], end);
+            if (!fixed_clip_only(i, slot, varyings->clip_distance_count))
+               varyings->components[slot] = MAX2(varyings->components[slot], end);
          }
       }
    }
@@ -1108,8 +1130,9 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
                   return false;
                if(slot==VARYING_SLOT_POS) {
                   if(bits!=32)return false;
-               } else if(!varyings->components[slot] ||
-                         end>varyings->components[slot]) {
+               } else if (!fixed_clip_only(i, slot, varyings->clip_distance_count) &&
+                          (!varyings->components[slot] ||
+                           end > varyings->components[slot])) {
                   return false;
                }
                break;
@@ -1504,7 +1527,9 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    nir_def *selector[M5_MESH_MAX_PLANES] = {NULL};
    if (varyings->dynamic) {
       for (unsigned slot = 0; slot < 64; ++slot) {
-         if (!varyings->components[slot])
+         /* Point size has a fixed word after the user words; only the user
+          * words move with the fragment shader's layout. */
+         if (!varyings->components[slot] || slot == VARYING_SLOT_PSIZ)
             continue;
          nir_def *base = nir_u2u32(&b, nir_load_uvs_index_agx(&b,
             .io_semantics = {.location = slot, .num_slots = 1}));

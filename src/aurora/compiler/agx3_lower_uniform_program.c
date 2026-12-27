@@ -18,10 +18,15 @@ agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs)
       uint64_t use[8], def[8], live[8];
       bool present;
    };
+   struct uniform_block stack_blocks[32];
    struct uniform_block *blocks =
-      calloc(ctx->num_blocks, sizeof(*blocks));
+      ctx->num_blocks <= ARRAY_SIZE(stack_blocks)
+         ? stack_blocks
+         : calloc(ctx->num_blocks, sizeof(*blocks));
    if (!blocks)
       return false;
+   if (blocks == stack_blocks)
+      memset(stack_blocks, 0, ctx->num_blocks * sizeof(*blocks));
 
    unsigned count = 0;
    agx_foreach_block(ctx, block) {
@@ -106,12 +111,14 @@ agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs)
           blocks[agx_start_block(ctx)->index].live,
           &ctx->out->agx3_preamble_inputs))
       goto fail;
-   free(blocks);
+   if (blocks != stack_blocks)
+      free(blocks);
    *has_inputs = inputs;
    return true;
 
 fail:
-   free(blocks);
+   if (blocks != stack_blocks)
+      free(blocks);
    return false;
 }
 
@@ -285,15 +292,52 @@ agx3_lower_uniform_program(agx_context *ctx)
        !ctx->is_preamble || !ctx->alloc)
       return false;
 
-   agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
-   agx_block **blocks = rzalloc_array(ctx, agx_block *, ctx->alloc);
-   unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
+   bool has_candidate_store = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_UNIFORM_STORE || I->nr_srcs != 2 ||
+          (I->mask != 1 && I->mask != 3 && I->mask != 7 && I->mask != 15))
+         continue;
+      const unsigned count = util_bitcount(I->mask);
+      const agx_index value = I->src[0], index = I->src[1];
+      if (value.type == AGX_INDEX_NORMAL && value.size == AGX_SIZE_32 &&
+          agx_channels(value) == count && !value.memory && !value.abs &&
+          !value.neg && index.type == AGX_INDEX_IMMEDIATE &&
+          index.value <= 128 - 2 * count && !(index.value & 1) &&
+          !index.abs && !index.neg) {
+         has_candidate_store = true;
+         break;
+      }
+   }
+   if (!has_candidate_store)
+      return false;
+
+   agx_instr *stack_defs[1024];
+   agx_block *stack_blocks[1024];
+   unsigned stack_uses[1024];
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
+   agx_block **blocks = ctx->alloc <= ARRAY_SIZE(stack_blocks)
+                           ? stack_blocks
+                           : calloc(ctx->alloc, sizeof(*blocks));
+   unsigned *uses = ctx->alloc <= ARRAY_SIZE(stack_uses)
+                       ? stack_uses
+                       : calloc(ctx->alloc, sizeof(*uses));
    if (!defs || !blocks || !uses) {
-      ralloc_free(defs);
-      ralloc_free(blocks);
-      ralloc_free(uses);
+      if (uses != stack_uses)
+         free(uses);
+      if (blocks != stack_blocks)
+         free(blocks);
+      if (defs != stack_defs)
+         free(defs);
       return false;
    }
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
+   if (blocks == stack_blocks)
+      memset(stack_blocks, 0, ctx->alloc * sizeof(*blocks));
+   if (uses == stack_uses)
+      memset(stack_uses, 0, ctx->alloc * sizeof(*uses));
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          agx_foreach_ssa_dest(I, d) {
@@ -394,8 +438,11 @@ agx3_lower_uniform_program(agx_context *ctx)
          progress = true;
       }
    }
-   ralloc_free(defs);
-   ralloc_free(blocks);
-   ralloc_free(uses);
+   if (uses != stack_uses)
+      free(uses);
+   if (blocks != stack_blocks)
+      free(blocks);
+   if (defs != stack_defs)
+      free(defs);
    return progress;
 }

@@ -164,6 +164,14 @@ struct spirv_to_nir_options {
     * vkd3d-proton
     */
    bool store_dxbc_dxil_hashes;
+
+   /* If non-zero, OpStore of a constant 1D scalar array of at least this many
+    * bytes to SSBO, physical SSBO, or workgroup memory is lowered to a
+    * non-unrolled loop reading from shader->constant_data via load_constant
+    * instead of unrolling per-element scalar stores. Drivers enabling this
+    * must support nir_intrinsic_load_constant for the shader stage.
+    */
+   uint32_t large_constant_store_threshold_bytes;
 };
 
 enum spirv_verify_result {

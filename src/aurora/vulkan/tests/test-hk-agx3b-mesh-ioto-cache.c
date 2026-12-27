@@ -19,6 +19,7 @@
 
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx_vdm_hal200_direct_draw_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -212,6 +213,7 @@ fixture_init(struct test_fixture *f)
 static void
 fixture_fini(struct test_fixture *f)
 {
+   vk_free(&f->pool.vk.alloc, f->pool.mesh_bodies);
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->mesh_linked);
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->obj_linked);
    util_dynarray_fini(&f->cmd.large_bos);
@@ -372,14 +374,79 @@ test_mesh_and_object_loader_caching(void)
    m_ranges[0].address = f.dev.rodata.mesh_launch_indices + 4;
    assert_matches_fresh(&f, m_va2, m_len2, &f.mesh_s, &f.mesh_linked,
                         m_ranges, 3, false, false);
-   cmd->state.gfx.mesh.launch = 0;
 
-   /* 8. Command-buffer reset clears all 3 g17p_ioto slots and mesh upload
-    *    caches cleanly, while cached loaders on linked shaders survive. */
+   /* 7c. 4-entry per-stage LRU Ioto cache reuses previously emitted programs
+    *     across alternating draws with 0 bytes emitted and 0 arena growth. */
+   const uint32_t cursor_before_lru = cmd->ioto.cursor;
+   cmd->state.gfx.root = root0;
+   cmd->state.gfx.mesh.launch = 0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va0);
+   cmd->state.gfx.root = root1;
+   cmd->state.gfx.mesh.launch = 0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va1);
+   cmd->state.gfx.mesh.launch = 1;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va2);
+   CHECK(cmd->ioto.programs == 5);
+   CHECK(cmd->ioto.cursor == cursor_before_lru);
+
+   /* 7d. A 4th distinct state fills the 4-entry cache; all 4 entries hit with
+    *     0 emits. A 5th distinct state evicts the LRU entry (m_va0). */
+   const uint64_t root2 = root0 + 0x800;
+   cmd->state.gfx.root = root2;
+   cmd->state.gfx.mesh.launch = 0;
+   const uint64_t m_va3 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va3 != 0 && m_va3 != m_va0 && m_va3 != m_va1 && m_va3 != m_va2);
+   CHECK(cmd->ioto.programs == 6);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 3);
+   /* Revisit m_va0..m_va3 in order: all 4 hit with 0 new emits; m_va1 becomes
+    * LRU after touching m_va0, m_va2, m_va3. */
+   const uint32_t cursor_4 = cmd->ioto.cursor;
+   cmd->state.gfx.root = root0;
+   cmd->state.gfx.mesh.launch = 0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va0);
+   cmd->state.gfx.root = root1;
+   cmd->state.gfx.mesh.launch = 1;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va2);
+   cmd->state.gfx.root = root2;
+   cmd->state.gfx.mesh.launch = 0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va3);
+   CHECK(cmd->ioto.programs == 6);
+   CHECK(cmd->ioto.cursor == cursor_4);
+
+   /* 5th state evicts m_va1 (LRU), while m_va0/m_va2/m_va3 remain cached. */
+   const uint64_t root3 = root0 + 0xc00;
+   cmd->state.gfx.root = root3;
+   const uint64_t m_va4 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va4 != 0 && m_va4 != m_va3);
+   CHECK(cmd->ioto.programs == 7);
+   const uint32_t cursor_5 = cmd->ioto.cursor;
+   cmd->state.gfx.root = root0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va0);
+   CHECK(cmd->ioto.programs == 7 && cmd->ioto.cursor == cursor_5);
+   cmd->state.gfx.root = root1;
+   cmd->state.gfx.mesh.launch = 0;
+   const uint64_t m_va1_re = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va1_re != 0 && m_va1_re != m_va1);
+   CHECK(cmd->ioto.programs == 8);
+
+   /* 8. Command-buffer reset clears all 3 g17p_ioto slots (including LRU
+    *    history) and mesh upload caches cleanly, while cached loaders survive. */
    hk_reset_cmd_buffer_quiesced(cmd, 0, true);
    CHECK(!cmd->g17p_gfx_caches_used);
    CHECK(cmd->state.gfx.g17p_ioto[0].loader_program == 0);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 0);
    CHECK(cmd->state.gfx.g17p_ioto[2].loader_program == 0);
+   CHECK(cmd->state.gfx.g17p_ioto[2].history_count == 0);
    CHECK(cmd->state.gfx.mesh.last_object_ptr_va == 0);
    CHECK(cmd->state.gfx.mesh.last_g17p_params.va == 0);
    CHECK(count_loaders(&f.mesh_linked) == 1);
@@ -674,13 +741,497 @@ test_mesh_skip_decision_logic(void)
    printf("PASS test_mesh_skip_decision_logic\n");
 }
 
+static void
+test_mesh_cprog_loader_caching(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+
+   /* Populate a realistic external G17P mesh CProg in mesh_s with TPS inputs,
+    * threadgroup memory, and NO rodata (verifying s->bo retention for CProg). */
+   static uint8_t fake_binary[512];
+   memset(fake_binary, 0x0e, sizeof(fake_binary));
+   f.mesh_s.code_ptr = fake_binary;
+   f.mesh_s.code_size = sizeof(fake_binary);
+   f.mesh_s.b.info.binary_size = sizeof(fake_binary);
+   f.mesh_s.b.info.rodata.size_16 = 0;
+   f.mesh_s.b.info.has_preamble = true;
+   f.mesh_s.b.info.preamble_offset = 0;
+   f.mesh_s.b.info.preamble_size = 128;
+   f.mesh_s.b.info.nr_preamble_gprs = 16;
+   f.mesh_s.b.info.agx3_preamble_staging_known = true;
+   f.mesh_s.b.info.agx3_preamble_uniform_inputs = true;
+   f.mesh_s.b.info.agx3_preamble_tps_inputs = true;
+   const uint64_t input_halves[AGX3_CPROG_INPUT_WORDS] = {
+      /* Root pointer at uniform halves 4..7 (two dwords). */
+      UINT64_C(0xf) << 4,
+   };
+   CHECK(agx3_cprog_inputs_init(input_halves,
+                                &f.mesh_s.b.info.agx3_preamble_inputs));
+   f.mesh_s.b.info.preamble_scratch_size =
+      f.mesh_s.b.info.agx3_preamble_inputs.storage_bytes;
+   CHECK(hk_g17p_native_cprog_qualified(&f.mesh_s.b.info));
+
+   const uint64_t root0 = UINT64_C(0x60000000);
+   cmd->state.gfx.root = root0;
+   const uint64_t va0 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(va0 != 0);
+   CHECK(cmd->ioto.programs == 1);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   const uint32_t len0 = cmd->ioto.cursor - (uint32_t)(va0 - f.arena_va.addr);
+
+   struct agx3_ioto_uniform_range ranges[2] = {
+      {.start_halfs = 0, .size_halfs = 2,
+       .address = f.dev.rodata.mesh_launch_indices},
+      {.start_halfs = 4, .size_halfs = 12, .address = root0},
+   };
+   struct agx_ioto_constant_program cprog = {0};
+   CHECK(hk_agx3_g17p_constant_program_from_binary(
+      f.mesh_s.code_ptr, f.mesh_s.code_size, f.mesh_s.b.info.preamble_offset,
+      f.mesh_s.b.info.preamble_size, hk_shader_code_va(&f.mesh_s),
+      f.mesh_s.b.info.binary_size, &cprog));
+   cprog.request_prelude = true;
+
+   const struct agx3_g17p_graphics_program_desc ref_desc = {
+      .usc_clusters = f.dev.dev.params.num_clusters_total,
+      .program_va = va0,
+      .shader_va = f.mesh_linked.b.bo->va->addr + f.mesh_linked.b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = 2,
+      .shader_binary_size = f.mesh_linked.b.size,
+      .scratch_size = MAX3(f.mesh_linked.b.scratch_size,
+                           f.mesh_s.b.info.scratch_size,
+                           f.mesh_linked.b.agx3_spectpr_scratch_size),
+      .nr_gprs = f.mesh_linked.b.nr_gprs,
+      .compiler_d_valid = f.mesh_linked.b.g17p_compiler_d_valid,
+      .compiler_d = f.mesh_linked.b.g17p_compiler_d,
+      .threadgroup_memory_size_B = f.mesh_s.b.info.local_size,
+      .constant_program = cprog,
+      .cprog_inputs = &f.mesh_s.b.info.agx3_preamble_inputs,
+   };
+   struct agx3_g17p_graphics_program fresh;
+   CHECK(agx3_g17p_graphics_program_generate(f.dev.dev.chip, &ref_desc, &fresh));
+   CHECK(fresh.length == len0);
+   CHECK(memcmp(f.ioto_map + (va0 - f.arena_va.addr), fresh.bytes, fresh.length) == 0);
+
+   /* Exact per-CB reuse on unchanged root. */
+   const uint32_t cursor0 = cmd->ioto.cursor;
+   CHECK(hk_upload_native_mesh_program(
+            cmd, &f.mesh_s, &f.mesh_linked, false, false) == va0);
+   CHECK(cmd->ioto.cursor == cursor0);
+
+   /* Moved root patches the cached CProg loader in place with exact parity. */
+   const uint64_t root1 = root0 + 0x100;
+   cmd->state.gfx.root = root1;
+   const uint64_t va1 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(va1 != 0 && va1 != va0);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   ranges[1].address = root1;
+   struct agx3_g17p_graphics_program_desc ref_desc1 = ref_desc;
+   ref_desc1.program_va = va1;
+   struct agx3_g17p_graphics_program fresh1;
+   CHECK(agx3_g17p_graphics_program_generate(f.dev.dev.chip, &ref_desc1, &fresh1));
+   const uint32_t len1 = cmd->ioto.cursor - (uint32_t)(va1 - f.arena_va.addr);
+   CHECK(fresh1.length == len1);
+   CHECK(memcmp(f.ioto_map + (va1 - f.arena_va.addr), fresh1.bytes, fresh1.length) == 0);
+
+   /* Verify mesh_s.bo (the CProg code BO) was retained in cmd->large_bos. */
+   bool retained_cprog_bo = false;
+   util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bo) {
+      if (*bo == &f.mesh_code_bo)
+         retained_cprog_bo = true;
+   }
+   CHECK(retained_cprog_bo);
+
+   fixture_fini(&f);
+   printf("PASS test_mesh_cprog_loader_caching\n");
+}
+
+/* Regression test for fast->push_inline_imm bypass -> MRU demotion ->
+ * hk_g17p_inline_push_loader_publish(). Before keeping inline_push_count,
+ * inline_has_draw_params, and loader_range_count in sync across bypass draws
+ * (and verifying push_count/has_draw_params on history hits), demoting an
+ * inline-push bypass MRU entry left stale zero counts/values in history[0],
+ * causing a false LRU hit when a later draw arrived with zeroed push/draw
+ * params. */
+static void
+test_inline_push_bypass_lru_demote(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   const size_t root_cap = 64 * 1024;
+   const size_t vdm_cap = 16 * 1024;
+   uint8_t *root_map = calloc(1, root_cap);
+   uint8_t *vdm_pool = calloc(1, vdm_cap);
+   uint8_t *vdm_buf = calloc(1, vdm_cap);
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, false));
+   struct hk_api_shader *fs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, false));
+   CHECK(root_map && vdm_pool && vdm_buf && vs_api && fs_api);
+
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+
+   struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = &fs_api->variants[0];
+   hw_vs->compiled = true;
+   hw_vs->info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.uses_base_param = true;
+   hw_vs->info.agx3_uses_root = false;
+   hw_vs->info.agx3_root_uniform = 8;
+   hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+   hw_vs->b.info.agx3_main_uses_root_uniform = false;
+   hw_vs->b.info.agx3_uniform_dma_count = 1;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 24,
+      .halfs = 8,
+   };
+   hw_vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+   fs->compiled = true;
+   fs->info.stage = MESA_SHADER_FRAGMENT;
+   fs->b.info.stage = MESA_SHADER_FRAGMENT;
+   fs->info.agx3_root_uniform = 8;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+
+   struct hk_linked_shader linked_vs = {0};
+   linked_vs.b.bo = &f.mesh_linked_bo;
+   linked_vs.b.entry_offset = 0x80;
+   linked_vs.b.size = 256;
+   linked_vs.b.nr_gprs = 8;
+   linked_vs.b.g17p_compiler_d_valid = true;
+   linked_vs.b.g17p_compiler_d = 8;
+   linked_vs.b.uses_base_param = true;
+
+   struct hk_linked_shader linked_fs = {0};
+   linked_fs.b.bo = &f.obj_linked_bo;
+   linked_fs.b.entry_offset = 0x200;
+   linked_fs.b.size = 128;
+   linked_fs.b.nr_gprs = 4;
+   linked_fs.b.g17p_compiler_d_valid = true;
+   linked_fs.b.g17p_compiler_d = 4;
+
+   cmd->vk.record_result = VK_SUCCESS;
+   cmd->uploader.root.map = root_map;
+   cmd->uploader.root.base = UINT64_C(0x50100000);
+   cmd->uploader.root.capacity = root_cap;
+   cmd->uploader.root.cpu_cached = true;
+   cmd->uploader.vdm = (struct hk_uploader){
+      .map = vdm_pool,
+      .base = UINT64_C(0x40000000),
+      .vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000,
+      .capacity = vdm_cap,
+      .offset = 0,
+   };
+   list_inithead(&cmd->uploader.vdm.bos);
+
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   gfx->linked[MESA_SHADER_VERTEX] = &linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->render.area = (VkRect2D){{0, 0}, {64, 64}};
+   gfx->render.cr.width = 64;
+   gfx->render.cr.height = 64;
+   gfx->render.layer_count = 1;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->rs.line.width = 1.0f;
+   dyn->ms.rasterization_samples = 1;
+
+   /* Draw 1: initial LDDEV publish leaves g17p_ioto[0] with inline_push_count=0
+    * and inline_has_draw_params=false while recording launch->inline_push_loader. */
+   const uint32_t push1[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+   memcpy(desc->root.push, push1, sizeof(push1));
+   const uint64_t root0 =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(root0 != 0);
+   gfx->root = root0;
+   hk_root_mark_clean(desc);
+   hk_cmd_upload_draw_params(cmd, 0, 0);
+   CHECK(gfx->draw_params != 0 && gfx->g17p_draw_params_host_valid);
+
+   const uint64_t vs_prog1 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &linked_fs);
+   CHECK(vs_prog1 != 0 && fs_prog0 != 0);
+   CHECK(gfx->g17p_ioto[0].loader != NULL);
+   CHECK(gfx->g17p_ioto[0].inline_push_loader == NULL);
+   CHECK(gfx->g17p_ioto[0].inline_push_count == 0);
+   CHECK(!gfx->g17p_ioto[0].inline_has_draw_params);
+
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &linked_vs, fast));
+   CHECK(fast->push_inline_imm && fast->draw_params_inline_imm &&
+         fast->draw_params_ready && fast->push_bypass_ready &&
+         fast->push_inline_count == 4 && fast->inline_push_loader != NULL);
+
+   struct hk_cs cs = {0};
+   cs.type = HK_CS_VDM;
+   cs.start = vdm_buf;
+   cs.current = vdm_buf;
+   cs.end = vdm_buf + vdm_cap;
+   cs.chunk.cpu = vdm_buf;
+   cs.chunk.gpu = UINT64_C(0x900000);
+   cs.g17p_bind_tail.valid = true;
+   cs.g17p_bind_tail.state_compact = 0x12340;
+   cs.g17p_bind_tail.fs_program = fs_prog0;
+   cs.g17p_bind_tail.viewport_count = 1;
+   cs.g17p_primitive_bound = 16;
+   cmd->current_cs.gfx = &cs;
+
+   fast->cs = &cs;
+   fast->cs_chunk_gpu = cs.chunk.gpu;
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   gfx->dirty = 0;
+   gfx->shaders_dirty = 0;
+   gfx->linked_dirty = 0;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   fast->root = root0;
+   fast->sync_epoch = cmd->sync.epoch;
+   fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
+   fast->is_native_agx3 = true;
+   fast->root_growth_ok = true;
+   fast->uses_base_param = true;
+   fast->last_base_vertex = 0;
+   fast->last_base_instance = 0;
+   fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+   fast->draw_header_word =
+      (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+      ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+   fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+   fast->valid = true;
+
+   /* Draw 2: fast->push_inline_imm bypass writes V2 and draw params (3, 9). */
+   const uint32_t push2[4] = {0xaaaa0001u, 0xbbbb0002u, 0xcccc0003u, 0xdddd0004u};
+   memcpy(desc->root.push, push2, sizeof(push2));
+   hk_root_mark_push_dirty(desc);
+   hk_CmdDraw(cb, 6, 1, 3, 9);
+   CHECK(fast->valid);
+   const uint64_t ioto_va_2 = gfx->g17p_ioto[0].loader_program;
+   CHECK(ioto_va_2 != 0 && ioto_va_2 != vs_prog1);
+   CHECK(gfx->g17p_ioto[0].loader == NULL);
+   CHECK(gfx->g17p_ioto[0].inline_push_loader == fast->inline_push_loader);
+   CHECK(gfx->g17p_ioto[0].loader_range_count == 0);
+   CHECK(gfx->g17p_ioto[0].inline_push_count == 4);
+   CHECK(gfx->g17p_ioto[0].inline_has_draw_params);
+
+   /* Draw 3: indirect (!host_valid) draw publishes via LDDEV loader and demotes
+    * Draw 2's inline-push MRU entry into g17p_ioto[0].history[0]. */
+   gfx->draw_params = UINT64_C(0x700000);
+   gfx->g17p_draw_params_host_valid = false;
+   const uint64_t ioto_va_3 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   CHECK(ioto_va_3 != 0 && ioto_va_3 != ioto_va_2);
+   CHECK(gfx->g17p_ioto[0].loader != NULL);
+   CHECK(gfx->g17p_ioto[0].history_count >= 1);
+
+   /* Draw 4a: hk_g17p_inline_push_loader_publish() with zeroed push constants
+    * and draw params (0, 0) MUST NOT false-hit Draw 2's program ioto_va_2. */
+   const uint32_t push_zero[4] = {0, 0, 0, 0};
+   memcpy(desc->root.push, push_zero, sizeof(push_zero));
+   gfx->g17p_draw_params_value[0] = 0;
+   gfx->g17p_draw_params_value[1] = 0;
+   gfx->g17p_draw_params_host_valid = true;
+   const uint64_t ioto_va_zero = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   CHECK(ioto_va_zero != 0 && ioto_va_zero != ioto_va_2);
+
+   /* Draw 4b: distinct non-zero push constants and draw params also miss
+    * ioto_va_2 and ioto_va_zero. */
+   const uint32_t push4[4] = {0x12340001u, 0x56780002u, 0x9abc0003u, 0xdef00004u};
+   memcpy(desc->root.push, push4, sizeof(push4));
+   gfx->g17p_draw_params_value[0] = 11;
+   gfx->g17p_draw_params_value[1] = 22;
+   const uint64_t ioto_va_4 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   CHECK(ioto_va_4 != 0 && ioto_va_4 != ioto_va_2 && ioto_va_4 != ioto_va_zero);
+
+   /* Draw 5: restoring Draw 2's push2 + (3, 9) hits ioto_va_2 in LRU history
+    * with 0 new emits and restores full MRU metadata. */
+   const uint32_t progs_before_hit = cmd->ioto.programs;
+   const uint32_t cursor_before_hit = cmd->ioto.cursor;
+   memcpy(desc->root.push, push2, sizeof(push2));
+   gfx->g17p_draw_params_value[0] = 3;
+   gfx->g17p_draw_params_value[1] = 9;
+   const uint64_t ioto_va_2_hit = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   CHECK(ioto_va_2_hit == ioto_va_2);
+   CHECK(cmd->ioto.programs == progs_before_hit);
+   CHECK(cmd->ioto.cursor == cursor_before_hit);
+   CHECK(gfx->g17p_ioto[0].loader_range_count == 0);
+   CHECK(gfx->g17p_ioto[0].inline_push_count == 4);
+   CHECK(gfx->g17p_ioto[0].inline_has_draw_params);
+   CHECK(memcmp(gfx->g17p_ioto[0].inline_push_values, push2, sizeof(push2)) == 0);
+   CHECK(gfx->g17p_ioto[0].inline_draw_params[0] == 3 &&
+         gfx->g17p_ioto[0].inline_draw_params[1] == 9);
+
+   /* Draw 6: revisiting zeroed push/draw params still hits ioto_va_zero cleanly
+    * (not ioto_va_2). */
+   memcpy(desc->root.push, push_zero, sizeof(push_zero));
+   gfx->g17p_draw_params_value[0] = 0;
+   gfx->g17p_draw_params_value[1] = 0;
+   const uint64_t ioto_va_zero_hit = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   CHECK(ioto_va_zero_hit == ioto_va_zero);
+   CHECK(cmd->ioto.programs == progs_before_hit);
+   CHECK(cmd->ioto.cursor == cursor_before_hit);
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked_vs);
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked_fs);
+   free(vs_api);
+   free(fs_api);
+   free(root_map);
+   free(vdm_pool);
+   free(vdm_buf);
+   fixture_fini(&f);
+   printf("PASS test_inline_push_bypass_lru_demote\n");
+}
+
+/* Only the test builds a reference program. Check the bytes at the actual
+ * USC address, including the alignment gap and unused allocation tail.
+ */
+static void
+check_m5_upload(struct test_fixture *f, bool object, bool task,
+                const struct agx3_ioto_uniform_range *ranges, size_t count)
+{
+   struct hk_shader *s = object ? &f->obj_s : &f->mesh_s;
+   struct hk_linked_shader *linked = object ? &f->obj_linked : &f->mesh_linked;
+   struct hk_uploader *usc = &f->cmd.uploader.usc;
+   const uint32_t before = usc->offset;
+   const uint32_t offset = align(before, AGX_IOTO_PROGRAM_ALIGNMENT);
+   const uint64_t va =
+      hk_upload_native_mesh_program(&f->cmd, s, linked, object, task);
+   CHECK(va == usc->base + offset);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   const enum agx_chip chip = f->dev.dev.chip;
+   size_t bound;
+   CHECK(agx3_g17g_graphics_program_bound(chip, ranges, count, &bound));
+   CHECK(usc->offset == offset + bound && usc->offset <= usc->capacity);
+   const struct agx3_g17p_graphics_program_desc d = {
+      .usc_clusters = f->dev.dev.params.num_clusters_total,
+      .program_va = va,
+      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = count,
+      .shader_binary_size = linked->b.size,
+      .scratch_size = linked->b.scratch_size,
+      .nr_gprs = linked->b.nr_gprs,
+      .compiler_d_valid = linked->b.g17p_compiler_d_valid,
+      .compiler_d = linked->b.g17p_compiler_d,
+      .threadgroup_memory_size_B = s->b.info.local_size,
+   };
+   struct agx3_g17p_graphics_program reference;
+   CHECK(agx3_g17g_mesh_program_generate(chip, &d, object, &reference));
+   CHECK(reference.length && reference.length <= bound);
+   CHECK(memcmp(f->ioto_map + offset, reference.bytes, reference.length) == 0);
+   for (size_t i = before; i < offset; ++i)
+      CHECK(f->ioto_map[i] == 0xa5);
+   for (size_t i = offset + reference.length; i < usc->offset; ++i)
+      CHECK(f->ioto_map[i] == 0xa5);
+}
+
+static void
+test_m5_mesh_upload(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = f.pdev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.cmd.state.gfx.root = UINT64_C(0x60000000);
+   f.cmd.state.gfx.mesh.grid = UINT64_C(0x70000000);
+   f.obj_s.info.agx3_uses_root = true;
+
+   struct hk_uploader *usc = &f.cmd.uploader.usc;
+   usc->map = f.ioto_map;
+   usc->base = f.arena_va.addr;
+   usc->capacity = f.arena_va.size_B;
+   memset(usc->map, 0xa5, usc->capacity);
+   usc->offset = 1;
+
+   struct agx3_ioto_uniform_range mesh[] = {
+      {4, 12, f.cmd.state.gfx.root},
+      {64, 8, f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
+   };
+   check_m5_upload(&f, false, false, mesh, ARRAY_SIZE(mesh));
+
+   /* The implicit object loads a pointer to the grid. An API task shader
+    * instead loads its root and constants and uses threadgroup memory. */
+   const struct agx3_ioto_uniform_range object[] = {{0, 4, f.main_va.addr}};
+   check_m5_upload(&f, true, false, object, ARRAY_SIZE(object));
+   CHECK(memcmp(f.main_map, &f.cmd.state.gfx.mesh.grid, sizeof(uint64_t)) == 0);
+   f.obj_s.b.info.local_size = 64;
+   struct agx3_ioto_uniform_range task[] = {
+      {0, 4, f.cmd.state.gfx.root},
+      {16, 4, f.obj_code_va.addr + f.obj_s.b.info.rodata.offset},
+   };
+   check_m5_upload(&f, true, true, task, ARRAY_SIZE(task));
+
+   CHECK(f.pool.mesh_bodies && f.pool.mesh_bodies[0].size &&
+         f.pool.mesh_bodies[1].size);
+   for (unsigned i = 1; i <= 32; ++i) {
+      f.cmd.state.gfx.root += 256;
+      mesh[0].address = task[0].address = f.cmd.state.gfx.root;
+      f.mesh_linked.b.entry_offset = (i & 1) ? 0x80 : 0x100;
+      f.obj_s.b.info.local_size = (i & 1) ? 128 : 64;
+      check_m5_upload(&f, false, false, mesh, ARRAY_SIZE(mesh));
+      check_m5_upload(&f, true, true, task, ARRAY_SIZE(task));
+   }
+   /* Reuse should keep the original CPU template intact. */
+   CHECK(f.pool.mesh_bodies[0].ranges[0].address == UINT64_C(0x60000000));
+   CHECK(f.pool.mesh_bodies[1].ranges[0].address == UINT64_C(0x60000000));
+
+   /* A linked binary extending past its BO must fail before allocation. */
+   const uint32_t before = usc->offset;
+   f.mesh_linked.b.size = f.mesh_linked_bo.size - f.mesh_linked.b.entry_offset + 1;
+   CHECK(!hk_upload_native_mesh_program(&f.cmd, &f.mesh_s, &f.mesh_linked,
+                                         false, false));
+   CHECK(f.cmd.vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(usc->offset == before);
+   for (size_t i = before; i < usc->capacity; ++i)
+      CHECK(f.ioto_map[i] == 0xa5);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
+   test_m5_mesh_upload();
    test_mesh_and_object_loader_caching();
    test_g17p_mesh_object_nir_fastpath();
    test_vdm_mesh_state_elision();
    test_mesh_skip_marks_stream_linked_and_patch_bo();
    test_mesh_skip_decision_logic();
+   test_mesh_cprog_loader_caching();
+   test_inline_push_bypass_lru_demote();
    return 0;
 }

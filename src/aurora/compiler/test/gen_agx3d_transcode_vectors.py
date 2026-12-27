@@ -74,8 +74,6 @@ def g18g_rules(mnemonic, fields):
             v[56] = 2
         else:
             v[19] = 4
-        v[62] |= v[69]
-        v[69] = 0
     return v
 
 

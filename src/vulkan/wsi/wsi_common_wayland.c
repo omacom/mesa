@@ -43,6 +43,7 @@
 #include "vk_util.h"
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
+#include "wsi_common_wayland.h"
 #include "fifo-v1-client-protocol.h"
 #include "commit-timing-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
@@ -71,12 +72,6 @@
 #endif
 
 struct wsi_wayland;
-
-struct wsi_wl_format {
-   VkFormat vk_format;
-   uint32_t flags;
-   struct u_vector modifiers;
-};
 
 struct dmabuf_feedback_format_table {
    unsigned int size;
@@ -204,6 +199,7 @@ struct wsi_wl_swapchain {
 
    VkExtent2D extent;
    VkFormat vk_format;
+   bool alpha;
    enum wsi_wl_buffer_type buffer_type;
    uint32_t drm_format;
    enum wl_shm_format shm_format;
@@ -266,11 +262,6 @@ wsi_wl_use_explicit_sync(struct wsi_wl_display *display, struct wsi_device *devi
           display->wl_syncobj != NULL;
 }
 
-enum wsi_wl_fmt_flag {
-   WSI_WL_FMT_ALPHA = 1 << 0,
-   WSI_WL_FMT_OPAQUE = 1 << 1,
-};
-
 static struct wsi_wl_format *
 find_format(struct u_vector *formats, VkFormat format)
 {
@@ -289,8 +280,7 @@ find_format(struct u_vector *formats, VkFormat format)
 static bool
 wsi_wl_format_is_surface_format(const struct wsi_wl_format *format)
 {
-   return (format->flags & WSI_WL_FMT_ALPHA) &&
-          (format->flags & WSI_WL_FMT_OPAQUE);
+   return format->alpha_modifiers.data && format->opaque_modifiers.data;
 }
 
 static bool
@@ -430,16 +420,11 @@ next_phase_locked_time(uint64_t base, uint64_t period, uint64_t from)
 static struct wsi_wl_format *
 wsi_wl_display_add_vk_format(struct wsi_wl_display *display,
                              struct u_vector *formats,
-                             VkFormat format, uint32_t flags)
+                             VkFormat format)
 {
-   assert(flags & (WSI_WL_FMT_ALPHA | WSI_WL_FMT_OPAQUE));
-
-   /* Don't add a format that's already in the list */
    struct wsi_wl_format *f = find_format(formats, format);
-   if (f) {
-      f->flags |= flags;
+   if (f)
       return f;
-   }
 
    /* Don't add formats that aren't renderable. */
    VkFormatProperties props;
@@ -449,38 +434,41 @@ wsi_wl_display_add_vk_format(struct wsi_wl_display *display,
    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
       return NULL;
 
-   struct u_vector modifiers;
-   if (!u_vector_init_pow2(&modifiers, 4, sizeof(uint64_t)))
-      return NULL;
-
    f = u_vector_add(formats);
-   if (!f) {
-      u_vector_finish(&modifiers);
-      return NULL;
-   }
-
-   f->vk_format = format;
-   f->flags = flags;
-   f->modifiers = modifiers;
+   if (f)
+      *f = (struct wsi_wl_format) { .vk_format = format };
 
    return f;
 }
 
 static void
-wsi_wl_format_add_modifier(struct wsi_wl_format *format, uint64_t modifier)
+add_modifier(struct u_vector *modifiers, uint64_t modifier)
 {
-   uint64_t *mod;
+   if (!modifiers->data && !u_vector_init_pow2(modifiers, 4, sizeof(uint64_t)))
+      return;
 
    if (modifier == DRM_FORMAT_MOD_INVALID)
       return;
 
-   u_vector_foreach(mod, &format->modifiers)
+   uint64_t *mod;
+   u_vector_foreach(mod, modifiers)
       if (*mod == modifier)
          return;
 
-   mod = u_vector_add(&format->modifiers);
+   mod = u_vector_add(modifiers);
    if (mod)
       *mod = modifier;
+}
+
+void
+wsi_wl_format_add_modifier(struct wsi_wl_format *format, uint32_t flags,
+                           uint64_t modifier)
+{
+   /* Formats without an alpha channel use the same fourcc for both modes. */
+   if (flags & WSI_WL_FMT_OPAQUE)
+      add_modifier(&format->opaque_modifiers, modifier);
+   if (flags & WSI_WL_FMT_ALPHA)
+      add_modifier(&format->alpha_modifiers, modifier);
 }
 
 static void
@@ -491,9 +479,9 @@ wsi_wl_display_add_vk_format_modifier(struct wsi_wl_display *display,
 {
    struct wsi_wl_format *format;
 
-   format = wsi_wl_display_add_vk_format(display, formats, vk_format, flags);
+   format = wsi_wl_display_add_vk_format(display, formats, vk_format);
    if (format)
-      wsi_wl_format_add_modifier(format, modifier);
+      wsi_wl_format_add_modifier(format, flags, modifier);
 }
 
 static void
@@ -771,9 +759,9 @@ wsi_wl_display_add_wl_shm_format(struct wsi_wl_display *display,
                                           DRM_FORMAT_MOD_INVALID);
 }
 
-static uint32_t
-wl_drm_format_for_vk_format(struct wsi_device *wsi_device,
-                            VkFormat vk_format, bool alpha)
+uint32_t
+wsi_wl_drm_format_for_vk_format(struct wsi_device *wsi_device,
+                                VkFormat vk_format, bool alpha)
 {
    switch (vk_format) {
    case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
@@ -828,7 +816,7 @@ wl_shm_format_for_vk_format(struct wsi_device *wsi_device,
                             VkFormat vk_format, bool alpha)
 {
    uint32_t drm_format =
-      wl_drm_format_for_vk_format(wsi_device, vk_format, alpha);
+      wsi_wl_drm_format_for_vk_format(wsi_device, vk_format, alpha);
 
    if (drm_format == DRM_FORMAT_INVALID) {
       return 0;
@@ -896,7 +884,7 @@ dmabuf_feedback_tranche_fini(struct dmabuf_feedback_tranche *tranche)
    struct wsi_wl_format *format;
 
    u_vector_foreach(format, &tranche->formats)
-      u_vector_finish(&format->modifiers);
+      wsi_wl_format_finish(format);
 
    u_vector_finish(&tranche->formats);
 }
@@ -1653,7 +1641,7 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
 {
    struct wsi_wl_format *f;
    u_vector_foreach(f, &display->formats)
-      u_vector_finish(&f->modifiers);
+      wsi_wl_format_finish(f);
    u_vector_finish(&display->formats);
    u_vector_finish(&display->colorspaces);
    u_vector_finish(&display->color_primaries);
@@ -2483,30 +2471,35 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
    vk_free2(&instance->alloc, pAllocator, wsi_wl_surface);
 }
 
-static struct wsi_wl_format *
-pick_format_from_surface_dmabuf_feedback(struct wsi_wl_surface *wsi_wl_surface,
-                                         VkFormat vk_format)
+static struct u_vector *
+find_modifiers(struct u_vector *formats, VkFormat vk_format, bool alpha)
 {
-   struct wsi_wl_format *f = NULL;
+   struct wsi_wl_format *f = find_format(formats, vk_format);
+   return f ? wsi_wl_format_modifiers(f, alpha) : NULL;
+}
 
+static struct u_vector *
+pick_modifiers_from_surface_dmabuf_feedback(struct wsi_wl_surface *surface,
+                                            VkFormat vk_format, bool alpha)
+{
    /* If the main_device was not advertised, we don't have valid feedback */
-   if (wsi_wl_surface->dmabuf_feedback.main_device == 0)
+   if (surface->dmabuf_feedback.main_device == 0)
       return NULL;
 
-   util_dynarray_foreach(&wsi_wl_surface->dmabuf_feedback.tranches,
+   util_dynarray_foreach(&surface->dmabuf_feedback.tranches,
                          struct dmabuf_feedback_tranche, tranche) {
-      f = find_format(&tranche->formats, vk_format);
-      if (f)
-         break;
+      struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+      if (mods)
+         return mods;
    }
 
-   return f;
+   return NULL;
 }
 
 static uint32_t
 wsi_wl_collect_dmabuf_modifiers(const struct dmabuf_feedback *feedback,
                                 struct u_vector *display_formats,
-                                VkFormat vk_format,
+                                VkFormat vk_format, bool alpha,
                                 uint32_t *num_drm_modifiers_list,
                                 const uint64_t **drm_modifiers_list,
                                 bool *linear_scanout_fallback_out)
@@ -2517,22 +2510,22 @@ wsi_wl_collect_dmabuf_modifiers(const struct dmabuf_feedback *feedback,
    if (feedback && feedback->main_device != 0) {
       util_dynarray_foreach(&feedback->tranches,
                             struct dmabuf_feedback_tranche, tranche) {
-         struct wsi_wl_format *f = find_format(&tranche->formats, vk_format);
-         if (f && u_vector_length(&f->modifiers) > 0) {
+         struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+         if (mods && u_vector_length(mods) > 0) {
             if (num_lists == 0 &&
                 (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT))
                linear_scanout_fallback = true;
-            num_drm_modifiers_list[num_lists] = u_vector_length(&f->modifiers);
-            drm_modifiers_list[num_lists] = u_vector_tail(&f->modifiers);
+            num_drm_modifiers_list[num_lists] = u_vector_length(mods);
+            drm_modifiers_list[num_lists] = u_vector_tail(mods);
             num_lists++;
          }
       }
    }
 
-   struct wsi_wl_format *display_f = find_format(display_formats, vk_format);
-   if (display_f && u_vector_length(&display_f->modifiers) > 0) {
-      num_drm_modifiers_list[num_lists] = u_vector_length(&display_f->modifiers);
-      drm_modifiers_list[num_lists] = u_vector_tail(&display_f->modifiers);
+   struct u_vector *mods = find_modifiers(display_formats, vk_format, alpha);
+   if (mods && u_vector_length(mods) > 0) {
+      num_drm_modifiers_list[num_lists] = u_vector_length(mods);
+      drm_modifiers_list[num_lists] = u_vector_tail(mods);
       num_lists++;
    }
 
@@ -2706,7 +2699,7 @@ surface_dmabuf_feedback_done(void *data,
       uint32_t num_lists =
          wsi_wl_collect_dmabuf_modifiers(&wsi_wl_surface->dmabuf_feedback,
                                          &wsi_wl_surface->display->formats,
-                                         chain->vk_format,
+                                         chain->vk_format, chain->alpha,
                                          num_drm_modifiers_list,
                                          drm_modifiers_list,
                                          &linear_scanout_fallback);
@@ -2734,12 +2727,13 @@ surface_dmabuf_feedback_done(void *data,
          free(drm_modifiers_list);
       }
    } else {
-      struct wsi_wl_format *f =
-         pick_format_from_surface_dmabuf_feedback(wsi_wl_surface, chain->vk_format);
-      if (f && !sets_of_modifiers_are_the_same(u_vector_length(&f->modifiers),
-                                               u_vector_tail(&f->modifiers),
-                                               chain->num_drm_modifiers,
-                                               chain->drm_modifiers))
+      struct u_vector *mods =
+         pick_modifiers_from_surface_dmabuf_feedback(wsi_wl_surface,
+                                                     chain->vk_format, chain->alpha);
+      if (mods && !sets_of_modifiers_are_the_same(u_vector_length(mods),
+                                                  u_vector_tail(mods),
+                                                  chain->num_drm_modifiers,
+                                                  chain->drm_modifiers))
          wsi_wl_surface->chain->suboptimal = true;
    }
 }
@@ -4203,6 +4197,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    VkPresentModeKHR present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
 
    chain->color.colorspace = pCreateInfo->imageColorSpace;
+   chain->vk_format = pCreateInfo->imageFormat;
+   chain->alpha = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
 
    enum wsi_wl_buffer_type buffer_type;
    struct wsi_base_image_params *image_params = NULL;
@@ -4213,6 +4209,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    uint32_t *num_drm_modifiers_list = NULL;
    const uint64_t **drm_modifiers_list = NULL;
    if (wsi_device->sw) {
+      chain->shm_format = wl_shm_format_for_vk_format(wsi_device,
+                                                      chain->vk_format, chain->alpha);
       cpu_image_params = (struct wsi_cpu_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_CPU,
       };
@@ -4225,6 +4223,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       }
       image_params = &cpu_image_params.base;
    } else {
+      chain->drm_format = wsi_wl_drm_format_for_vk_format(wsi_device,
+                                                          chain->vk_format, chain->alpha);
       drm_image_params = (struct wsi_drm_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_DRM,
          .same_gpu = wsi_wl_surface->display->same_gpu,
@@ -4263,7 +4263,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          uint32_t num_lists =
             wsi_wl_collect_dmabuf_modifiers(feedback,
                                             &chain->wsi_wl_surface->display->formats,
-                                            pCreateInfo->imageFormat,
+                                            chain->vk_format, chain->alpha,
                                             num_drm_modifiers_list,
                                             drm_modifiers_list,
                                             &linear_scanout_fallback);
@@ -4294,9 +4294,6 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       drm_modifiers = chain->base.image_info.drm_mod_list.pDrmFormatModifiers;
    }
 
-   bool alpha = pCreateInfo->compositeAlpha ==
-                      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
-
    chain->base.destroy = wsi_wl_swapchain_destroy;
    chain->base.get_wsi_image = wsi_wl_swapchain_get_wsi_image;
    chain->base.acquire_next_image = chain->base.image_info.explicit_sync
@@ -4322,15 +4319,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.image_count = num_images;
    chain->base.set_hdr_metadata = wsi_wl_swapchain_set_hdr_metadata;
    chain->extent = pCreateInfo->imageExtent;
-   chain->vk_format = pCreateInfo->imageFormat;
    chain->buffer_type = buffer_type;
-   if (buffer_type == WSI_WL_BUFFER_NATIVE) {
-      chain->drm_format = wl_drm_format_for_vk_format(wsi_device,
-                                                      chain->vk_format, alpha);
-   } else {
-      chain->shm_format = wl_shm_format_for_vk_format(wsi_device,
-                                                      chain->vk_format, alpha);
-   }
    chain->num_drm_modifiers = num_drm_modifiers;
    if (num_drm_modifiers) {
       uint64_t *drm_modifiers_copy =

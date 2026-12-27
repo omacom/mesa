@@ -1264,11 +1264,31 @@ process_cf_list(nir_function_impl *impl, struct exec_list *cf_list)
    return progress;
 }
 
+static bool
+cf_list_has_loop(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop(&nif->then_list) ||
+             cf_list_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_unswitch_affine_bounds(nir_shader *shader)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_metadata_require(impl, nir_metadata_dominance |
                                  nir_metadata_divergence);
       if (process_cf_list(impl, &impl->body)) {

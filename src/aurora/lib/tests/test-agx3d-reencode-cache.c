@@ -437,6 +437,83 @@ main(void)
       CHECK(agx3_reencode_program(&fresh, &api_ioto, NULL, NULL));
       CHECK(prog.length == fresh.length &&
             memcmp(prog.bytes, fresh.bytes, prog.length) == 0);
+
+      /* Multi-round (>128-half) and closely-spaced / aliased ranges built via
+       * template relocations: agx3d_ioto_build_reloc_patch() tracks every
+       * rollover ldimm and keeps every range independent. */
+      struct agx3_ioto_uniform_range multi[7] = {
+         {.start_halfs = 0, .size_halfs = 8, .address = UINT64_C(0x4000100000)},
+         {.start_halfs = 8, .size_halfs = 126, .address = UINT64_C(0x4000100040)},
+         {.start_halfs = 136, .size_halfs = 64, .address = UINT64_C(0x4000100040)},
+         {.start_halfs = 200, .size_halfs = 16, .address = UINT64_C(0x4000200000)},
+         {.start_halfs = 216, .size_halfs = 8, .address = UINT64_C(0x4000200020)},
+         {.start_halfs = 224, .size_halfs = 32, .address = UINT64_C(0x4000300000)},
+         {.start_halfs = 256, .size_halfs = 64, .address = UINT64_C(0x4000300080)},
+      };
+      const uint64_t m_addrs0[7] = {
+         multi[0].address, multi[1].address, multi[2].address, multi[3].address,
+         multi[4].address, multi[5].address, multi[6].address,
+      };
+      const uint16_t m_sizes[7] = {8, 126, 64, 16, 8, 32, 64};
+      struct agx3_g17p_graphics_program_desc tdesc = desc;
+      tdesc.uniform_ranges = multi;
+      tdesc.uniform_range_count = 7;
+      tdesc.patchable = true;
+
+      struct agx3_g17p_graphics_program_template *tmpl = calloc(1, sizeof(*tmpl));
+      CHECK(tmpl);
+      CHECK(is_compute
+               ? agx3_g18g_compute_program_template_generate(&tdesc, tmpl)
+               : agx3_g18g_graphics_program_template_generate(&tdesc, tmpl));
+      CHECK(tmpl->relocation_count > 7 &&
+            tmpl->relocation_count <= AGX3D_IOTO_PATCH_MAX_SITES);
+
+      unsigned reloc_offs[AGX3D_IOTO_PATCH_MAX_SITES];
+      for (unsigned k = 0; k < tmpl->relocation_count; ++k)
+         reloc_offs[k] = (unsigned)tmpl->relocations[k].offset;
+
+      struct util_dynarray mcode;
+      util_dynarray_init(&mcode, NULL);
+      memcpy(util_dynarray_grow_bytes(&mcode, 1, tmpl->program.length),
+             tmpl->program.bytes, tmpl->program.length);
+      CHECK(agx3_transcode_agx3d_ioto_with_offsets(
+         &mcode, 0, &api_ioto, reloc_offs, tmpl->relocation_count, NULL, NULL));
+
+      struct agx3d_ioto_range_patch rplan = {0};
+      CHECK(agx3d_ioto_build_reloc_patch(
+         mcode.data, mcode.size, reloc_offs, tmpl->relocations,
+         tmpl->relocation_count, m_addrs0, m_sizes, 7, &rplan));
+      CHECK(rplan.reloc_mode == 1 && rplan.site_count == tmpl->relocation_count);
+
+      /* Fail-closed checks: corrupted offset or out-of-range index must fail. */
+      unsigned bad_offs[AGX3D_IOTO_PATCH_MAX_SITES];
+      memcpy(bad_offs, reloc_offs, sizeof(bad_offs));
+      bad_offs[0] = (unsigned)mcode.size;
+      struct agx3d_ioto_range_patch bad_plan = {0};
+      CHECK(!agx3d_ioto_build_reloc_patch(
+         mcode.data, mcode.size, bad_offs, tmpl->relocations,
+         tmpl->relocation_count, m_addrs0, m_sizes, 7, &bad_plan));
+
+      /* Shift all 7 ranges independently (diverging the initially-aliased
+       * ranges 1 and 2!) and verify byte-for-byte identity vs fresh build. */
+      const uint64_t m_addrs1[7] = {
+         UINT64_C(0x4000510000), UINT64_C(0x4000620040),
+         UINT64_C(0x4000730080), UINT64_C(0x4000840100),
+         UINT64_C(0x4000950020), UINT64_C(0x4000a60000),
+         UINT64_C(0x4000b70200),
+      };
+      CHECK(agx3d_ioto_ranges_match_patch(&rplan, m_addrs1, 7));
+      agx3d_ioto_apply_range_patch(mcode.data, &rplan, m_addrs1);
+
+      for (unsigned r = 0; r < 7; ++r)
+         multi[r].address = m_addrs1[r];
+      CHECK(is_compute ? agx3_g18g_compute_program_generate(&tdesc, &fresh)
+                       : agx3_g18g_graphics_program_generate(&tdesc, &fresh));
+      CHECK(agx3_reencode_program(&fresh, &api_ioto, NULL, NULL));
+      CHECK(mcode.size == fresh.length &&
+            memcmp(mcode.data, fresh.bytes, fresh.length) == 0);
+      util_dynarray_fini(&mcode);
+      free(tmpl);
    }
    return 0;
 }

@@ -242,6 +242,68 @@ TEST_F(Optimizer, G17PPreservesNarrowingAfterAdd)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+/* A toward-zero narrowing (f2f16_rtz) stays its own instruction: an f16
+ * destination on FADD, FMUL or FFMA rounds to nearest even. */
+TEST_F(Optimizer, TowardZeroNarrowingStaysOutOfItsProducer)
+{
+   for (int enc : {-1, (int)AGX_ISA_ENCODING_AGX3B,
+                   (int)AGX_ISA_ENCODING_AGX3C}) {
+      for (bool mul : {false, true}) {
+         SCOPED_TRACE(enc);
+         SCOPED_TRACE(mul);
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         struct agx_shader_key key = {};
+         key.dev.encoding = (enum agx_isa_encoding)enc;
+         for (agx_builder *b : {actual, expected}) {
+            if (enc >= 0)
+               b->shader->key = &key;
+            agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+            if (mul)
+               agx_fmul_to(b, wide, wx, wy);
+            else
+               agx_fadd_to(b, wide, wx, wy);
+            agx_index narrowed = agx_temp(b->shader, AGX_SIZE_16);
+            agx_fmov_to(b, narrowed, wide)->round_toward_zero = true;
+            agx_unit_test(b, narrowed);
+         }
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
+/* The toward-zero narrowing has one form: a plain f32 register source. A
+ * plain copy folds into it; a modifier or a widening stays a separate move. */
+TEST_F(Optimizer, TowardZeroNarrowingTakesOnlyAPlainF32Source)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index source = mode == 1 ? agx_neg(wx)
+                          : mode == 2 ? agx_abs(wx)
+                          : mode == 3 ? hx
+                                      : wx;
+         agx_index narrowed = agx_temp(b->shader, AGX_SIZE_16);
+         if (b == expected && mode == 0) {
+            agx_fmov_to(b, narrowed, wx)->round_toward_zero = true;
+         } else {
+            agx_index copy = agx_temp(b->shader, AGX_SIZE_32);
+            agx_fmov_to(b, copy, source);
+            agx_fmov_to(b, narrowed, copy)->round_toward_zero = true;
+         }
+         agx_unit_test(b, narrowed);
+      }
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 TEST_F(Optimizer, G17PPreservesZeroExtensionsBeforeExtract)
 {
    agx_builder *actual = agx_test_builder(mem_ctx);
@@ -3533,6 +3595,131 @@ TEST_F(Optimizer, SinkColdCompareIntoElseBlockAfterElse)
    }
 }
 
+TEST_F(Optimizer, SinkColdCompareManyMultiBlockCandidates)
+{
+   /* Verify per-SSA use lists handle many multi-block FCMP candidates cleanly
+    * and preserve exact dominance and same-block-use filtering. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block *nested = agx_test_block(b->shader);
+   agx_block *else_blk = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, then_blk);
+   agx_block_add_successor(entry, else_blk);
+   agx_block_add_successor(then_blk, nested);
+   agx_block_add_successor(then_blk, merge);
+   agx_block_add_successor(nested, merge);
+   agx_block_add_successor(else_blk, merge);
+
+   b->cursor = agx_after_block(entry);
+   agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, x, wx);
+   agx_mov_to(b, y, wy);
+
+   constexpr unsigned N = 512;
+   agx_index cmps[N];
+   for (unsigned i = 0; i < N; ++i)
+      cmps[i] = agx_fcmp(b, x, y, AGX_FCOND_GE, false);
+   agx_index both_arms = agx_fcmp(b, x, y, AGX_FCOND_LT, false);
+
+   for (unsigned i = 3; i < N; i += 4)
+      agx_unit_test(b, cmps[i]);
+   agx_if_icmp(b, wx, agx_zero(), 1, AGX_ICOND_UEQ, true, else_blk);
+
+   b->cursor = agx_after_block(then_blk);
+   for (unsigned i = 0; i < N; ++i) {
+      if ((i & 3) != 1)
+         agx_unit_test(b, cmps[i]);
+   }
+   agx_unit_test(b, both_arms);
+   agx_if_icmp(b, wy, agx_zero(), 1, AGX_ICOND_UEQ, true, merge);
+
+   b->cursor = agx_after_block(nested);
+   for (unsigned i = 0; i < N; ++i)
+      agx_unit_test(b, cmps[i]);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_unit_test(b, both_arms);
+
+   b->cursor = agx_after_block(merge);
+   for (unsigned i = 2; i < N; i += 4)
+      agx_unit_test(b, cmps[i]);
+
+   agx_opt_sink_cold_cmp(b->shader);
+
+   /* i % 4 == 0 (then + nested) and i % 4 == 1 (nested only) sink into
+    * then_blk; i % 4 == 2 (used in merge), i % 4 == 3 (used in entry), and
+    * both_arms (used in then + else) stay in entry. */
+   EXPECT_EQ(count_ops_in_block(then_blk, AGX_OPCODE_FCMP), N / 2);
+   EXPECT_EQ(count_ops_in_block(entry, AGX_OPCODE_FCMP), N / 2 + 1);
+   EXPECT_EQ(count_ops_in_block(nested, AGX_OPCODE_FCMP), 0u);
+   EXPECT_EQ(count_ops_in_block(else_blk, AGX_OPCODE_FCMP), 0u);
+   EXPECT_EQ(count_ops_in_block(merge, AGX_OPCODE_FCMP), 0u);
+}
+
+TEST_F(Optimizer, SinkColdCmpAndPackBoolOrNoOpPreservesIR)
+{
+   /* No-op agx_opt_sink_cold_cmp on a multi-block shader with no qualifying
+    * compares must leave IR unchanged. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *merge = agx_test_block(b->shader);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, merge);
+      agx_block_add_successor(then_blk, merge);
+
+      b->cursor = agx_after_block(entry);
+      agx_index v = agx_fadd(b, wx, wy);
+      agx_instr *add_i = agx_last_instr(entry);
+      agx_instr *br =
+         agx_if_icmp(b, wx, agx_zero(), 1, AGX_ICOND_UEQ, true, merge);
+
+      b->cursor = agx_after_block(then_blk);
+      agx_instr *ut = agx_unit_test(b, v);
+
+      agx_opt_sink_cold_cmp(b->shader);
+
+      EXPECT_EQ(list_length(&entry->instructions), 2u);
+      EXPECT_EQ(agx_first_instr(entry), add_i);
+      EXPECT_EQ(agx_last_instr(entry), br);
+      EXPECT_EQ(list_length(&then_blk->instructions), 1u);
+      EXPECT_EQ(agx_first_instr(then_blk), ut);
+      EXPECT_EQ(list_length(&merge->instructions), 0u);
+   }
+
+   /* No-op agx_opt_pack_bool_or_branch when no qualifying h16 if_icmp exists
+    * must leave IR unchanged. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *target = agx_test_block(b->shader);
+      agx_block_add_successor(entry, target);
+
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_index c1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_icmp_to(b, c0, wx, wy, AGX_ICOND_UEQ, false);
+      agx_icmp_to(b, c1, wx, wz, AGX_ICOND_UEQ, false);
+      agx_unit_test(b, c0);
+      agx_instr *br0 =
+         agx_if_icmp(b, wx, agx_zero(), 1, AGX_ICOND_UEQ, true, target);
+      agx_instr *br1 =
+         agx_if_icmp(b, c1, agx_immediate(1), 1, AGX_ICOND_UEQ, true, target);
+
+      agx_opt_pack_bool_or_branch(b->shader);
+
+      EXPECT_EQ(list_length(&entry->instructions), 5u);
+      EXPECT_EQ(count_ops_in_block(entry, AGX_OPCODE_ICMP), 2u);
+      EXPECT_EQ(count_ops_in_block(entry, AGX_OPCODE_IF_ICMP), 2u);
+      EXPECT_TRUE(agx_is_equiv(br0->src[0], wx));
+      EXPECT_TRUE(agx_is_equiv(br1->src[0], c1));
+   }
+}
+
 /* AGX3B: a byte that u2u8 already masked to 0xff, masked again by the
  * packed 8-bit store, is the masked byte itself. The fold needs every bit of
  * the inner mask to survive the outer one. */
@@ -4437,5 +4624,222 @@ TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)
             }
          }
       }
+   }
+}
+
+TEST_F(Optimizer, BackwardIgnoresNonSsaPhiSources)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+
+   /* SSA %0 is produced by fadd and has a single use (saturating fmov). */
+   b->cursor = agx_after_block(b0);
+   agx_index v0 = agx_fadd(b, wx, wy);
+   ASSERT_EQ(v0.value, 0u);
+   agx_index sat = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fmov_to(b, sat, v0)->saturate = true;
+   agx_unit_test(b, sat);
+
+   /* Non-SSA phi sources (immediate 0 colliding with SSA %0, and immediate 255
+    * exceeding ctx->alloc) must be ignored by agx_optimizer_backward() so they
+    * neither write out-of-bounds nor falsely mark SSA %0 as multi-use. */
+   b->cursor = agx_after_block(b1);
+   agx_instr *phi0 = agx_phi_to(b, agx_temp(b->shader, AGX_SIZE_32), 1);
+   phi0->src[0] = agx_immediate(0);
+   agx_instr *phi1 = agx_phi_to(b, agx_temp(b->shader, AGX_SIZE_32), 1);
+   phi1->src[0] = agx_immediate(255);
+   agx_unit_test(b, phi0->dest[0]);
+   agx_unit_test(b, phi1->dest[0]);
+
+   agx_optimizer_backward(b->shader);
+
+   bool folded_sat = false;
+   unsigned fmov_count = 0;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_FADD && I->saturate)
+         folded_sat = true;
+      if (I->op == AGX_OPCODE_FADD && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].value == 0)
+         fmov_count++;
+   }
+   EXPECT_TRUE(folded_sat);
+   EXPECT_EQ(fmov_count, 0u);
+}
+
+TEST_F(Optimizer, AGX3CBallotIntegerImmediate)
+{
+   for (auto cond : {AGX_ICOND_ULT, AGX_ICOND_UGT, AGX_ICOND_UEQ,
+                     AGX_ICOND_SLT, AGX_ICOND_SGT, AGX_ICOND_SEQ}) {
+      for (unsigned mode = 0; mode < 4; ++mode) {
+         const bool invert = mode & 1;
+         const bool left = mode & 2;
+         const bool is_unsigned = cond == AGX_ICOND_ULT || cond == AGX_ICOND_UGT ||
+                                  cond == AGX_ICOND_UEQ;
+         if (!left && is_unsigned)
+            continue;
+
+         SCOPED_TRACE(testing::Message() << cond << " " << mode);
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         actual->shader->key = expected->shader->key = &key;
+         agx_index k = agx_immediate(32);
+         agx_index x = left ? k : wx, y = left ? wx : k;
+         agx_index out = agx_temp(actual->shader, AGX_SIZE_32);
+         agx_ballot_to(actual, out, agx_icmp(actual, x, y, cond, invert));
+         agx_unit_test(actual, out);
+
+         out = agx_temp(expected->shader, AGX_SIZE_32);
+         agx_temp(expected->shader, AGX_SIZE_16);
+         if (!invert && is_unsigned) {
+            enum agx_icond swapped = cond == AGX_ICOND_ULT ? AGX_ICOND_UGT :
+                                     cond == AGX_ICOND_UGT ? AGX_ICOND_ULT : cond;
+            agx_icmp_ballot_to(expected, out, wx, k, swapped, false);
+         } else {
+            agx_index opposite = agx_temp(expected->shader, AGX_SIZE_16);
+            agx_icmp_to(expected, opposite, x, y, cond, !invert);
+            agx_icmp_ballot_to(expected, out, opposite, agx_zero(),
+                               AGX_ICOND_UEQ, false);
+         }
+         agx_unit_test(expected, out);
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
+TEST_F(Optimizer, FactorSharedFaddCompare)
+{
+   /* 1. Unrolled reverse-Z shadow PCF: 4x (1.0 - d_i) < z (including mixed
+    * comparand order z < 1.0 - d_3) collapses to one FADD(1.0, -z). */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      b->shader->key = &key;
+
+      agx_index z = agx_preload(b, wx);
+      agx_index d[4];
+      for (unsigned i = 0; i < 4; ++i)
+         d[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
+
+      agx_index one = agx_mov_imm(b, 32, fui(1.0f));
+      agx_index zero = agx_mov_imm(b, 32, fui(0.0f));
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index inv = agx_fadd(b, one, agx_neg(d[i]));
+         agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+         if (i == 3)
+            agx_fcmpsel_to(b, sel, z, inv, one, zero, AGX_FCOND_LT);
+         else
+            agx_fcmpsel_to(b, sel, inv, z, one, zero, AGX_FCOND_LT);
+         agx_unit_test(b, sel);
+      }
+
+      agx_optimize_and_dce(b->shader);
+
+      unsigned fadd_count = 0, fcmpsel_count = 0;
+      agx_index z_prime = agx_null();
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FADD) {
+            fadd_count++;
+            z_prime = I->dest[0];
+            EXPECT_TRUE(I->src[0].neg);
+            EXPECT_EQ(I->src[0].value, z.value);
+            EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_FLOAT_EQ(agx_minifloat_decode(I->src[1].value), 1.0f);
+         } else if (I->op == AGX_OPCODE_FCMPSEL) {
+            if (fcmpsel_count < 3) {
+               EXPECT_EQ(I->src[0].value, z_prime.value);
+               EXPECT_EQ(I->src[1].value, d[fcmpsel_count].value);
+            } else {
+               EXPECT_EQ(I->src[0].value, d[3].value);
+               EXPECT_EQ(I->src[1].value, z_prime.value);
+            }
+            EXPECT_EQ(I->fcond, AGX_FCOND_LT);
+            fcmpsel_count++;
+         }
+      }
+      EXPECT_EQ(fadd_count, 1u) << enc;
+      EXPECT_EQ(fcmpsel_count, 4u) << enc;
+   }
+
+   /* 2. Additive bias (d_i + 0.9999f) >= z with non-minifloat constant
+    * collapses 3 FADDs into one FADD(z, -0.9999f). */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+
+      agx_index z = agx_preload(b, wx);
+      agx_index d[3];
+      for (unsigned i = 0; i < 3; ++i)
+         d[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
+
+      agx_index bias = agx_mov_imm(b, 32, fui(0.9999f));
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index biased = agx_fadd(b, d[i], bias);
+         agx_index cmp = agx_fcmp(b, biased, z, AGX_FCOND_GE, false);
+         agx_unit_test(b, cmp);
+      }
+
+      agx_optimize_and_dce(b->shader);
+
+      unsigned fadd_count = 0, fcmp_count = 0;
+      agx_index z_prime = agx_null();
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FADD) {
+            fadd_count++;
+            z_prime = I->dest[0];
+            EXPECT_FALSE(I->src[0].neg);
+            EXPECT_EQ(I->src[0].value, z.value);
+         } else if (I->op == AGX_OPCODE_FCMP) {
+            EXPECT_EQ(I->src[0].value, d[fcmp_count].value);
+            EXPECT_EQ(I->src[1].value, z_prime.value);
+            EXPECT_EQ(I->fcond, AGX_FCOND_GE);
+            fcmp_count++;
+         }
+      }
+      EXPECT_EQ(fadd_count, 1u);
+      EXPECT_EQ(fcmp_count, 3u);
+   }
+
+   /* 3. Negative guards: no_contraction (exact), single use, and multi-use
+    * FADD must not be rewritten. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+
+      agx_index z = agx_preload(b, wx);
+      agx_index d0 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index d1 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index d2 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index one = agx_mov_imm(b, 32, fui(1.0f));
+
+      agx_index e0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, e0, one, agx_neg(d0))->no_contraction = true;
+      agx_index e1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, e1, one, agx_neg(d1))->no_contraction = true;
+      agx_index multi = agx_fadd(b, one, agx_neg(d2));
+
+      agx_unit_test(b, agx_fcmp(b, e0, z, AGX_FCOND_LT, false));
+      agx_unit_test(b, agx_fcmp(b, e1, z, AGX_FCOND_LT, false));
+      agx_unit_test(b, agx_fcmp(b, multi, z, AGX_FCOND_LT, false));
+      agx_unit_test(b, multi);
+
+      agx_optimize_and_dce(b->shader);
+
+      unsigned fadd_count = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            fadd_count++;
+      }
+      EXPECT_EQ(fadd_count, 3u);
    }
 }

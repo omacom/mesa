@@ -350,6 +350,14 @@ struct disk_cache *
 disk_cache_create(const char *gpu_name, const char *driver_id,
                   uint64_t driver_flags)
 {
+   return disk_cache_create_with_default_size(gpu_name, driver_id, driver_flags,
+                                              UINT64_C(1) << 30);
+}
+
+struct disk_cache *
+disk_cache_create_with_default_size(const char *gpu_name, const char *driver_id,
+                                    uint64_t driver_flags, uint64_t default_size)
+{
    enum disk_cache_type cache_type;
    struct disk_cache *cache;
    uint64_t max_size = 0;
@@ -412,10 +420,8 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
       }
    }
 
-   /* Default to 1GB for maximum cache size. */
-   if (max_size == 0) {
-      max_size = 1024*1024*1024;
-   }
+   if (max_size == 0)
+      max_size = default_size;
 
    /* Create main writable cache. */
    cache = disk_cache_type_create(gpu_name, driver_id, NULL, driver_flags,

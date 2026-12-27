@@ -34,6 +34,7 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
+#include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_ppp_state_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -41,6 +42,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
@@ -1528,6 +1530,315 @@ test_descbuf_noop_does_not_split_m5_pass_merge(void)
    printf("PASS test_descbuf_noop_does_not_split_m5_pass_merge\n");
 }
 
+static void
+test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier(void)
+{
+   /* Verify that hk_agx3_fast_direct_draw_desc_rebind() updates
+    * cs->sync.read_img_bloom and materializes deferred frag_img_barriers[]
+    * across descriptor-set, descriptor-buffer, and inline push-descriptor
+    * rebinds, restoring render-start USC invalidation and preserving WAR order
+    * for a later render targeting the rebound image. */
+   struct test_fixture f;
+   fixture_init(&f, false);
+   f.dev.load_hazard_frag = true;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   fs->info.reads_images = true;
+
+   const uint64_t va_a = UINT64_C(0x80000000);
+   uint64_t va_b = UINT64_C(0x81000000);
+   const uint64_t bloom_a = hk_sync_image_bloom(va_a);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += 0x10000ull;
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   uint64_t va_c = va_b + 0x1000000ull;
+   while (hk_sync_image_bloom(va_c) & (bloom_a | bloom_b))
+      va_c += 0x10000ull;
+   const uint64_t bloom_c = hk_sync_image_bloom(va_c);
+   uint64_t va_out = va_c + 0x1000000ull;
+   while (hk_sync_image_bloom(va_out) & (bloom_a | bloom_b | bloom_c))
+      va_out += 0x10000ull;
+   const uint64_t bloom_out = hk_sync_image_bloom(va_out);
+
+   struct hk_image img_b = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_b}},
+   };
+   struct hk_image img_c = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_c}},
+   };
+   struct hk_image img_out = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_out}},
+   };
+   const VkRect2D area = {{0, 0}, {64, 64}};
+
+   /* 1. Render Pass A (r1) writes img_b and ends with an attachment -> fragment
+    *    read barrier, which defers into cmd->sync.frag_img_barriers[]. */
+   struct hk_cs r1 = {.type = HK_CS_VDM};
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans(cmd, &img_b.vk, 0, 0, 1, 64, 64, area,
+                                   false, false, true, true, false, va_b,
+                                   va_b + 0x10000ull, va_b, va_b + 0x10000ull,
+                                   0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   gfx->render.att_bloom = bloom_b;
+   list_addtail(&r1.node, &cmd->control_streams);
+   struct hk_cs *r1_slot = &r1;
+   hk_sync_stream_created(cmd, &r1, &r1_slot, false);
+   hk_sync_end_rendering(cmd, false);
+
+   const VkImageMemoryBarrier2 att_to_frag_b = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = hk_image_to_handle(&img_b),
+   };
+   const VkDependencyInfo dep_b = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &att_to_frag_b,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep_b, true);
+   CHECK(cmd->sync.frag_img_barrier_count == 1);
+   CHECK(cmd->sync.frag_img_barrier_max_vdm == &r1);
+
+   /* 2. Render Pass B (f.cs) renders to img_out. Draw 1 binds set1_a (TexA),
+    *    which does not overlap img_b, leaving f.cs without a wait on r1 and
+    *    with USC invalidation elided. */
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans(cmd, &img_out.vk, 0, 0, 1, 64, 64, area,
+                                   false, false, true, true, false, va_out,
+                                   va_out + 0x10000ull, va_out,
+                                   va_out + 0x10000ull, 0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   gfx->render.att_bloom = bloom_out;
+   list_addtail(&f.cs.node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+   f.set1_a.gfx_img_bloom = bloom_a;
+   f.set1_b.gfx_img_bloom = bloom_b;
+
+   bind_initial_and_arm(&f, false);
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   CHECK(fast->valid && fast->desc_rebind_ready);
+   hk_note_pre_raster_images_ex(cmd, &f.cs, true);
+   CHECK(f.cs.sync.read_img_bloom == bloom_a);
+   CHECK(f.cs.sync.dep[HK_SYNC_VDM].cut == NULL);
+   uint32_t vdm_barrier_word = 0;
+   f.cs.agx3_vdm_barrier_ptr = &vdm_barrier_word;
+   f.cs.sync.usc_inval_elided = true;
+
+   /* 3. Draw 2 rebinds set1_b (img_b) on the fast direct-draw path: must
+    *    record bloom_b into read_img_bloom, materialize RAW wait on r1, and
+    *    restore render-start USC invalidation. */
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((f.cs.sync.read_img_bloom & bloom_b) == bloom_b);
+   CHECK(f.cs.sync.dep[HK_SYNC_VDM].cut == &r1);
+   CHECK(!f.cs.sync.usc_inval_elided);
+   CHECK((vdm_barrier_word & AGX_VDM_BARRIER_CORE_USC_INVAL) != 0);
+   hk_sync_end_rendering(cmd, false);
+
+   /* 4. Render Pass C (r3) transitions img_b back to COLOR_ATTACHMENT_OPTIMAL
+    *    via a narrowed attachment-only barrier and writes img_b: WAR wait on
+    *    Render Pass B (f.cs) must be preserved via f.cs.sync.read_img_bloom. */
+   const VkImageMemoryBarrier2 frag_to_att_b = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .image = hk_image_to_handle(&img_b),
+   };
+   const VkDependencyInfo dep_war_b = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &frag_to_att_b,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep_war_b, true);
+
+   struct hk_cs r3 = {.type = HK_CS_VDM};
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans(cmd, &img_b.vk, 0, 0, 1, 64, 64, area,
+                                   false, false, true, true, false, va_b,
+                                   va_b + 0x10000ull, va_b, va_b + 0x10000ull,
+                                   0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   gfx->render.att_bloom = bloom_b;
+   list_addtail(&r3.node, &cmd->control_streams);
+   struct hk_cs *r3_slot = &r3;
+   hk_sync_stream_created(cmd, &r3, &r3_slot, false);
+   CHECK(r3.sync.dep[HK_SYNC_VDM].cut == &f.cs);
+   hk_sync_end_rendering(cmd, false);
+
+   /* 5. Push-descriptor inline rebind and descriptor-buffer offset rebind on
+    *    the fast direct-draw path: both must track read_img_bloom and
+    *    materialize deferred frag_img_barriers[]. */
+   uint64_t va_d = va_out + 0x1000000ull;
+   while (hk_sync_image_bloom(va_d) & (bloom_a | bloom_b | bloom_c | bloom_out))
+      va_d += 0x10000ull;
+   const uint64_t bloom_d = hk_sync_image_bloom(va_d);
+   uint64_t va_out2 = va_d + 0x1000000ull;
+   while (hk_sync_image_bloom(va_out2) &
+          (bloom_a | bloom_b | bloom_c | bloom_out | bloom_d))
+      va_out2 += 0x10000ull;
+   const uint64_t bloom_out2 = hk_sync_image_bloom(va_out2);
+
+   struct hk_image img_d = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_d}},
+   };
+   struct hk_image img_out2 = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_out2}},
+   };
+
+   struct hk_cs r_c = {.type = HK_CS_VDM};
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans(cmd, &img_c.vk, 0, 0, 1, 64, 64, area,
+                                   false, false, true, true, false, va_c,
+                                   va_c + 0x10000ull, va_c, va_c + 0x10000ull,
+                                   0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   gfx->render.att_bloom = bloom_c;
+   list_addtail(&r_c.node, &cmd->control_streams);
+   struct hk_cs *r_c_slot = &r_c;
+   hk_sync_stream_created(cmd, &r_c, &r_c_slot, false);
+   hk_sync_end_rendering(cmd, false);
+
+   VkImageMemoryBarrier2 att_to_frag_c = att_to_frag_b;
+   att_to_frag_c.image = hk_image_to_handle(&img_c);
+   const VkDependencyInfo dep_c = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &att_to_frag_c,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep_c, true);
+
+   struct hk_cs r_d = {.type = HK_CS_VDM};
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans(cmd, &img_d.vk, 0, 0, 1, 64, 64, area,
+                                   false, false, true, true, false, va_d,
+                                   va_d + 0x10000ull, va_d, va_d + 0x10000ull,
+                                   0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   gfx->render.att_bloom = bloom_d;
+   list_addtail(&r_d.node, &cmd->control_streams);
+   struct hk_cs *r_d_slot = &r_d;
+   hk_sync_stream_created(cmd, &r_d, &r_d_slot, false);
+   hk_sync_end_rendering(cmd, false);
+
+   VkImageMemoryBarrier2 att_to_frag_d = att_to_frag_b;
+   att_to_frag_d.image = hk_image_to_handle(&img_d);
+   const VkDependencyInfo dep_d = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &att_to_frag_d,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep_d, true);
+
+   struct hk_cs r4 = f.cs;
+   memset(&r4.sync, 0, sizeof(r4.sync));
+   r4.current = f.vdm_buf;
+   r4.start = f.vdm_buf;
+   r4.end = f.vdm_buf + 16384;
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans(cmd, &img_out2.vk, 0, 0, 1, 64, 64, area,
+                                   false, false, true, true, false, va_out2,
+                                   va_out2 + 0x10000ull, va_out2,
+                                   va_out2 + 0x10000ull, 0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   gfx->render.att_bloom = bloom_out2;
+   list_addtail(&r4.node, &cmd->control_streams);
+   cmd->current_cs.gfx = &r4;
+   hk_sync_stream_created(cmd, &r4, &cmd->current_cs.gfx, false);
+
+   /* Re-arm fast draw on r4 with set1_a (TexA). */
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
+                            NULL);
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(desc);
+   struct agx_draw arm_draw = {
+      .indexed = true,
+      .index_size = AGX_INDEX_SIZE_U16,
+      .index_buffer = gfx->index.buffer.addr,
+      .index_buffer_range_B = gfx->index.buffer.range,
+   };
+   hk_agx3_arm_direct_draw_fast(cmd, &r4, 0, arm_draw, false, false, false,
+                                false);
+   CHECK(fast->valid && fast->desc_rebind_ready);
+   hk_note_pre_raster_images_ex(cmd, &r4, true);
+   CHECK(r4.sync.read_img_bloom == bloom_a);
+   CHECK(r4.sync.dep[HK_SYNC_VDM].cut == NULL);
+
+   /* Inline push-descriptor rebind referencing img_c waits on r_c (not r_d). */
+   struct hk_push_descriptor_set push1 = {
+      .size = 64,
+      .data_dirty = true,
+      .gfx_img_bloom = bloom_c,
+   };
+   memset(push1.data, 0x5a, 64);
+   desc->push[1] = &push1;
+   desc->push_active |= BITFIELD_BIT(1);
+   desc->push_dirty |= BITFIELD_BIT(1);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((r4.sync.read_img_bloom & bloom_c) == bloom_c);
+   CHECK(r4.sync.dep[HK_SYNC_VDM].cut == &r_c);
+   desc->push[1] = NULL;
+   desc->push_active &= ~BITFIELD_BIT(1);
+
+   /* Descriptor-buffer offset rebind fails closed to UINT64_MAX and waits on
+    * the latest deferred barrier (r_d). */
+   cmd->state.descriptor_buffers[0] = UINT64_C(0x31000000);
+   const uint32_t db_idx = 0;
+   const VkDeviceSize db_off = 0x200;
+   const VkSetDescriptorBufferOffsetsInfoEXT db_oi = {
+      .sType = VK_STRUCTURE_TYPE_SET_DESCRIPTOR_BUFFER_OFFSETS_INFO_EXT,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .firstSet = 1,
+      .setCount = 1,
+      .pBufferIndices = &db_idx,
+      .pOffsets = &db_off,
+   };
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &db_oi);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(r4.sync.read_img_bloom == UINT64_MAX);
+   CHECK(r4.sync.dep[HK_SYNC_VDM].cut == &r_d);
+   hk_sync_end_rendering(cmd, false);
+
+   fixture_fini(&f);
+   printf("PASS test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier\n");
+}
+
 int
 main(void)
 {
@@ -1537,5 +1848,6 @@ main(void)
    test_declines_and_guardrails();
    test_fast_ppp_word_parity_and_dyn_desc_rebind();
    test_descbuf_noop_does_not_split_m5_pass_merge();
+   test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    return 0;
 }

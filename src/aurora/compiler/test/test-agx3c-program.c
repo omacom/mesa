@@ -820,6 +820,11 @@ test_unused_vertex_outputs_chip(enum agx_chip chip)
    gen.output_select = 0x40000 | 0x180000 | 0x10000 | 0xff;
    CHECK(agx_ppp_hal300_graphics_core_pack(chip, &gen, &state));
    CHECK(!memcmp(state.bytes + state.offsets[3] + 16, words139, 4));
+   gen.output_select |= 0x00400000u;
+   CHECK(agx_ppp_hal300_graphics_core_pack(chip, &gen, &state));
+   gen.output_select |= 0x00800000u;
+   CHECK(!agx_ppp_hal300_graphics_core_pack(chip, &gen, &state));
+   gen.output_select = 0x40000 | 0x180000 | 0x10000 | 0xff;
    gen.vertex_varying_components = 126;
    gen.fragment_varying_components = 126;
    gen.varying_counts_32 = 126;

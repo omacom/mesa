@@ -75,6 +75,9 @@ struct agx3_ioto_uniform_program_workspace {
    struct agx_ioto_load_relocation *relocations;
    size_t relocation_capacity;
    size_t *relocation_count;
+   /* Optional output receiving the byte offset of the first COPY record in any
+    * completed round (or *written if no COPY was emitted). */
+   size_t *first_copy_offset;
 };
 
 /* Conservative body-scratch bound for the validated ranges.  The returned

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 #include "util/format/u_format.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "agx_nir.h"
 }
@@ -1771,7 +1772,7 @@ compute_loads_before_first_use(enum agx_chip chip, unsigned extra_live_32,
    agx_index off = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
    agx_index held[AGX3B_NUM_REGS / 2];
-   assert(extra_live_32 <= ARRAY_SIZE(held));
+   CHECK(extra_live_32 <= ARRAY_SIZE(held));
    for (unsigned i = 0; i < extra_live_32; ++i)
       held[i] = agx_mov_imm(b, 32, 100 + i);
 
@@ -2128,6 +2129,233 @@ TEST(AGX3VisionOpts, Top2MinRejectsNonScalarCondition)
    EXPECT_FALSE(agx_nir_opt_top2_min(b.shader));
    nir_validate_shader(b.shader, "after_top2_non_scalar");
    ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, Top2MaxIntegerAnd16Bit)
+{
+   /* 1. 32-bit signed top-2 max + 16-bit unsigned top-2 min both collapse,
+    *    while misordered initializers (init1 < init2 for max) stay untouched. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      const bool is_max = (mode != 1);
+      const unsigned bits = (mode == 1) ? 16u : 32u;
+      const bool bad_init = (mode == 2);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "top2_max_16");
+      nir_def *base =
+         nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+      nir_def *n =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *init1 =
+         mode == 1 ? nir_imm_intN_t(&b, 0xffffu, 16)
+                   : nir_imm_int(&b, bad_init ? 10 : INT32_MIN);
+      nir_def *init2 =
+         mode == 1 ? nir_imm_intN_t(&b, 0xffffu, 16)
+                   : nir_imm_int(&b, bad_init ? 20 : INT32_MIN);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *hdr = nir_loop_first_block(loop);
+
+      nir_phi_instr *phi_i = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b1 = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b2 = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_idx = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi_i->instr, &phi_i->def, 1, 32);
+      nir_def_init(&phi_b1->instr, &phi_b1->def, 1, bits);
+      nir_def_init(&phi_b2->instr, &phi_b2->def, 1, bits);
+      nir_def_init(&phi_idx->instr, &phi_idx->def, 1, 32);
+      nir_phi_instr_add_src(phi_i, pre, zero);
+      nir_phi_instr_add_src(phi_b1, pre, init1);
+      nir_phi_instr_add_src(phi_b2, pre, init2);
+      nir_phi_instr_add_src(phi_idx, pre, zero);
+
+      nir_push_if(&b, nir_ige(&b, &phi_i->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *d = nir_load_global(
+         &b, 1, bits,
+         nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, &phi_i->def, 2))),
+         .access =
+            (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+
+      nir_def *better1 = is_max ? nir_ilt(&b, &phi_b1->def, d)
+                                : nir_ult(&b, d, &phi_b1->def);
+      nir_def *better2 = is_max ? nir_ilt(&b, &phi_b2->def, d)
+                                : nir_ult(&b, d, &phi_b2->def);
+      nir_def *b1_next = nir_bcsel(&b, better1, d, &phi_b1->def);
+      nir_def *b2_next = nir_bcsel(
+         &b, better1, &phi_b1->def, nir_bcsel(&b, better2, d, &phi_b2->def));
+      nir_def *idx_next = nir_bcsel(&b, better1, &phi_i->def, &phi_idx->def);
+      nir_def *i_next = nir_iadd_imm(&b, &phi_i->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(phi_i, latch, i_next);
+      nir_phi_instr_add_src(phi_b1, latch, b1_next);
+      nir_phi_instr_add_src(phi_b2, latch, b2_next);
+      nir_phi_instr_add_src(phi_idx, latch, idx_next);
+      nir_instr_insert(nir_before_block(hdr), &phi_i->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b1->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b2->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_idx->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *out1 = bits == 16 ? nir_u2u32(&b, &phi_b1->def) : &phi_b1->def;
+      nir_def *out2 = bits == 16 ? nir_u2u32(&b, &phi_b2->def) : &phi_b2->def;
+      nir_store_global(&b, nir_vec3(&b, out1, out2, &phi_idx->def), base,
+                       .write_mask = 7);
+      nir_validate_shader(b.shader, "before_top2_max_16");
+
+      EXPECT_EQ(agx_nir_opt_top2_min(b.shader), !bad_init);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after_top2_max_16");
+
+      unsigned bcsels = 0, pri_ops = 0;
+      const nir_op expect_pri = is_max ? nir_op_imax : nir_op_umin;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            bcsels += (op == nir_op_bcsel);
+            pri_ops += (op == expect_pri);
+         }
+      }
+      if (!bad_init) {
+         /* Only idx_next keeps a bcsel; b1 and b2 use min/max directly. */
+         EXPECT_EQ(bcsels, 1u);
+         EXPECT_EQ(pri_ops, 2u);
+      } else {
+         EXPECT_EQ(pri_ops, 0u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, Top2MinMaxFastMathFloatAndStrictRejection)
+{
+   struct {
+      bool is_max;
+      unsigned bits;
+      unsigned fp_ctrl;
+      bool nan_init;
+      bool raw_bcsel;
+      bool expect_opt;
+   } cases[] = {
+      {false, 32, nir_fp_fast_math, false, false, true},
+      {true, 16, nir_fp_fast_math, false, false, true},
+      {false, 32, nir_fp_preserve_inf, false, false, true},
+      {false, 32, nir_fp_preserve_nan, false, false, false},
+      {false, 32, nir_fp_preserve_signed_zero, false, false, false},
+      {true, 32, nir_fp_exact | nir_fp_preserve_sz_inf_nan, false, false, false},
+      {false, 32, nir_fp_fast_math, true, false, false},
+      {false, 32, nir_fp_fast_math, false, true, false},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.fp_ctrl);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "top2_float");
+      nir_def *base =
+         nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+      nir_def *n =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      float init_val = c.nan_init ? NAN : (c.is_max ? -1e4f : 1e4f);
+      nir_def *init1 = c.bits == 16 ? nir_imm_float16(&b, init_val)
+                                    : nir_imm_float(&b, init_val);
+      nir_def *init2 = c.bits == 16 ? nir_imm_float16(&b, init_val)
+                                    : nir_imm_float(&b, init_val);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *hdr = nir_loop_first_block(loop);
+
+      nir_phi_instr *phi_i = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b1 = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b2 = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi_i->instr, &phi_i->def, 1, 32);
+      nir_def_init(&phi_b1->instr, &phi_b1->def, 1, c.bits);
+      nir_def_init(&phi_b2->instr, &phi_b2->def, 1, c.bits);
+      nir_phi_instr_add_src(phi_i, pre, zero);
+      nir_phi_instr_add_src(phi_b1, pre, init1);
+      nir_phi_instr_add_src(phi_b2, pre, init2);
+
+      nir_push_if(&b, nir_ige(&b, &phi_i->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *d = nir_load_global(
+         &b, 1, c.bits,
+         nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, &phi_i->def, 2))),
+         .access =
+            (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+
+      b.fp_math_ctrl = c.fp_ctrl;
+      nir_def *better1 = c.is_max ? nir_flt(&b, &phi_b1->def, d)
+                                  : nir_flt(&b, d, &phi_b1->def);
+      nir_def *b1_next;
+      nir_def *b2_next;
+      if (c.raw_bcsel) {
+         nir_def *better2 = c.is_max ? nir_flt(&b, &phi_b2->def, d)
+                                     : nir_flt(&b, d, &phi_b2->def);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         b1_next = nir_bcsel(&b, better1, d, &phi_b1->def);
+         b2_next = nir_bcsel(
+            &b, better1, &phi_b1->def, nir_bcsel(&b, better2, d, &phi_b2->def));
+      } else {
+         b1_next = c.is_max ? nir_fmax(&b, d, &phi_b1->def)
+                            : nir_fmin(&b, d, &phi_b1->def);
+         nir_def *b2_else = c.is_max ? nir_fmax(&b, d, &phi_b2->def)
+                                     : nir_fmin(&b, d, &phi_b2->def);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         b2_next = nir_bcsel(&b, better1, &phi_b1->def, b2_else);
+      }
+      nir_def *i_next = nir_iadd_imm(&b, &phi_i->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(phi_i, latch, i_next);
+      nir_phi_instr_add_src(phi_b1, latch, b1_next);
+      nir_phi_instr_add_src(phi_b2, latch, b2_next);
+      nir_instr_insert(nir_before_block(hdr), &phi_i->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b1->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b2->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *out1 = c.bits == 16 ? nir_f2f32(&b, &phi_b1->def) : &phi_b1->def;
+      nir_def *out2 = c.bits == 16 ? nir_f2f32(&b, &phi_b2->def) : &phi_b2->def;
+      nir_store_global(&b, nir_vec2(&b, out1, out2), base, .write_mask = 3);
+      nir_validate_shader(b.shader, "before_top2_float");
+
+      EXPECT_EQ(agx_nir_opt_top2_min(b.shader), c.expect_opt);
+      if (c.expect_opt && (c.fp_ctrl & nir_fp_preserve_inf)) {
+         unsigned checked = 0;
+         bool saw_flt = false;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_flt || alu->op == nir_op_fmin ||
+                   alu->op == nir_op_fmax) {
+                  EXPECT_TRUE(alu->fp_math_ctrl & nir_fp_preserve_inf);
+                  saw_flt |= (alu->op == nir_op_flt);
+                  checked++;
+               }
+            }
+         }
+         EXPECT_TRUE(saw_flt);
+         EXPECT_GE(checked, 4u);
+      }
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after_top2_float");
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(AGX3VisionOpts, SharedIndexSortNegativeNonSort)
@@ -6681,5 +6909,252 @@ TEST(AGX3VisionOpts, HoistRuntimeUnrollGuardBound)
       nir_validate_shader(b.shader, "hoist guard bound variant");
       EXPECT_EQ(count_entry_bcsels(b.shader), 0u);
       ralloc_free(b.shader);
+   }
+}
+
+/* Cross-block word pairs: the predecessor loads one word of a two-word record
+ * and branches on its bounds selection, and the block it falls into loads the
+ * other word with its own selection. */
+struct xb_word_case {
+   int k_off = 4;
+   int l_off = 0;
+   unsigned k_comps = 1;
+   bool l_spec = true;
+   bool l_reorder = true;
+   bool store_after_k = false;
+   bool pop_exec_end = false;
+   bool extra_pred = false;
+   bool alu_before_l = false;
+   bool other_index = false;
+   bool latch = false;
+};
+
+struct xb_word_result {
+   bool progress;
+   unsigned pred_loads, block_loads;
+   agx_instr *merged;
+   agx_index k_dest, l_dest;
+   unsigned selections;
+};
+
+static xb_word_result
+run_xb_word_case(void *mem, const xb_word_case &c)
+{
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key *key = rzalloc(mem, agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   b->shader->key = key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_block *pred = agx_start_block(b->shader);
+   util_dynarray_init(&pred->predecessors, pred);
+   agx_block *blk = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index bound = agx_uniform(8, AGX_SIZE_32);
+   agx_index idx = agx_mov_imm(b, 32, 3);
+   agx_index idx2 = agx_mov_imm(b, 32, 5);
+
+   agx_index k_dest = c.k_comps == 1
+                         ? agx_temp(b->shader, AGX_SIZE_32)
+                         : agx_vec_temp(b->shader, AGX_SIZE_32, c.k_comps);
+   agx_instr *K = agx_device_load_to(b, k_dest, base, idx, AGX_FORMAT_I32,
+                                     BITFIELD_MASK(c.k_comps), 2, false);
+   K->memory_byte_offset = c.k_off;
+   K->memory_can_reorder = true;
+   K->memory_can_speculate = true;
+   agx_index k_word = k_dest;
+   if (c.k_comps > 1) {
+      agx_instr *split = agx_split(b, c.k_comps, k_dest);
+      agx_foreach_dest(split, d)
+         split->dest[d] = agx_temp(b->shader, AGX_SIZE_32);
+      k_word = split->dest[0];
+   }
+   agx_index k_sel =
+      agx_icmpsel(b, idx, bound, k_word, agx_zero(), AGX_ICOND_ULT);
+   if (c.store_after_k)
+      agx_device_store(b, k_sel, base, agx_immediate(64), AGX_FORMAT_I32, 1,
+                       0, false);
+   if (c.pop_exec_end)
+      agx_pop_exec(b, 1);
+   else
+      agx_if_icmp(b, k_sel, agx_zero(), 1, AGX_ICOND_UEQ, true, NULL);
+
+   agx_block_add_successor(pred, blk);
+   if (c.latch) {
+      pred->loop_header = true;
+      agx_block_add_successor(pred, pred);
+   } else {
+      agx_block_add_successor(pred, join);
+   }
+
+   b->cursor = agx_after_block(blk);
+   if (c.alu_before_l)
+      agx_unit_test(b, agx_fadd(b, bound, bound));
+   agx_index l_dest = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *L = agx_device_load_to(b, l_dest, base,
+                                     c.other_index ? idx2 : idx,
+                                     AGX_FORMAT_I32, 1, 2, false);
+   L->memory_byte_offset = c.l_off;
+   L->memory_can_reorder = c.l_reorder;
+   L->memory_can_speculate = c.l_spec;
+   agx_unit_test(b, agx_icmpsel(b, idx, bound, l_dest, agx_zero(),
+                                AGX_ICOND_ULT));
+   agx_block_add_successor(blk, join);
+   if (c.extra_pred)
+      agx_block_add_successor(join, blk);
+
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, k_sel);
+
+   xb_word_result r = {};
+   r.k_dest = k_dest;
+   r.l_dest = l_dest;
+   r.progress = agx3_merge_m5_word_loads(b->shader);
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_ICMPSEL)
+            r.selections++;
+         if (I->op != AGX_OPCODE_DEVICE_LOAD)
+            continue;
+         if (block == pred) {
+            r.pred_loads++;
+            if (I->mask == 0x3)
+               r.merged = I;
+         } else if (block == blk) {
+            r.block_loads++;
+         }
+      }
+   }
+   return r;
+}
+
+TEST(AGX3CrossBlockWordPair, MergesTopOfBlockWordIntoPredecessor)
+{
+   void *mem = ralloc_context(NULL);
+   xb_word_result r = run_xb_word_case(mem, {});
+   EXPECT_TRUE(r.progress);
+   EXPECT_EQ(r.pred_loads, 1u);
+   EXPECT_EQ(r.block_loads, 0u);
+   ASSERT_NE(r.merged, nullptr);
+   EXPECT_EQ(r.merged->memory_byte_offset, 0);
+   EXPECT_TRUE(r.merged->memory_can_reorder);
+   EXPECT_TRUE(r.merged->memory_can_speculate);
+   EXPECT_FALSE(r.merged->coherent);
+   EXPECT_EQ(r.merged->shift, 2u);
+
+   /* The lower word (+0) is the block's, the upper (+4) the predecessor's. */
+   agx_instr *split = agx_next_op(r.merged);
+   ASSERT_EQ(split->op, AGX_OPCODE_SPLIT);
+   EXPECT_TRUE(agx_is_equiv(split->dest[0], r.l_dest));
+   EXPECT_TRUE(agx_is_equiv(split->dest[1], r.k_dest));
+
+   /* Both bounds selections stay. */
+   EXPECT_EQ(r.selections, 2u);
+   ralloc_free(mem);
+}
+
+TEST(AGX3CrossBlockWordPair, MergesEitherWordOrder)
+{
+   void *mem = ralloc_context(NULL);
+   xb_word_case c;
+   c.k_off = 8;
+   c.l_off = 12;
+   xb_word_result r = run_xb_word_case(mem, c);
+   EXPECT_TRUE(r.progress);
+   EXPECT_EQ(r.block_loads, 0u);
+   ASSERT_NE(r.merged, nullptr);
+   EXPECT_EQ(r.merged->memory_byte_offset, 8);
+   agx_instr *split = agx_next_op(r.merged);
+   ASSERT_EQ(split->op, AGX_OPCODE_SPLIT);
+   EXPECT_TRUE(agx_is_equiv(split->dest[0], r.k_dest));
+   EXPECT_TRUE(agx_is_equiv(split->dest[1], r.l_dest));
+   ralloc_free(mem);
+}
+
+/* Each case breaks one condition and leaves both loads where they are. */
+TEST(AGX3CrossBlockWordPair, KeepsLoadsThatMayNotMove)
+{
+   struct {
+      const char *name;
+      xb_word_case c;
+   } cases[] = {
+      {"not speculatable", {}},
+      {"not reorderable", {}},
+      {"store after predecessor load", {}},
+      {"predecessor restores lanes", {}},
+      {"block has two predecessors", {}},
+      {"other work first in block", {}},
+      {"different index", {}},
+      {"words not adjacent", {}},
+      {"loop exit", {}},
+      {"overlaps vector", {}},
+      {"next to vector", {}},
+   };
+   cases[0].c.l_spec = false;
+   cases[1].c.l_reorder = false;
+   cases[2].c.store_after_k = true;
+   cases[3].c.pop_exec_end = true;
+   cases[4].c.extra_pred = true;
+   cases[5].c.alu_before_l = true;
+   cases[6].c.other_index = true;
+   cases[7].c.k_off = 8;
+   cases[8].c.latch = true;
+   cases[9].c.k_comps = 4;
+   cases[9].c.k_off = 96;
+   cases[9].c.l_off = 100;
+   cases[10].c.k_comps = 3;
+   cases[10].c.k_off = 0;
+   cases[10].c.l_off = 12;
+
+   for (const auto &t : cases) {
+      SCOPED_TRACE(t.name);
+      void *mem = ralloc_context(NULL);
+      xb_word_result r = run_xb_word_case(mem, t.c);
+      EXPECT_FALSE(r.progress);
+      EXPECT_EQ(r.pred_loads, 1u);
+      EXPECT_EQ(r.block_loads, 1u);
+      EXPECT_EQ(r.merged, nullptr);
+      ralloc_free(mem);
+   }
+}
+
+/* A merged in-block load may only be speculated if every word it reads may. */
+TEST(AGX3CrossBlockWordPair, InBlockMergeKeepsSpeculation)
+{
+   for (bool second_spec : {true, false}) {
+      SCOPED_TRACE(second_spec);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      agx_index d[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         d[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_device_load_to(b, d[i], base, idx, AGX_FORMAT_I32,
+                                           1, 2, false);
+         I->memory_byte_offset = 4 * i;
+         I->memory_can_reorder = true;
+         I->memory_can_speculate = i == 0 || second_spec;
+      }
+      agx_unit_test(b, agx_iadd(b, d[0], d[1], 0));
+
+      EXPECT_TRUE(agx3_merge_m5_word_loads(b->shader));
+      unsigned loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            loads++;
+            EXPECT_EQ(I->mask, 0x3u);
+            EXPECT_EQ(I->memory_can_speculate, second_spec);
+         }
+      }
+      EXPECT_EQ(loads, 1u);
+      ralloc_free(mem);
    }
 }

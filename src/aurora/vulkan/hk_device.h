@@ -7,11 +7,16 @@
 
 #pragma once
 
+#include <strings.h>
+
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/u_queue.h"
 
+#include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_device.h"
 #include "util/rwlock.h"
+#include "util/rb_tree.h"
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
@@ -21,7 +26,9 @@
 #include "decode.h"
 #include "vk_cmd_queue.h"
 #include "vk_dispatch_table.h"
+#include "vk_instance.h"
 
+#include "hk_fs2cs.h"
 #include "hk_private.h"
 
 #include "hk_descriptor_table.h"
@@ -42,7 +49,8 @@ struct hk_shader_binary_cache_entry;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
-#define HK_SHADER_BINARY_CACHE_MAX 64
+#define HK_SHADER_BINARY_CACHE_MAX 256
+#define HK_SHADER_BINARY_CACHE_BUCKETS 512
 #define HK_CMD_SYNCOBJ_POOL 64
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
@@ -96,11 +104,14 @@ struct hk_sampler_heap {
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
- * from chunks. A chunk lives while anything allocated from it does. */
+ * from progressively grown chunks. A chunk lives while anything allocated
+ * from it does. */
 struct hk_code_heap {
    simple_mtx_t lock;
    struct agx_bo *chunk;
    uint32_t offset;
+   uint32_t next_chunk_size;
+   uint32_t max_chunk_size;
 };
 
 struct hk_gen1_sparse_table {
@@ -186,6 +197,13 @@ struct hk_device {
     * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
     * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
    simple_mtx_t image_va_binds_lock;
+   /* Direct allocations by VA, including descriptor targets.
+    * Protected by image_va_binds_lock. */
+   struct rb_tree cover_inputs;
+   /* Sticky across queues and recordings, including cached shaders. */
+   uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
+   bool cover_physical_writes;
+   bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
     * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed
@@ -208,9 +226,11 @@ struct hk_device {
 
    /* Host-CPU async query copy controls and fast-path atomic counters.
     * host_qcopy_enabled is computed once at device creation from HK_HOST_QCOPY
-    * and hk_queue_host_qcopy_supported() so non-native-AGX3 chips pay zero
+    * and hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
     * tracking overhead. When host_qcopy_inflight == 0, submits and teardown
-    * skip all host-qcopy worker locks. */
+    * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
+    * jobs that own deferred user output signals (excluding pure ts_alias jobs
+    * whose signals stayed on the kernel submit). */
    bool host_qcopy_enabled;
    bool host_qcopy_stats;
    /* Submit-time detachment of deferred graphics-scoped leading timestamps
@@ -220,6 +240,7 @@ struct hk_device {
    bool ts_alias_pack_enabled;
    bool empty_cdm_coalesce_enabled;
    int32_t host_qcopy_inflight;
+   int32_t host_qcopy_signal_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
@@ -285,6 +306,7 @@ struct hk_device {
     * emulation on layouts with late-updated sampled descriptors. */
    bool disable_late_desc_lazy_twins;
    bool disable_lazy_lod_bias;
+   bool disable_lazy_long_texel;
    /* Serializes submit-time lazy-twin patching of recorded command buffers
     * without holding host_alias.patch_lock during shader compilation. */
    simple_mtx_t lazy_twin_patch_lock;
@@ -333,6 +355,20 @@ struct hk_device {
    struct hk_compute_kick *compute_kick;
    uint32_t compute_kick_queues;
 
+   /* Background Tier 1 re-optimization queue for shaders initially compiled
+    * in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
+   struct {
+      struct util_queue queue;
+      bool initialized;
+      bool enabled;
+      uint32_t stopping;
+      uint32_t pending_jobs;
+      uint64_t pending_bytes;
+      mtx_t pause_mtx;
+      cnd_t pause_cnd;
+      uint32_t pause_count;
+   } reopt;
+
    struct hk_descriptor_table occlusion_queries;
    struct hk_sampler_heap samplers;
 
@@ -350,6 +386,9 @@ struct hk_device {
    /* G17P PBE buffer fills recorded so far, atomic. Their sweep direction
     * alternates, see hk_g17p_fill_buffer_pbe(). */
    uint32_t g17p_fills;
+   /* G17P PBE buffer copies recorded so far, atomic. Their sweep direction
+    * alternates, see hk_g17p_copy_buffer_pbe(). */
+   uint32_t g17p_copies;
 
    /* Parameters for Mesa's common acceleration-structure builder. */
    struct vk_acceleration_structure_build_args accel_struct_args;
@@ -408,6 +447,8 @@ struct hk_device {
    struct agx_bg_eot_cache bg_eot;
    /* frg-codegen v4 BG/EOT device cache (hk_cmd_draw.c). */
    struct hk_g17p_bg_eot_dev_cache *g17p_bg_eot_dev_cache;
+   /* General 1-draw depthless render-pass-to-compute lowering cache (hk_fs2cs.c). */
+   struct hk_fs2cs_cache fs2cs;
 
    /* VK_KHR_ray_tracing_pipeline shader group handles.  A handle is one
     * device-unique index, so a handle captured from a pipeline library keeps
@@ -476,6 +517,18 @@ struct hk_device {
    } rodata;
 
    struct hk_internal_shaders prolog_epilog;
+
+   /* Inline-blend fragment programs a draw needs but no cache holds are
+    * compiled here, off the recording thread (hk_fs_mono_queue_compile()).
+    * Not ok when the queue could not be created: those draws compile the
+    * program themselves, as before. */
+   struct util_queue fs_mono_queue;
+   bool fs_mono_queue_ok;
+
+   /* Shared by simultaneous pipeline builds. Only used for independent
+    * backends within one multi-raygen pipeline. */
+   struct util_queue rt_compile_queue;
+   bool rt_compile_queue_ok;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 
@@ -485,8 +538,11 @@ struct hk_device {
    struct {
       struct u_rwlock lock;
       uint32_t count;
+      uint32_t clock_hand;
       struct hk_shader_binary_cache_entry
          *entries[HK_SHADER_BINARY_CACHE_MAX];
+      struct hk_shader_binary_cache_entry
+         *buckets[HK_SHADER_BINARY_CACHE_BUCKETS];
    } shader_binary_cache;
 
    /* Device-wide command memory. Command buffers from different pools
@@ -578,6 +634,9 @@ struct hk_device {
        * empty checks. */
       uint32_t pending_count;
       uint32_t gpu_access_count;
+      /* 64-bit bloom mask of handles currently present in pending[] (under lock),
+       * for O(1) rejection of disjoint pools in hk_query_stamps_conflict(). */
+      uint64_t pending_handle_mask;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
@@ -589,6 +648,11 @@ struct hk_device {
       struct util_dynarray gpu_access;
       size_t gpu_access_prune_threshold;
       size_t gpu_access_updates_since_prune;
+      /* 2-way direct-mapped hint table into gpu_access[] (0 = empty, else
+       * index + 1) keyed on (handle, queue, start_B, end_B). Every probe
+       * validates index < count and exact key match, so prune/collapse need
+       * no rebuild. */
+      uint32_t gpu_access_hint[512];
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab
@@ -674,6 +738,9 @@ struct hk_device {
     * this chip (agx2_cdm_barrier_default_word()): the reduced word on the
     * dies it was measured on, the full word elsewhere. */
    uint32_t cdm_barrier_default_mask;
+   /* The flush in front of every compute stream (hk_cs::host_write_flush), or
+    * 0 where the chip needs none (agx_chip_host_write_flush()). */
+   uint32_t cdm_host_write_flush;
 
    struct {
       struct u_rwlock lock;
@@ -776,7 +843,7 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * host-flush compute command at the end of the submission,
  * hk_sync_host_flush() / hk_sync_defer_host_flush()).
  *
- * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * Needed on G17P, M5, and G18G (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
  * command completion alone does not reliably write GPU caches back for the
  * host when render and compute share a queue.
  *
@@ -789,11 +856,13 @@ static inline bool
 hk_cdm_host_flush_needed(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
-                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) &&
+          agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
 }
 
-/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
- * grounded standalone strong flush, so its stream is left as it is. */
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. Chips without
+ * AGX_RECORD_CDM_STANDALONE_FLUSH leave their stream as is. */
 static inline bool
 hk_cdm_flush_recorded(const struct hk_device *dev)
 {
@@ -827,7 +896,8 @@ hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
 static inline bool
 hk_cdm_visible_completion(const struct hk_device *dev)
 {
-   return agx_chip_g17_m5(dev->dev.chip) &&
+   return (agx_chip_g17_m5(dev->dev.chip) ||
+           agx_chip_is_agx3d(dev->dev.chip)) &&
           (dev->dev.params.features &
            DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
 }
@@ -1020,6 +1090,44 @@ hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
    return ok;
 }
 
+static inline bool
+hk_device_ensure_scratch_stages(struct hk_device *dev, bool vs, bool fs,
+                                bool cs)
+{
+   if (!vs && !fs && !cs)
+      return true;
+
+   const int64_t now_ns = os_time_get_nano();
+   bool ok = true;
+   simple_mtx_lock(&dev->scratch.lock);
+   if (vs && !agx_scratch_ensure(&dev->scratch.vs, now_ns))
+      ok = false;
+   if (ok && fs && !agx_scratch_ensure(&dev->scratch.fs, now_ns))
+      ok = false;
+   if (ok && cs && !agx_scratch_ensure(&dev->scratch.cs, now_ns))
+      ok = false;
+   simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
+}
+
+static inline bool
+hk_device_acquire_scratch_va(struct hk_device *dev, mesa_shader_stage stage,
+                             uint64_t *va_out)
+{
+   simple_mtx_lock(&dev->scratch.lock);
+   struct agx_scratch *scratch = hk_device_scratch_locked(dev, stage);
+   bool ok = agx_scratch_ensure(scratch, os_time_get_nano());
+   if (ok)
+      *va_out = scratch->buf->va->addr;
+   simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
+}
+
+/* Reap retired AGX2 scratch BOs and release idle stage scratch buffers once
+ * all device queues are confirmed idle (e.g. vkDeviceWaitIdle). */
+size_t hk_device_trim_scratch_idle(struct hk_device *dev, int64_t now_ns,
+                                   int64_t idle_ns);
+
 /* frg-codegen v4: device-lifetime cache of single-attachment G17P BG/EOT
  * launch programs (hk_cmd_draw.c). */
 void hk_g17p_bg_eot_dev_cache_init(struct hk_device *dev);
@@ -1042,6 +1150,46 @@ VkResult hk_queue_async_fence_begin(struct hk_device *dev,
                                     uint32_t *handle_out, uint64_t *seq_out);
 void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
                               uint64_t seq, bool succeeded);
+
+/* Progressive code-heap chunk cap for a given UMA system memory size. */
+uint32_t hk_code_heap_max_chunk_size(uint64_t sysmem_B);
+void hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B);
+void hk_code_heap_finish(struct hk_device *dev);
+
+static inline bool
+hk_is_fossilize_name(const char *name)
+{
+   return name && (!strcasecmp(name, "Fossilize") ||
+                   !strcasecmp(name, "fossilize_replay") ||
+                   !strcasecmp(name, "fossilize-replay"));
+}
+
+static inline bool
+hk_device_tier0_reopt_requested(const struct vk_app_info *app,
+                                const char *process)
+{
+   /* Replay can retain the game's application info. Compile Tier 1 up front
+    * so the pipeline cache gets the optimized binary even if teardown cancels
+    * queued work. An explicit HK_TIER0_REOPT still takes precedence.
+    */
+   const bool replay = hk_is_fossilize_name(process) ||
+                       hk_is_fossilize_name(app->app_name) ||
+                       hk_is_fossilize_name(app->engine_name);
+   return debug_get_bool_option("HK_TIER0_REOPT", !replay);
+}
+
+/* Whether a device may use Tier 0 fast-compile mode and background Tier 1
+ * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the
+ * background reopt queue/binary cache are chip-agnostic across all admitted
+ * chips (AGX2, AGX3B, AGX3C, AGX3D). */
+static inline bool
+hk_device_tier0_reopt_supported(enum agx_chip chip, bool env_enabled,
+                                uint64_t compiler_debug)
+{
+   return agx_chip_is_admitted(chip) && env_enabled &&
+          !(compiler_debug &
+            (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT));
+}
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

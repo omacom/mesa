@@ -185,3 +185,169 @@ TEST_F(NarrowSubwordLoads, RefusesUnsafeOrMismatchedShapes)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(NarrowSubwordLoads, SignedIbitfieldExtractAndIshr)
+{
+   for (unsigned variant = 0; variant < 6; ++variant) {
+      const bool half = (variant & 1) != 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "narrow signed");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *off = nir_load_subgroup_invocation(&b);
+      nir_def *idx = nir_ushr_imm(&b, off, half ? 1 : 2);
+      nir_def *word = nir_load_agx(&b, 1, 32, base, idx,
+                                   .access = ACCESS_NON_WRITEABLE, .base = 0,
+                                   .format = PIPE_FORMAT_R32_UINT,
+                                   .sign_extend = false);
+
+      nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, off, half ? 1 : 3),
+                                    half ? 4 : 3);
+      nir_def *res;
+      if (variant < 2) {
+         res = nir_ibitfield_extract(&b, word, shift,
+                                     nir_imm_int(&b, half ? 16 : 8));
+      } else if (variant < 4) {
+         nir_def *shifted = nir_ishr(&b, word, shift);
+         res = nir_iand_imm(&b, shifted, half ? 0xffff : 0xff);
+      } else {
+         nir_def *shifted = nir_ishr(&b, word, shift);
+         res = half ? nir_i2i32(&b, nir_i2i16(&b, shifted))
+                    : nir_i2i32(&b, nir_i2i8(&b, shifted));
+      }
+      nir_store_global(&b, res, base, .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_opt_narrow_subword_loads(b.shader)) << variant;
+      nir_validate_shader(b.shader, "after narrow signed");
+
+      nir_intrinsic_instr *load = find_agx_load(b.shader);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ(load->def.bit_size, 16u);
+      EXPECT_EQ(nir_intrinsic_format(load),
+                half ? PIPE_FORMAT_R16_UINT : PIPE_FORMAT_R8_UINT);
+      EXPECT_EQ(nir_intrinsic_base(load), 0u);
+      EXPECT_EQ(load->src[1].ssa, off);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(NarrowSubwordLoads, ByteAddressedHalfwordLoads)
+{
+   for (unsigned variant = 0; variant < 5; ++variant) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "narrow byte halfword");
+      b.shader->info.max_subgroup_size = 32;
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *bounded = nir_load_subgroup_invocation(&b);
+      nir_def *unbounded = agx_test_load_preamble(&b, 1, 32, 4);
+
+      nir_def *idx = NULL;
+      nir_def *shift = NULL;
+      unsigned expect_base = 0;
+      nir_def *expect_idx = NULL;
+
+      if (variant == 0) {
+         nir_def *byte_off = nir_ishl_imm(&b, bounded, 1);
+         idx = nir_iand_imm(&b, byte_off, 0xfffffffcu);
+         shift = nir_ishl_imm(&b, nir_iand_imm(&b, bounded, 1), 4);
+         expect_base = 0;
+         expect_idx = bounded;
+      } else if (variant == 1) {
+         idx = nir_ishl_imm(&b, nir_ushr_imm(&b, bounded, 1), 2);
+         shift = nir_ishl_imm(&b, nir_iand_imm(&b, bounded, 1), 4);
+         expect_base = 0;
+         expect_idx = bounded;
+      } else if (variant == 2) {
+         idx = nir_iand_imm(&b, unbounded, 0xfffffffcu);
+         shift = nir_ishl_imm(&b, nir_iand_imm(&b, unbounded, 2), 3);
+         expect_base = AGX_NIR_MEMORY_INDEX_BYTES;
+      } else if (variant == 3) {
+         nir_def *byte_off = nir_ishl_imm(&b, unbounded, 1);
+         idx = nir_iand_imm(&b, byte_off, 0xfffffffcu);
+         shift = nir_iand_imm(&b, nir_ishl_imm(&b, byte_off, 3), 31);
+         expect_base = AGX_NIR_MEMORY_INDEX_BYTES;
+         expect_idx = byte_off;
+      } else {
+         idx = nir_iand_imm(&b, unbounded, 0xfffffffcu);
+         shift = nir_ishl_imm(&b, nir_iand_imm(&b, nir_ushr_imm(&b, unbounded, 1), 1), 4);
+         expect_base = AGX_NIR_MEMORY_INDEX_BYTES;
+      }
+
+      nir_def *word = nir_load_agx(&b, 1, 32, base, idx,
+                                   .access = ACCESS_NON_WRITEABLE,
+                                   .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                                   .format = PIPE_FORMAT_R32_UINT,
+                                   .sign_extend = false);
+      nir_def *val = nir_ubitfield_extract(&b, word, shift, nir_imm_int(&b, 16));
+      nir_store_global(&b, val, base, .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_opt_narrow_subword_loads(b.shader)) << variant;
+      nir_validate_shader(b.shader, "after narrow byte halfword");
+
+      nir_intrinsic_instr *load = find_agx_load(b.shader);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ(load->def.bit_size, 16u);
+      EXPECT_EQ(nir_intrinsic_format(load), PIPE_FORMAT_R16_UINT);
+      EXPECT_EQ(nir_intrinsic_base(load), expect_base) << variant;
+      if (expect_idx)
+         EXPECT_EQ(load->src[1].ssa, expect_idx) << variant;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(NarrowSubwordLoads, RefusesMisalignedByteHalfwordShift)
+{
+   for (unsigned variant = 0; variant < 2; ++variant) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "narrow misaligned half");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *byte_off = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *idx = nir_iand_imm(&b, byte_off, 0xfffffffcu);
+      nir_def *word = nir_load_agx(&b, 1, 32, base, idx,
+                                   .access = ACCESS_NON_WRITEABLE,
+                                   .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                                   .format = PIPE_FORMAT_R32_UINT,
+                                   .sign_extend = false);
+      nir_def *shift = variant == 0
+                          ? nir_ishl_imm(&b, nir_iand_imm(&b, byte_off, 3), 3)
+                          : nir_iand_imm(&b, nir_ishl_imm(&b, byte_off, 3), 31);
+      nir_def *val = nir_ubitfield_extract(&b, word, shift, nir_imm_int(&b, 16));
+      nir_store_global(&b, val, base, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_narrow_subword_loads(b.shader)) << variant;
+      ralloc_free(b.shader);
+   }
+}
+
+/* On AGX2 (byte_indices=false), packed byte loads `buf[off >> 2]` simplify to
+ * `load_global(base + u2u64(off & ~3))`. Verify address lowering peels the
+ * mask to `ushr(off, 2)` and subword narrowing turns it into an R8_UINT load
+ * indexed directly by `off`. */
+TEST_F(NarrowSubwordLoads, MaskedGlobalByteLoadLowersAndNarrowsWithoutByteIndices)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2 masked byte load");
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *off = nir_load_subgroup_invocation(&b);
+   nir_def *addr =
+      nir_iadd(&b, base, nir_u2u64(&b, nir_iand_imm(&b, off, 0xfffffffcu)));
+   nir_def *word = nir_load_global(&b, 1, 32, addr,
+                                   .access = ACCESS_NON_WRITEABLE,
+                                   .align_mul = 4);
+   nir_def *shift = nir_iand_imm(&b, nir_ishl_imm(&b, off, 3), 31);
+   nir_def *val = nir_ubitfield_extract(&b, word, shift, nir_imm_int(&b, 8));
+   nir_store_global(&b, val, agx_test_load_preamble(&b, 1, 64, 8),
+                    .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_lower_address(b.shader, false, false, false));
+   ASSERT_TRUE(agx_nir_opt_narrow_subword_loads(b.shader));
+   nir_validate_shader(b.shader, "after agx2 masked byte load");
+
+   nir_intrinsic_instr *load = find_agx_load(b.shader);
+   ASSERT_NE(load, nullptr);
+   EXPECT_EQ(load->def.bit_size, 16u);
+   EXPECT_EQ(nir_intrinsic_format(load), PIPE_FORMAT_R8_UINT);
+   EXPECT_EQ(nir_intrinsic_base(load), 0u);
+   EXPECT_EQ(load->src[0].ssa, base);
+   EXPECT_EQ(load->src[1].ssa, off);
+   ralloc_free(b.shader);
+}

@@ -163,6 +163,51 @@ agx_interchange_format(enum pipe_format format)
    }
 }
 
+/* Import-only AVD video Interchange formats decoded to a linear shadow via
+ * libagx_ax12_decode_{y,uv} (8-bit NV12) and libagx_ax03_decode_{y,uv}
+ * (10-bit P010/P030). Kept separate from agx_interchange_format() so
+ * allocation paths (agx_interchange_allowed()) never pick Interchange for
+ * single- or dual-channel textures. */
+static inline bool
+agx_video_interchange_ax12_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_NV12:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+agx_video_interchange_ax03_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_P010:
+   case PIPE_FORMAT_P030:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+agx_video_interchange_format(enum pipe_format format)
+{
+   return agx_video_interchange_ax12_format(format) ||
+          agx_video_interchange_ax03_format(format);
+}
+
+static inline uint32_t
+agx_video_interchange_slot_B(bool is_ax12, bool uv)
+{
+   return is_ax12 ? (uv ? 512 : 1024) : (uv ? 640 : 1280);
+}
+
 /* The one rule for advertising and choosing Interchange: GPU capability
  * plus format. Modifier queries and agx_interchange_allowed() share it, so
  * other chips and formats see the modifier list they always did. */

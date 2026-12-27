@@ -71,6 +71,53 @@ hk_nir_has_minmax_candidates(const nir_shader *nir)
    return false;
 }
 
+static uint16_t
+tex_minmax_sampler_set_mask(const nir_tex_instr *tex)
+{
+   int src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (src_idx < 0)
+      src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (src_idx < 0)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   const nir_deref_instr *deref = nir_src_as_deref(tex->src[src_idx].src);
+   while (deref && (deref->deref_type == nir_deref_type_array ||
+                    deref->deref_type == nir_deref_type_struct))
+      deref = nir_deref_instr_parent(deref);
+
+   if (!deref || deref->deref_type != nir_deref_type_var || !deref->var)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   const uint32_t set = deref->var->data.descriptor_set;
+   if (set >= HK_MAX_SETS)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   return (uint16_t)BITFIELD_BIT(set);
+}
+
+uint16_t
+hk_nir_minmax_candidate_set_mask(const nir_shader *nir)
+{
+   uint16_t mask = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!hk_nir_tex_is_minmax_op(tex))
+               continue;
+            mask |= tex_minmax_sampler_set_mask(tex);
+            if (mask == (uint16_t)BITFIELD_MASK(HK_MAX_SETS))
+               return mask;
+         }
+      }
+   }
+
+   return mask;
+}
+
 static bool
 sampler_deref_known_no_minmax(const nir_deref_instr *deref,
                               struct vk_descriptor_set_layout *const *vk_layouts,
@@ -932,15 +979,69 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
 }
 
 static bool
-if_contains_clamp_to_0_tex(nir_if *nif)
+block_dominates_cf_node(const nir_block *block, const nir_cf_node *target)
+{
+   const nir_cf_node *b_node = &block->cf_node;
+   const nir_cf_node *cur = target;
+   while (cur && cur->parent != b_node->parent)
+      cur = cur->parent;
+   if (!cur)
+      return false;
+
+   for (const nir_cf_node *n = b_node; n;
+        n = nir_cf_node_next((nir_cf_node *)n)) {
+      if (n == cur)
+         return true;
+      if (n->type == nir_cf_node_block &&
+          nir_block_ends_in_jump((nir_block *)n))
+         return false;
+   }
+   return false;
+}
+
+static bool
+same_texture_handle(nir_def *a, nir_def *b)
+{
+   if (a == b)
+      return true;
+   nir_intrinsic_instr *ia = find_bindless_image(a);
+   nir_intrinsic_instr *ib = find_bindless_image(b);
+   if (!ia || !ib || nir_intrinsic_desc_set(ia) != nir_intrinsic_desc_set(ib))
+      return false;
+
+   nir_scalar sa = nir_scalar_chase_movs(nir_get_scalar(ia->src[0].ssa, 0));
+   nir_scalar sb = nir_scalar_chase_movs(nir_get_scalar(ib->src[0].ssa, 0));
+   if (nir_scalar_equal(sa, sb))
+      return true;
+   return nir_scalar_is_const(sa) && nir_scalar_is_const(sb) &&
+          nir_scalar_as_uint(sa) == nir_scalar_as_uint(sb);
+}
+
+static bool
+if_has_companion_clamp_to_0_tex(nir_if *nif, const nir_tex_instr *tex,
+                                nir_def *tex_handle, nir_def *coord_src)
 {
    foreach_list_typed(nir_cf_node, node, node, &nif->then_list) {
       if (node->type != nir_cf_node_block)
          continue;
       nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
-         if (instr->type == nir_instr_type_tex &&
-             (nir_instr_as_tex(instr)->backend_flags &
-              AGX_TEXTURE_FLAG_CLAMP_TO_0))
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *t0 = nir_instr_as_tex(instr);
+         if (!(t0->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0))
+            continue;
+         if (t0->op != tex->op || t0->sampler_dim != tex->sampler_dim ||
+             t0->is_array != tex->is_array)
+            continue;
+         const int t0_tex_idx =
+            nir_tex_instr_src_index(t0, nir_tex_src_texture_handle);
+         const int t0_coord_idx =
+            nir_tex_instr_src_index(t0, nir_tex_src_coord);
+         if (t0_tex_idx < 0 || t0_coord_idx < 0)
+            continue;
+         if (t0->src[t0_coord_idx].src.ssa != coord_src)
+            continue;
+         if (same_texture_handle(t0->src[t0_tex_idx].src.ssa, tex_handle))
             return true;
       }
    }
@@ -948,7 +1049,8 @@ if_contains_clamp_to_0_tex(nir_if *nif)
 }
 
 static void
-guard_outer_border_if(nir_builder *b, nir_tex_instr *tex, nir_def *is_minmax,
+guard_outer_border_if(nir_builder *b, nir_tex_instr *tex, nir_def *tex_handle,
+                      nir_def *coord_src, nir_def *is_minmax,
                       struct util_dynarray *guarded_ifs)
 {
    nir_foreach_use(src, &tex->def) {
@@ -959,7 +1061,21 @@ guard_outer_border_if(nir_builder *b, nir_tex_instr *tex, nir_def *is_minmax,
       if (!prev || prev->type != nir_cf_node_if)
          continue;
       nir_if *nif = nir_cf_node_as_if(prev);
-      if (!if_contains_clamp_to_0_tex(nif))
+
+      /* Custom-border emulation places the original sample before the
+       * if (has_custom) wrapper with an empty else branch feeding the merge
+       * phi. Require structural dominance so guarding nif->condition before
+       * nif never references a non-dominating is_minmax, and match the
+       * companion clamp-to-0 sample so unrelated ifs are untouched. */
+      if (!block_dominates_cf_node(tex->instr.block, &nif->cf_node))
+         continue;
+      if (!exec_list_is_singular(&nif->else_list) ||
+          !exec_list_is_empty(&nir_if_first_else_block(nif)->instr_list))
+         continue;
+      nir_phi_src *psrc = container_of(src, nir_phi_src, src);
+      if (psrc->pred != nir_if_last_else_block(nif))
+         continue;
+      if (!if_has_companion_clamp_to_0_tex(nif, tex, tex_handle, coord_src))
          continue;
 
       bool already = false;
@@ -1070,11 +1186,17 @@ hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
             nir_ushr_imm(&b, sc_pair, 16 + HK_SAMPLER_REDUCTION_MODE_SHIFT), 3);
          nir_def *is_minmax = nir_ine_imm(&b, red_mode, 0);
 
+         /* Emulated min/max coordinate and derivative arithmetic runs in fp32
+          * (matching txs/size_f and 1.0f constants); widen fp16 coordinates
+          * without altering the original sample in the weighted-average arm. */
+         nir_def *coord_f32 =
+            coord_src->bit_size == 32 ? coord_src : nir_f2f32(&b, coord_src);
+
          /* Compute implicit quad derivatives outside the divergent branch. */
          if ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
              tex->sampler_dim != GLSL_SAMPLER_DIM_RECT && can_implicit_deriv) {
             nir_def *spatial =
-               nir_trim_vector(&b, coord_src, spatial_coord_components(tex));
+               nir_trim_vector(&b, coord_f32, spatial_coord_components(tex));
             ddx_src = nir_ddx(&b, spatial);
             ddy_src = nir_ddy(&b, spatial);
          }
@@ -1083,13 +1205,14 @@ hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
           * weighted-average border blend so min/max samples use only their
           * per-tap border replacement. */
          if (border_active)
-            guard_outer_border_if(&b, tex, is_minmax, &guarded_ifs);
+            guard_outer_border_if(&b, tex, tex_handle, coord_src, is_minmax,
+                                  &guarded_ifs);
 
          b.cursor = nir_before_instr(&tex->instr);
          nir_if *nif = nir_push_if(&b, is_minmax);
          nir_def *minmax_res = emit_minmax_sample(
             &b, tex, chip, border_active, tex_handle, sampler_set,
-            sampler_desc_offs_B, sw_addr, red_mode, coord_src, offset_src,
+            sampler_desc_offs_B, sw_addr, red_mode, coord_f32, offset_src,
             lod_src, bias_src, ddx_src, ddy_src, min_lod_src);
          nir_push_else(&b, nif);
          nir_instr_remove(&tex->instr);

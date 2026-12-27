@@ -77,6 +77,9 @@ match_block(agx_context *ctx, agx_block *block)
 void
 agx_opt_break_if(agx_context *ctx)
 {
+   if (list_is_empty(&ctx->blocks) || list_is_singular(&ctx->blocks))
+      return;
+
    agx_foreach_block(ctx, block) {
       match_block(ctx, block);
    }

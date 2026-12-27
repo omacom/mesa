@@ -17,9 +17,22 @@
 
 /* Transient command stream pooling: command stream uploads try to simply copy
  * into wherever we left off. If there isn't space, we allocate a new entry
- * into the pool and copy there */
+ * into the pool and copy there. Slabs start at AGX_POOL_INITIAL_SLAB_SIZE
+ * (32 KiB) and double up to AGX_POOL_MAX_SLAB_SIZE (256 KiB). */
 
-#define POOL_SLAB_SIZE (256 * 1024)
+static inline size_t
+agx_pool_slab_size(const struct agx_pool *pool)
+{
+   return pool->next_slab_size ? pool->next_slab_size
+                               : (size_t)AGX_POOL_INITIAL_SLAB_SIZE;
+}
+
+static inline void
+agx_pool_advance_slab_size(struct agx_pool *pool, size_t cur_slab_sz)
+{
+   pool->next_slab_size =
+      MIN2(cur_slab_sz * 2, (size_t)AGX_POOL_MAX_SLAB_SIZE);
+}
 
 static struct agx_bo *
 agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz, unsigned align)
@@ -58,11 +71,15 @@ agx_pool_init(struct agx_pool *pool, struct agx_device *dev, const char *label,
    pool->dev = dev;
    pool->create_flags = create_flags;
    pool->label = label;
+   pool->next_slab_size = AGX_POOL_INITIAL_SLAB_SIZE;
    pool->bos = UTIL_DYNARRAY_INIT;
    pool->host = UTIL_DYNARRAY_INIT;
 
-   if (prealloc && dev)
-      agx_pool_alloc_backing(pool, POOL_SLAB_SIZE, 0);
+   if (prealloc && dev) {
+      const size_t slab_sz = agx_pool_slab_size(pool);
+      if (agx_pool_alloc_backing(pool, slab_sz, 0))
+         agx_pool_advance_slab_size(pool, slab_sz);
+   }
 }
 
 void
@@ -86,6 +103,7 @@ agx_pool_cleanup(struct agx_pool *pool)
    util_dynarray_fini(&pool->host);
    pool->transient_bo = NULL;
    pool->transient_offset = 0;
+   pool->next_slab_size = AGX_POOL_INITIAL_SLAB_SIZE;
    pool->failed = false;
 }
 
@@ -147,8 +165,9 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
          return (struct agx_ptr){0};
       }
 
+      const size_t slab_sz = agx_pool_slab_size(pool);
       const size_t bo_sz =
-         ALIGN_POT(MAX2((size_t)POOL_SLAB_SIZE, sz), AIL_PAGESIZE);
+         ALIGN_POT(MAX2(slab_sz, sz), AIL_PAGESIZE);
       struct agx_bo *fresh = agx_pool_alloc_backing(pool, bo_sz, alignment);
 
       if (unlikely(fresh == NULL)) {
@@ -159,6 +178,7 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
          return (struct agx_ptr){0};
       }
 
+      agx_pool_advance_slab_size(pool, slab_sz);
       bo = fresh;
       offset = 0;
    }

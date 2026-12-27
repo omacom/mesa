@@ -12,6 +12,8 @@
  *     eagerly, like its parent.
  *  3. Stipple statically off: the twin builds neither.
  *  4. The mode survives a serialize/deserialize round trip of the parent.
+ *
+ * Also exercise serialization of fragment and compute optimization twins.
  */
 
 #include <stdio.h>
@@ -200,6 +202,7 @@ fixture_init(struct fixture *f, enum agx_chip chip)
    dev->vk.enabled_features.bresenhamLines = true;
    dev->vk.enabled_features.stippledBresenhamLines = true;
    dev->dev = pdev->dev;
+   u_rwlock_init(&dev->shader_binary_cache.lock);
 
    uint32_t stride = 0, alignment = 0;
    hk_descriptor_stride_align_for_type(
@@ -222,6 +225,7 @@ fixture_init(struct fixture *f, enum agx_chip chip)
 static void
 fixture_fini(struct fixture *f)
 {
+   hk_shader_binary_cache_finish(f->dev);
    free(f->layout);
    free(f->dev);
    free(f->pdev);
@@ -252,9 +256,13 @@ static struct hk_api_shader *
 round_trip(struct fixture *f, struct hk_api_shader *shader)
 {
    struct blob blob;
+   blob_init_fixed(&blob, NULL, SIZE_MAX);
+   CHECK(shader->vk.ops->serialize(&f->dev->vk, &shader->vk, &blob));
+   const size_t size = blob.size;
+   blob_finish(&blob);
    blob_init(&blob);
    CHECK(shader->vk.ops->serialize(&f->dev->vk, &shader->vk, &blob));
-   CHECK(!blob.out_of_memory);
+   CHECK(!blob.out_of_memory && blob.size == size);
 
    struct blob_reader reader;
    blob_reader_init(&reader, blob.data, blob.size);
@@ -262,8 +270,9 @@ round_trip(struct fixture *f, struct hk_api_shader *shader)
    VkResult res = hk_device_shader_ops.deserialize(
       &f->dev->vk, &reader, hk_shader_binary_version(f->pdev->dev.chip),
       &f->dev->vk.alloc, &deser);
-   blob_finish(&blob);
    CHECK(res == VK_SUCCESS && deser != NULL);
+   CHECK(!reader.overrun && reader.current == reader.end);
+   blob_finish(&blob);
    return container_of(deser, struct hk_api_shader, vk);
 }
 
@@ -350,8 +359,15 @@ check_static(struct fixture *f, bool stipple, bool deserialized)
    init_line_state(&state, &ia, &rs, stipple);
 
    p_atomic_set(&f->pdev->border_emulation, 0);
+   /* A static zero-to-one viewport can cross the feature boundary,
+    * including the lazy twin compiled without pipeline state below.
+    */
+   const struct vk_viewport_state vp = {0};
+   state.vp = &vp;
+   f->dev->vk.enabled_features.depthClipControl = deserialized && stipple;
    struct hk_api_shader *parent = compile_vs(f, &state);
    if (deserialized) {
+      f->dev->vk.enabled_features.depthClipControl = !stipple;
       struct hk_api_shader *copy = round_trip(f, parent);
       destroy(f, parent);
       parent = copy;
@@ -368,6 +384,7 @@ check_static(struct fixture *f, bool stipple, bool deserialized)
       CHECK(sw_instrs(border) > sw_instrs(parent));
 
    destroy(f, parent);
+   f->dev->vk.enabled_features.depthClipControl = false;
 }
 
 static void
@@ -384,13 +401,13 @@ check_chip(enum agx_chip chip)
 }
 
 static nir_shader *
-build_simple_fs(void)
+build_simple_fs(float red)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g mono round-trip fs");
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "twin round-trip fs");
    b.shader->info.internal = false;
 
-   nir_def *color = nir_imm_vec4(&b, 1.0f, 0.25f, 0.5f, 1.0f);
+   nir_def *color = nir_imm_vec4(&b, red, 0.25f, 0.5f, 1.0f);
    nir_store_output(&b, color, nir_imm_int(&b, 0),
                     .io_semantics = {.location = FRAG_RESULT_DATA0,
                                      .num_slots = 1},
@@ -408,7 +425,7 @@ check_g18g_frag_mono_round_trip(void)
 
    struct vk_shader_compile_info info = {
       .stage = MESA_SHADER_FRAGMENT,
-      .nir = build_simple_fs(),
+      .nir = build_simple_fs(1.0f),
       .robustness = &vk_robustness_disabled,
    };
    struct hk_api_shader *shader = NULL;
@@ -430,6 +447,92 @@ check_g18g_frag_mono_round_trip(void)
    fixture_fini(&f);
 }
 
+static nir_shader *
+build_simple_cs(unsigned add)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "twin round-trip cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                         .base = 0, .range = 8);
+   nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *addr = nir_iadd(&b, ptr, nir_ishl_imm(&b, nir_u2u64(&b, id), 2));
+   nir_store_global(&b, nir_iadd_imm(&b, id, add), addr, .align_mul = 4);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* Publish two distinguishable compiled binaries by hand so both snapshots
+ * are deterministic and neither import has access to a disk cache.
+ */
+static void
+check_tier1_round_trip(mesa_shader_stage stage)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G15S);
+   struct hk_api_shader *shaders[2] = {0};
+   for (unsigned i = 0; i < 2; ++i) {
+      struct vk_shader_compile_info info = {
+         .stage = stage,
+         .nir = stage == MESA_SHADER_FRAGMENT ? build_simple_fs(i)
+                                               : build_simple_cs(i),
+         .robustness = &vk_robustness_disabled,
+      };
+      CHECK(hk_compile_shader(f.dev, &info, NULL, &f.dev->vk.enabled_features,
+                              &f.dev->vk.alloc, &shaders[i]) == VK_SUCCESS);
+      CHECK(hk_api_num_variants(shaders[i]) == 1);
+   }
+
+   /* Neither a CS nor a FS needs a clip remap to import the binary. */
+   f.dev->vk.enabled_features.depthClipControl = true;
+   struct hk_api_shader *base = shaders[0];
+   base->is_tier0 = true;
+   base->has_tier1_cache_key = true;
+   memset(base->tier1_cache_key, 0x5a, sizeof(base->tier1_cache_key));
+   /* Give the variants distinct backend metadata even on chips that
+    * lower a constant fragment output entirely into the epilog.
+    */
+   base->variants[0].b.info.stats.instrs = 1234;
+   CHECK(shaders[1]->variants[0].b.info.stats.instrs != 1234);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (i)
+         __atomic_store_n(&base->tier1_twin, shaders[1], __ATOMIC_RELEASE);
+      struct hk_api_shader *copy = round_trip(&f, base);
+      CHECK(copy->vk.stage == stage);
+      CHECK(copy->is_tier0 == (i == 0));
+      CHECK(copy->has_tier1_cache_key == (i == 0));
+      CHECK(!copy->tier1_reopt && !copy->tier1_twin && !copy->tier0_origin);
+      if (!i)
+         CHECK(!memcmp(copy->tier1_cache_key, base->tier1_cache_key,
+                       sizeof(base->tier1_cache_key)));
+
+      const struct hk_shader *src = &shaders[i]->variants[0];
+      const struct hk_shader *dst = &copy->variants[0];
+      CHECK(dst->compiled && dst->info.stage == stage);
+      CHECK(dst->b.info.stats.instrs == src->b.info.stats.instrs);
+      CHECK(dst->root_descriptor_size == src->root_descriptor_size);
+      CHECK(dst->b.info.has_preamble == src->b.info.has_preamble);
+      CHECK(dst->code_size == src->code_size && dst->data_size == src->data_size);
+      if (src->code_size)
+         CHECK(!memcmp(dst->code_ptr, src->code_ptr, src->code_size));
+      if (src->data_size)
+         CHECK(!memcmp(dst->data_ptr, src->data_ptr, src->data_size));
+      CHECK(dst->g17p_mono_nir_size == src->g17p_mono_nir_size);
+      if (src->g17p_mono_nir_size)
+         CHECK(!memcmp(dst->g17p_mono_nir, src->g17p_mono_nir,
+                       src->g17p_mono_nir_size));
+      destroy(&f, copy);
+   }
+   __atomic_store_n(&base->tier1_twin, NULL, __ATOMIC_RELEASE);
+   destroy(&f, shaders[1]);
+   destroy(&f, base);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -439,6 +542,8 @@ main(void)
    check_chip(AGX_CHIP_G17P);
    check_chip(AGX_CHIP_G17S);
    check_g18g_frag_mono_round_trip();
+   check_tier1_round_trip(MESA_SHADER_FRAGMENT);
+   check_tier1_round_trip(MESA_SHADER_COMPUTE);
    glsl_type_singleton_decref();
    printf("hk_line_stipple_twins: OK\n");
    return 0;

@@ -31,7 +31,6 @@ agx3_bind_form_size(enum agx_isa_encoding encoding,
    return form < 0 ? 0 : t->forms[form].size;
 }
 
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -201,23 +200,41 @@ struct agx3_bind_memo {
    uint8_t out[2 * AGX3_MAX_WORDS];
 };
 
-/* Composition runs on parallel shader-compiler threads too. The memo is a
- * try-lock: a thread that finds it busy composes without it (and does not
- * store), so nobody waits, and the binder needs no threading library. */
-static struct agx3_bind_memo agx3_bind_memo[AGX3_BIND_MEMO_SLOTS];
-static atomic_flag agx3_bind_memo_busy = ATOMIC_FLAG_INIT;
-
-static bool
-agx3_bind_memo_lock(void)
-{
-   return !atomic_flag_test_and_set_explicit(&agx3_bind_memo_busy,
-                                             memory_order_acquire);
-}
+/* Per-thread composition memo: uses the same 8-byte static TLS pointer +
+ * tss_create(..., free) pattern as agx3_bind_scratch_buffer() so parallel
+ * shader-compiler threads never contend on a global atomic lock or skip memo
+ * lookups/stores while another thread is encoding. */
+static tss_t agx3_bind_memo_key_tss;
+static once_flag agx3_bind_memo_once = ONCE_FLAG_INIT;
+static bool agx3_bind_memo_key_valid;
+static _Thread_local struct agx3_bind_memo *agx3_bind_memo_tls;
 
 static void
-agx3_bind_memo_unlock(void)
+agx3_bind_memo_key_init(void)
 {
-   atomic_flag_clear_explicit(&agx3_bind_memo_busy, memory_order_release);
+   agx3_bind_memo_key_valid =
+      tss_create(&agx3_bind_memo_key_tss, free) == thrd_success;
+}
+
+static struct agx3_bind_memo *
+agx3_bind_memo_table(void)
+{
+   struct agx3_bind_memo *tbl = agx3_bind_memo_tls;
+   if (likely(tbl != NULL))
+      return tbl;
+   call_once(&agx3_bind_memo_once, agx3_bind_memo_key_init);
+   if (!agx3_bind_memo_key_valid)
+      return NULL;
+   tbl = tss_get(agx3_bind_memo_key_tss);
+   if (!tbl) {
+      tbl = calloc(AGX3_BIND_MEMO_SLOTS, sizeof(*tbl));
+      if (tbl && tss_set(agx3_bind_memo_key_tss, tbl) != thrd_success) {
+         free(tbl);
+         tbl = NULL;
+      }
+   }
+   agx3_bind_memo_tls = tbl;
+   return tbl;
 }
 
 /* The memo key for this composition, false if it has more nonzero fields
@@ -255,19 +272,20 @@ agx3_bind_memo_key(const agx3_table *t, enum agx3_mnemonic mnemonic, int ep,
 }
 
 static struct agx3_bind_memo *
-agx3_bind_memo_slot(const struct agx3_bind_memo *key)
+agx3_bind_memo_slot(struct agx3_bind_memo *tbl, const struct agx3_bind_memo *key)
 {
-   return &agx3_bind_memo[key->hash & (AGX3_BIND_MEMO_SLOTS - 1)];
+   return &tbl[key->hash & (AGX3_BIND_MEMO_SLOTS - 1)];
 }
 
 static enum agx3_bind_memo_status
 agx3_bind_memo_get(const struct agx3_bind_memo *key, uint8_t *out,
                    uint8_t *len)
 {
-   if (!agx3_bind_memo_lock())
+   struct agx3_bind_memo *tbl = agx3_bind_memo_table();
+   if (!tbl)
       return AGX3_BIND_MEMO_MISS;
    enum agx3_bind_memo_status status = AGX3_BIND_MEMO_MISS;
-   const struct agx3_bind_memo *e = agx3_bind_memo_slot(key);
+   const struct agx3_bind_memo *e = agx3_bind_memo_slot(tbl, key);
    if (e->len && e->hash == key->hash && e->table == key->table &&
        e->mnemonic == key->mnemonic && e->ep == key->ep &&
        e->nfields == key->nfields &&
@@ -282,7 +300,6 @@ agx3_bind_memo_get(const struct agx3_bind_memo *key, uint8_t *out,
          status = AGX3_BIND_MEMO_HIT;
       }
    }
-   agx3_bind_memo_unlock();
    return status;
 }
 
@@ -290,9 +307,10 @@ static void
 agx3_bind_memo_put(const struct agx3_bind_memo *key, const uint8_t *out,
                    uint8_t len)
 {
-   if (len == 0 || len > sizeof(key->out) || !agx3_bind_memo_lock())
+   struct agx3_bind_memo *tbl = agx3_bind_memo_table();
+   if (len == 0 || len > sizeof(key->out) || !tbl)
       return;
-   struct agx3_bind_memo *e = agx3_bind_memo_slot(key);
+   struct agx3_bind_memo *e = agx3_bind_memo_slot(tbl, key);
    e->hash = key->hash;
    e->table = key->table;
    e->mnemonic = key->mnemonic;
@@ -304,7 +322,6 @@ agx3_bind_memo_put(const struct agx3_bind_memo *key, const uint8_t *out,
    }
    memcpy(e->out, out, len);
    e->len = len;
-   agx3_bind_memo_unlock();
 }
 
 bool

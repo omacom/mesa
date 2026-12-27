@@ -196,7 +196,7 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
          legacy->unk_mipmapped || legacy->page_aligned_layers)) ||
        (legacy->level == 0 && legacy->levels == 1 && legacy->unk_mipmapped) ||
        (legacy->layout == AGX_LAYOUT_INTERCHANGE &&
-        (!gen9 || layered || multisample || !legacy->compressed)) ||
+        ((!gen9 && !gen10) || layered || multisample || !legacy->compressed)) ||
        (legacy->layout != AGX_LAYOUT_LINEAR &&
         legacy->layout != AGX_LAYOUT_TWIDDLED &&
         legacy->layout != AGX_LAYOUT_GPU &&

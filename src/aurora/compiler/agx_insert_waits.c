@@ -65,17 +65,23 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
  * long blocks with many independent async loads.
  */
 static unsigned *
-compute_first_use_positions(agx_block *block, unsigned *count_out)
+compute_first_use_positions(agx_block *block, unsigned *stack_buf,
+                            unsigned stack_cap, unsigned *count_out)
 {
    unsigned n = 0;
-   agx_foreach_instr_in_block(block, I)
+   bool has_async = false;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_is_async(I))
+         has_async = true;
       n++;
+   }
 
    *count_out = n;
-   if (!n)
+   if (!n || !has_async)
       return NULL;
 
-   unsigned *first_use = malloc(n * sizeof(unsigned));
+   unsigned *first_use =
+      n <= stack_cap ? stack_buf : malloc(n * sizeof(unsigned));
    if (!first_use)
       return NULL;
 
@@ -150,48 +156,57 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
       ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
       agx_chip_is_agx2(ctx->key->dev.chip);
    unsigned block_len = 0;
+   unsigned stack_first_use[512];
    unsigned *first_use =
-      smart_waits ? compute_first_use_positions(block, &block_len) : NULL;
+      smart_waits
+         ? compute_first_use_positions(block, stack_first_use,
+                                       ARRAY_SIZE(stack_first_use), &block_len)
+         : NULL;
    unsigned pos = 0;
 
    agx_foreach_instr_in_block_safe(block, I) {
       uint8_t wait_mask = 0;
 
-      /* Check for read-after-write */
-      agx_foreach_src(I, s) {
-         if (I->src[s].type != AGX_INDEX_REGISTER)
-            continue;
+      if (slots[0].nr_pending || slots[1].nr_pending) {
+         /* Check for read-after-write */
+         agx_foreach_src(I, s) {
+            if (I->src[s].type != AGX_INDEX_REGISTER)
+               continue;
 
-         unsigned nr_read = agx_index_size_16(I->src[s]);
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (BITSET_TEST_COUNT(slots[slot].writes, I->src[s].value, nr_read))
-               wait_mask |= BITSET_BIT(slot);
+            unsigned nr_read = agx_index_size_16(I->src[s]);
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending &&
+                   BITSET_TEST_COUNT(slots[slot].writes, I->src[s].value,
+                                     nr_read))
+                  wait_mask |= BITSET_BIT(slot);
+            }
          }
-      }
 
-      /* Check for write-after-write */
-      agx_foreach_dest(I, d) {
-         if (I->dest[d].type != AGX_INDEX_REGISTER)
-            continue;
+         /* Check for write-after-write */
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type != AGX_INDEX_REGISTER)
+               continue;
 
-         unsigned nr_writes = agx_index_size_16(I->dest[d]);
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
-                                  nr_writes))
-               wait_mask |= BITSET_BIT(slot);
+            unsigned nr_writes = agx_index_size_16(I->dest[d]);
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending &&
+                   BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
+                                     nr_writes))
+                  wait_mask |= BITSET_BIT(slot);
+            }
          }
-      }
 
-      /* Check for barriers */
-      if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (slots[slot].nr_pending && slots[slot].drain_on_tg_barrier)
-               wait_mask |= BITSET_BIT(slot);
-         }
-      } else if (I->op == AGX_OPCODE_MEMORY_BARRIER) {
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (slots[slot].nr_pending)
-               wait_mask |= BITSET_BIT(slot);
+         /* Check for barriers */
+         if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending && slots[slot].drain_on_tg_barrier)
+                  wait_mask |= BITSET_BIT(slot);
+            }
+         } else if (I->op == AGX_OPCODE_MEMORY_BARRIER) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending)
+                  wait_mask |= BITSET_BIT(slot);
+            }
          }
       }
 
@@ -299,7 +314,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
       pos++;
    }
 
-   free(first_use);
+   if (first_use != stack_first_use)
+      free(first_use);
 
    /* If there are outstanding messages, wait for them. An ordinary shader's
     * exit block does not need a wait because nothing executes afterward.

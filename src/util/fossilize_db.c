@@ -39,6 +39,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifdef FOZ_DB_UTIL_DYNAMIC_LIST
@@ -120,24 +121,25 @@ create_foz_db_filenames(const char *cache_path,
 
 /* This looks at stuff that was added to the index since the last time we looked at it. This is safe
  * to do without locking the file as we assume the file is append only */
-static void
-update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
+static bool
+update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx,
+                 bool repair_torn)
 {
    off_t current = ftello(db_idx);
    if (current < 0 || fseeko(db_idx, 0, SEEK_END) != 0)
-      return;
+      return false;
    off_t end = ftello(db_idx);
    if (end < 0)
-      return;
+      return false;
    uint64_t offset = current;
    uint64_t len = end;
    uint64_t parsed_offset = offset;
 
    if (offset == len)
-      return;
+      return true;
 
    if (fseeko(db_idx, (off_t)offset, SEEK_SET) != 0)
-      return;
+      return false;
    while (offset < len) {
       char bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header)];
       struct foz_payload_header *header;
@@ -196,8 +198,17 @@ update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
       _mesa_hash_table_u64_insert(foz_db->index_db, key, entry);
    }
 
-
-   fseeko(db_idx, (off_t)parsed_offset, SEEK_SET);
+   if (parsed_offset != len) {
+      if (!repair_torn || parsed_offset < FOZ_REF_MAGIC_SIZE) {
+         fseeko(db_idx, (off_t)parsed_offset, SEEK_SET);
+         return false;
+      }
+      fflush(db_idx);
+      clearerr(db_idx);
+      if (ftruncate(fileno(db_idx), (off_t)parsed_offset) != 0)
+         return false;
+   }
+   return fseeko(db_idx, (off_t)parsed_offset, SEEK_SET) == 0;
 }
 
 /* exclusive flock with timeout. timeout is in nanoseconds */
@@ -268,13 +279,12 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
           sizeof(stream_reference_magic_and_version))
          goto fail;
 
-      if (fwrite(stream_reference_magic_and_version, 1,
+      if (fflush(foz_db->file[file_idx]) != 0 ||
+          fwrite(stream_reference_magic_and_version, 1,
                  sizeof(stream_reference_magic_and_version), db_idx) !=
-          sizeof(stream_reference_magic_and_version))
+             sizeof(stream_reference_magic_and_version) ||
+          fflush(db_idx) != 0)
          goto fail;
-
-      fflush(foz_db->file[file_idx]);
-      fflush(db_idx);
    }
 
    flock(fileno(foz_db->file[file_idx]), LOCK_UN);
@@ -284,10 +294,10 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
     * the foz_db hash table requires locking to prevent racing between this
     * updated thread loading DBs at runtime and cache entry read/writes. */
       simple_mtx_lock(&foz_db->mtx);
-      update_foz_index(foz_db, db_idx, file_idx);
+      update_foz_index(foz_db, db_idx, file_idx, false);
       simple_mtx_unlock(&foz_db->mtx);
    } else {
-      update_foz_index(foz_db, db_idx, file_idx);
+      update_foz_index(foz_db, db_idx, file_idx, false);
    }
 
    foz_db->alive = true;
@@ -616,7 +626,7 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
    struct foz_db_entry *entry =
       _mesa_hash_table_u64_search(foz_db->index_db, hash);
    if (!entry && foz_db->db_idx) {
-      update_foz_index(foz_db, foz_db->db_idx, 0);
+      update_foz_index(foz_db, foz_db->db_idx, 0, false);
       entry = _mesa_hash_table_u64_search(foz_db->index_db, hash);
    }
    if (!entry) {
@@ -689,7 +699,7 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 {
    uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
 
-   if (!foz_db->alive || !foz_db->file[0])
+   if (!foz_db->alive || !foz_db->file[0] || blob_size > UINT32_MAX)
       return false;
 
    /* The flock is per-fd, not per thread, we do it outside of the main mutex to avoid having to
@@ -705,72 +715,67 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 
    simple_mtx_lock(&foz_db->mtx);
 
-   update_foz_index(foz_db, foz_db->db_idx, 0);
-
-   struct foz_db_entry *entry =
-      _mesa_hash_table_u64_search(foz_db->index_db, hash);
-   if (entry) {
-      simple_mtx_unlock(&foz_db->mtx);
-      flock(fileno(foz_db->file[0]), LOCK_UN);
-      simple_mtx_unlock(&foz_db->flock_mtx);
-      return NULL;
-   }
-
-   /* Prepare db entry header and blob ready for writing */
-   struct foz_payload_header header;
-   header.uncompressed_size = blob_size;
-   header.format = FOSSILIZE_COMPRESSION_NONE;
-   header.payload_size = blob_size;
-   header.crc = util_hash_crc32(blob, blob_size);
-
-   if (fseeko(foz_db->file[0], 0, SEEK_END) != 0)
+   FILE *file = foz_db->file[0];
+   FILE *idx = foz_db->db_idx;
+   /* Readers can use a complete prefix. Under the exclusive writer lock,
+    * truncate any torn index tail back to the last complete record before
+    * appending new entries. */
+   if (!update_foz_index(foz_db, idx, 0, true) ||
+       _mesa_hash_table_u64_search(foz_db->index_db, hash))
       goto fail;
 
-   /* Write hash header to db */
+   const off_t idx_start = ftello(idx);
+   if (idx_start < FOZ_REF_MAGIC_SIZE || fseeko(file, 0, SEEK_END) != 0)
+      goto fail;
+
+   const off_t start = ftello(file);
+   if (start < FOZ_REF_MAGIC_SIZE || fflush(file) != 0)
+      goto fail;
+
    char hash_str[BLAKE3_HEX_LEN];
    _mesa_blake3_format(hash_str, cache_key_160bit);
-   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->file[0]) !=
-       FOSSILIZE_BLOB_HASH_LENGTH)
-      goto fail;
+   struct foz_payload_header header = {
+      .payload_size = blob_size,
+      .format = FOSSILIZE_COMPRESSION_NONE,
+      .crc = util_hash_crc32(blob, blob_size),
+      .uncompressed_size = blob_size,
+   };
 
-   off_t current = ftello(foz_db->file[0]);
-   if (current < 0)
-      goto fail;
-   uint64_t offset = current;
+   /* Sequential readers can scan the data file without consulting the
+    * index. Append the entire record in one syscall instead of exposing a
+    * buffered header followed by a partially flushed payload. */
+   const struct iovec record[] = {
+      {hash_str, FOSSILIZE_BLOB_HASH_LENGTH},
+      {&header, sizeof(header)},
+      {(void *)blob, blob_size},
+   };
+   const uint64_t size = FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header) +
+                         (uint64_t)blob_size;
+   ssize_t written = writev(fileno(file), record, 3);
+   if (written < 0 || (uint64_t)written != size)
+      goto rollback;
 
-   /* Write db entry header */
-   if (fwrite(&header, 1, sizeof(header), foz_db->file[0]) != sizeof(header))
-      goto fail;
-
-   /* Now write the db entry blob */
-   if (fwrite(blob, 1, blob_size, foz_db->file[0]) != blob_size)
-      goto fail;
-
-   /* Flush everything to file to reduce chance of cache corruption */
-   fflush(foz_db->file[0]);
-
-   /* Write hash header to index db */
-   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->db_idx) !=
-       FOSSILIZE_BLOB_HASH_LENGTH)
-      goto fail;
-
-   header.uncompressed_size = sizeof(uint64_t);
-   header.format = FOSSILIZE_COMPRESSION_NONE;
-   header.payload_size = sizeof(uint64_t);
+   /* Publish the offset only after the complete payload is visible. */
+   uint64_t offset = (uint64_t)start + FOSSILIZE_BLOB_HASH_LENGTH;
+   header.uncompressed_size = sizeof(offset);
+   header.payload_size = sizeof(offset);
    header.crc = 0;
 
-   if (fwrite(&header, 1, sizeof(header), foz_db->db_idx) !=
-       sizeof(header))
-      goto fail;
+   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, idx) !=
+          FOSSILIZE_BLOB_HASH_LENGTH ||
+       fwrite(&header, 1, sizeof(header), idx) != sizeof(header) ||
+       fwrite(&offset, 1, sizeof(offset), idx) != sizeof(offset) ||
+       fflush(idx) != 0 || ferror(idx)) {
+      /* Discard a partial index record before another writer can append. */
+      fflush(idx);
+      clearerr(idx);
+      if (ftruncate(fileno(idx), idx_start) != 0 ||
+          fseeko(idx, idx_start, SEEK_SET) != 0)
+         goto fail;
+      goto rollback;
+   }
 
-   if (fwrite(&offset, 1, sizeof(uint64_t), foz_db->db_idx) !=
-       sizeof(uint64_t))
-      goto fail;
-
-   /* Flush everything to file to reduce chance of cache corruption */
-   fflush(foz_db->db_idx);
-
-   entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);
+   struct foz_db_entry *entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);
    entry->header = header;
    entry->offset = offset;
    entry->file_idx = 0;
@@ -783,6 +788,11 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 
    return true;
 
+rollback:
+   /* Keep the last complete prefix on a short write (e.g. ENOSPC). */
+   if (ftruncate(fileno(file), start) != 0)
+      debug_printf("Failed to restore FOZ cache after short write: %s\n",
+                   strerror(errno));
 fail:
    simple_mtx_unlock(&foz_db->mtx);
 fail_file:

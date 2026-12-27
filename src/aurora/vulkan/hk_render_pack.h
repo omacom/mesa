@@ -209,6 +209,10 @@ struct hk_render_pack_edges {
     * terminate is in place). */
    uint8_t *terminate;
    uint64_t linked;
+   /* True while any VDM control stream in this command buffer carries non-zero
+    * submit-time render-pack scissor/depth-bias index rebasing that must be
+    * restored on an unpacked submission. */
+   bool has_rebased_tables;
 
    /* Guarded tail payloads skipped by hk_render_pack_reset(): read only when
     * head / tail / empty_resume / empty_suspend / transition_count are set,
@@ -677,6 +681,7 @@ struct hk_device;
 struct hk_rpack_pre_group {
    unsigned first;
    unsigned count;
+   /* Of the stream, behind the flush in front of it (hk_cs::host_write_flush). */
    size_t offset;
    size_t bytes;
 };
@@ -735,16 +740,6 @@ bool hk_render_pack_pass_aliases_va_ranges(
    const struct hk_render_pack_pass *pass, const struct util_dynarray *ranges,
    bool overflow);
 
-/* Runtime toggle for unified-layout pass-merge & deferred-clear
- * extensions (HK_PASS_MERGE_UNIFIED_EXT, default enabled). */
-bool hk_pass_merge_unified_ext_enabled(void);
-void hk_pass_merge_unified_ext_set_for_test(int value);
-
-/* Runtime toggle for attachment-local att_available narrowing
- * (HK_PASS_MERGE_LOCAL_ATT, default enabled). */
-bool hk_pass_merge_local_att_enabled(void);
-void hk_pass_merge_local_att_set_for_test(int value);
-
 /* Record a unique transitioned ALIAS_BIT image pointer alongside its coalesced
  * VA intervals so head-pass checks can distinguish an attachment's own
  * UNDEFINED transition from a distinct overlapping aliased image. Fails closed
@@ -753,9 +748,8 @@ void hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
                                                bool *overflow,
                                                const struct vk_image *image);
 
-/* Like hk_render_pack_pass_aliases_va_ranges(), but when
- * HK_PASS_MERGE_UNIFIED_EXT is enabled, permits an UNDEFINED ALIAS_BIT
- * transition of the head pass's own whole-attachment CLEAR/DONT_CARE
+/* Like hk_render_pack_pass_aliases_va_ranges(), but permits an UNDEFINED
+ * ALIAS_BIT transition of the head pass's own whole-attachment CLEAR/DONT_CARE
  * attachment in a non-resuming pass provided no distinct aliased image in
  * `undef_images` overlaps it and no LOAD/NONE/partial/resolve attachment
  * overlaps any range. Fails closed on overflow, missing image tracking,

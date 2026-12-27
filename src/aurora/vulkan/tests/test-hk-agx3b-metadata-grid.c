@@ -163,10 +163,12 @@ check_mip_split(void)
    EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2561, 1440, 1280, 720),
           "G16G odd 1280x720 below classic crossover should use raw compute");
 
-   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2048, 2048, 1024, 1024),
-          "AGX2 1024x1024 without block-mip should keep render pass");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2048, 2048, 1024, 1024),
+          "AGX2 exact 2x2 1024x1024 should use compute block-mip");
+   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2049, 2048, 1024, 1024),
+          "AGX2 odd 1024x1024 should keep render pass");
    EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 1280, 720, 640, 360),
-          "AGX2 640x360 below classic crossover should use raw compute");
+          "AGX2 640x360 should use compute");
 }
 
 /* A layer owns a complete metadata miptree, including 3D Z slots whose
@@ -530,12 +532,223 @@ check_r11_422_element_plan(void)
    }
 }
 
+static void
+check_fp16_mip_blit_core(void)
+{
+   /* UNORM8x4 stays admitted on both AGX2 and native AGX3; R16G16B16A16_SFLOAT
+    * is native AGX3 (HAL200/Gen9) only. */
+   EXPECT(hk_g17p_mip_blit_format_supported(AGX_CHIP_G17P,
+                                            VK_FORMAT_R8G8B8A8_UNORM),
+          "G17P RGBA8_UNORM mip blit should be supported");
+   EXPECT(hk_g17p_mip_blit_format_supported(AGX_CHIP_G17P,
+                                            VK_FORMAT_B8G8R8A8_UNORM),
+          "G17P BGRA8_UNORM mip blit should be supported");
+   EXPECT(hk_g17p_mip_blit_format_supported(AGX_CHIP_G17P,
+                                            VK_FORMAT_R16G16B16A16_SFLOAT),
+          "G17P R16G16B16A16_SFLOAT mip blit should be supported");
+   EXPECT(hk_g17p_mip_blit_format_supported(AGX_CHIP_G16G,
+                                            VK_FORMAT_R16G16B16A16_SFLOAT),
+          "G16G R16G16B16A16_SFLOAT mip blit should be supported");
+   EXPECT(!hk_g17p_mip_blit_format_supported(AGX_CHIP_G14G,
+                                             VK_FORMAT_R16G16B16A16_SFLOAT),
+          "AGX2 must not admit R16G16B16A16_SFLOAT mip blit");
+   EXPECT(!hk_g17p_mip_blit_format_supported(AGX_CHIP_G17G,
+                                             VK_FORMAT_R16G16B16A16_SFLOAT),
+          "M5/Gen10 must not admit G17P R16G16B16A16_SFLOAT mip blit");
+   EXPECT(!hk_g17p_mip_blit_format_supported(AGX_CHIP_G18G,
+                                             VK_FORMAT_R16G16B16A16_SFLOAT),
+          "G18G must not admit G17P R16G16B16A16_SFLOAT mip blit");
+   EXPECT(!hk_g17p_mip_blit_format_supported(AGX_CHIP_G17P,
+                                             VK_FORMAT_R32G32B32A32_SFLOAT),
+          "R32G32B32A32_SFLOAT mip blit must be rejected");
+   EXPECT(!hk_g17p_mip_blit_format_supported(AGX_CHIP_G17P,
+                                             VK_FORMAT_R16G16_SFLOAT),
+          "R16G16_SFLOAT mip blit must be rejected");
+
+   /* Format-aware PBE crossover: R16G16B16A16_SFLOAT keeps compute below
+    * HK_G17P_MIP_PBE_MIN_TEXELS (e.g. 1x1..256x256 cubemap mips) and falls
+    * back to a render pass at or above the crossover (e.g. 512x512). */
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 512, 512, 256, 256),
+          "G17P FP16 256x256 exact 2x2 should run in compute");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 256, 256, 128, 128),
+          "G17P FP16 128x128 exact 2x2 should run in compute");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 3, 3, 1, 1),
+          "G17P FP16 1x1 odd should run in compute");
+   EXPECT(hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 1024, 1024, 512,
+             512),
+          "G17P FP16 512x512 compressed level should stay on render pass");
+   EXPECT(hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 1280, 720, 640, 360),
+          "G17P FP16 640x360 compressed level should stay on render pass");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 512, 512),
+          "G17P RGBA8 exact 2x2 512x512 should keep compute block-mip");
+
+   /* Gen9 8-byte uncompressed metadata tile mode and 16x16 metadata grid for
+    * compressed R16G16B16A16_FLOAT cubemap mip chains. */
+   EXPECT(ail_subtile_uncompressed_mode(PIPE_FORMAT_R16G16B16A16_FLOAT) ==
+             AIL_COMP_UNCOMPRESSED_8_16,
+          "R16G16B16A16_FLOAT must use AIL_COMP_UNCOMPRESSED_8_16");
+   EXPECT(ail_tile_mode_uncompressed(PIPE_FORMAT_R16G16B16A16_FLOAT) ==
+             UINT64_C(0xffffffffffffffff),
+          "R16G16B16A16_FLOAT replicated tile mode must be 0xffffffffffffffff");
+
+   static const uint32_t fp16_sizes[][2] = {
+      {256, 256}, {512, 512}, {257, 129}, {129, 65}, {33, 17},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fp16_sizes); ++i) {
+      struct ail_layout layout = {
+         .width_px = fp16_sizes[i][0],
+         .height_px = fp16_sizes[i][1],
+         .depth_px = 6,
+         .sample_count_sa = 1,
+         .levels = util_logbase2(MAX2(fp16_sizes[i][0], fp16_sizes[i][1])) + 1,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_R16G16B16A16_FLOAT,
+         .compressed = true,
+         .renderable = true,
+      };
+      ail_make_miptree(&layout);
+      const struct ail_tile mt = ail_metadata_tile(&layout);
+      EXPECT(mt.width_el == 16 && mt.height_el == 16,
+             "Gen9 FP16 metadata tile must be 16x16");
+
+      for (uint32_t l = 0; l < layout.levels; ++l) {
+         if (!ail_is_level_logically_compressed(&layout, l))
+            continue;
+         const uint32_t w_tl = ail_metadata_width_tl(&layout, l);
+         const uint32_t h_tl = ail_metadata_height_tl(&layout, l);
+         EXPECT(w_tl == DIV_ROUND_UP(u_minify(layout.width_px, l), 16) &&
+                   h_tl == DIV_ROUND_UP(u_minify(layout.height_px, l), 16),
+                "FP16 metadata tile grid mismatch");
+         struct hk_g17p_metadata_grid grid;
+         EXPECT(hk_g17p_metadata_grid_init(w_tl, h_tl, &grid),
+                "FP16 metadata grid init failed");
+      }
+   }
+}
+
+static void
+check_comp_src_copy_core(void)
+{
+   static const struct {
+      VkFormat src_vk;
+      enum pipe_format src_pipe;
+      enum hk_g17p_comp_src_copy_mode mode;
+      VkFormat view_vk;
+      enum pipe_format view_pipe;
+      uint32_t block_B;
+   } admitted[] = {
+      {VK_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, HK_G17P_COMP_SRC_COPY_R8,
+       VK_FORMAT_R8_UINT, PIPE_FORMAT_R8_UINT, 1},
+      {VK_FORMAT_R8_SRGB, PIPE_FORMAT_R8_SRGB, HK_G17P_COMP_SRC_COPY_R8,
+       VK_FORMAT_R8_UINT, PIPE_FORMAT_R8_UINT, 1},
+      {VK_FORMAT_R8G8_SNORM, PIPE_FORMAT_R8G8_SNORM, HK_G17P_COMP_SRC_COPY_R8G8,
+       VK_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8_UINT, 2},
+      {VK_FORMAT_R16_SFLOAT, PIPE_FORMAT_R16_FLOAT, HK_G17P_COMP_SRC_COPY_R16,
+       VK_FORMAT_R16_UINT, PIPE_FORMAT_R16_UINT, 2},
+      {VK_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_R8G8B8A8_SRGB,
+       HK_G17P_COMP_SRC_COPY_R8G8B8A8, VK_FORMAT_R8G8B8A8_UINT,
+       PIPE_FORMAT_R8G8B8A8_UINT, 4},
+      {VK_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+       HK_G17P_COMP_SRC_COPY_R8G8B8A8, VK_FORMAT_R8G8B8A8_UINT,
+       PIPE_FORMAT_R8G8B8A8_UINT, 4},
+      {VK_FORMAT_A8B8G8R8_SRGB_PACK32, PIPE_FORMAT_R8G8B8A8_SRGB,
+       HK_G17P_COMP_SRC_COPY_R8G8B8A8, VK_FORMAT_R8G8B8A8_UINT,
+       PIPE_FORMAT_R8G8B8A8_UINT, 4},
+      {VK_FORMAT_R16G16_SFLOAT, PIPE_FORMAT_R16G16_FLOAT,
+       HK_G17P_COMP_SRC_COPY_R16G16, VK_FORMAT_R16G16_UINT,
+       PIPE_FORMAT_R16G16_UINT, 4},
+      {VK_FORMAT_R32_SFLOAT, PIPE_FORMAT_R32_FLOAT, HK_G17P_COMP_SRC_COPY_R32,
+       VK_FORMAT_R32_UINT, PIPE_FORMAT_R32_UINT, 4},
+      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, PIPE_FORMAT_R10G10B10A2_UNORM,
+       HK_G17P_COMP_SRC_COPY_R10G10B10A2, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+       PIPE_FORMAT_R10G10B10A2_UINT, 4},
+      {VK_FORMAT_A2R10G10B10_UNORM_PACK32, PIPE_FORMAT_B10G10R10A2_UNORM,
+       HK_G17P_COMP_SRC_COPY_R10G10B10A2, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+       PIPE_FORMAT_R10G10B10A2_UINT, 4},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+       HK_G17P_COMP_SRC_COPY_R16G16B16A16, VK_FORMAT_R16G16B16A16_UINT,
+       PIPE_FORMAT_R16G16B16A16_UINT, 8},
+      {VK_FORMAT_R32G32_SFLOAT, PIPE_FORMAT_R32G32_FLOAT,
+       HK_G17P_COMP_SRC_COPY_R32G32, VK_FORMAT_R32G32_UINT,
+       PIPE_FORMAT_R32G32_UINT, 8},
+      {VK_FORMAT_R32G32B32A32_SFLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+       HK_G17P_COMP_SRC_COPY_R32G32B32A32, VK_FORMAT_R32G32B32A32_UINT,
+       PIPE_FORMAT_R32G32B32A32_UINT, 16},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(admitted); ++i) {
+      enum hk_g17p_comp_src_copy_mode mode = HK_G17P_COMP_SRC_COPY_UNSUPPORTED;
+      VkFormat view = VK_FORMAT_UNDEFINED;
+      uint32_t block_B = 0;
+      EXPECT(hk_g17p_comp_src_copy_format(admitted[i].src_vk, &mode, &view,
+                                          &block_B),
+             "comp_src_copy_format refused admitted format index %u", i);
+      EXPECT(mode == admitted[i].mode && view == admitted[i].view_vk &&
+                block_B == admitted[i].block_B,
+             "comp_src_copy_format mismatch for index %u", i);
+      EXPECT(ail_formats_compatible(admitted[i].src_pipe,
+                                    admitted[i].view_pipe),
+             "comp_src_copy view format not AIL-compatible for index %u", i);
+      EXPECT(util_format_get_blocksize(admitted[i].src_pipe) == block_B &&
+                util_format_get_blocksize(admitted[i].view_pipe) == block_B,
+             "comp_src_copy blocksize mismatch for index %u", i);
+   }
+
+   static const VkFormat rejected[] = {
+      VK_FORMAT_UNDEFINED,
+      VK_FORMAT_R5G6B5_UNORM_PACK16,
+      VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+      VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+      VK_FORMAT_D32_SFLOAT,
+      VK_FORMAT_D24_UNORM_S8_UINT,
+      VK_FORMAT_S8_UINT,
+      VK_FORMAT_BC7_UNORM_BLOCK,
+      VK_FORMAT_R8G8B8_UNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(rejected); ++i) {
+      enum hk_g17p_comp_src_copy_mode mode = HK_G17P_COMP_SRC_COPY_R32;
+      VkFormat view = VK_FORMAT_R32_UINT;
+      uint32_t block_B = 4;
+      EXPECT(!hk_g17p_comp_src_copy_format(rejected[i], &mode, &view, &block_B),
+             "comp_src_copy_format must reject format index %u", i);
+      EXPECT(mode == HK_G17P_COMP_SRC_COPY_UNSUPPORTED &&
+                view == VK_FORMAT_UNDEFINED && block_B == 0,
+             "rejected format must zero outputs for index %u", i);
+   }
+
+   /* VA overlap checks: disjoint, adjacent, overlapping, invalid, overflow. */
+   EXPECT(!hk_g17p_va_ranges_overlap(0x1000, 0x1000, 0x2000, 0x1000),
+          "adjacent ranges must not overlap");
+   EXPECT(!hk_g17p_va_ranges_overlap(0x3000, 0x1000, 0x1000, 0x1000),
+          "disjoint ranges must not overlap");
+   EXPECT(hk_g17p_va_ranges_overlap(0x1000, 0x1000, 0x1000, 0x1000),
+          "identical ranges must overlap");
+   EXPECT(hk_g17p_va_ranges_overlap(0x1000, 0x2000, 0x2000, 0x1000),
+          "partial overlap must be detected");
+   EXPECT(hk_g17p_va_ranges_overlap(0x1000, 0x4000, 0x2000, 0x1000),
+          "contained range must overlap");
+   EXPECT(hk_g17p_va_ranges_overlap(0, 0x1000, 0x2000, 0x1000),
+          "zero address must fail closed as overlapping");
+   EXPECT(hk_g17p_va_ranges_overlap(0x1000, 0, 0x2000, 0x1000),
+          "zero size must fail closed as overlapping");
+   EXPECT(hk_g17p_va_ranges_overlap(UINT64_MAX - 0x10, 0x100, 0x2000, 0x1000),
+          "64-bit overflow must fail closed as overlapping");
+}
+
 int
 main(void)
 {
    check_g18g_meta_copy_admission();
    check_resolve_slice();
    check_r11_422_element_plan();
+   check_fp16_mip_blit_core();
+   check_comp_src_copy_core();
    check_layered_layouts();
    check_mip_split();
    check_exact_2x2_rounding();

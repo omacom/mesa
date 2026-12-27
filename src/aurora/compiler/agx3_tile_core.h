@@ -101,16 +101,6 @@ bool agx3_tile_store_f13(enum agx_isa_encoding enc, uint16_t data,
                          uint16_t wait_mask, bool f13,
                          uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len);
 
-/* G18G only: agx3_tile_store_f13 with the G18G layer's f13 rule. f13 is
- * chosen by the caller for AGX3b and the explicit C/D register-sample path
- * (g17_register), which uses the data operand's last-use bit; legacy C/D
- * whole-pixel stores keep f13 set. */
-bool agx3_tile_store_f13_g18g(enum agx_isa_encoding enc, uint16_t data,
-                              enum agx3_tile_width width, uint8_t chan_mask,
-                              uint16_t tile_off, struct agx3_tile_sample sample,
-                              uint16_t wait_mask, bool f13,
-                              uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len);
-
 /* Load from the tile buffer into `dest` on scoreboard slot `slot`.  `first`
  * and `last` are the load-sequence boundary markers witnessed in the corpus;
  * AGX3b encodes only `first`, while AGX3c encodes both. */

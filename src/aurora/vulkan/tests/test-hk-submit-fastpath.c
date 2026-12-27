@@ -96,6 +96,18 @@ test_submit_flags(void)
    assert(feat_cb.submit_flags ==
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_UNORDERED_TS));
 
+   init_cmd(&feat_cb, &dev);
+   feat_cb.state.alias_host_wait = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT));
+
+   init_cmd(&feat_cb, &dev);
+   feat_cb.has_rt_stack_replay = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_RT_REPLAY));
+
    /* Deferred leading timestamp sets HAS_LEAD_TS. */
    struct hk_cs lead_cs = {
       .type = HK_CS_VDM,
@@ -179,6 +191,50 @@ test_submit_flags(void)
    agg = hk_submit_aggregate_flags(&sub3, &err);
    assert(err == &err_cb.vk);
    assert(agg == 0);
+
+   /* Precomputed submit_summary fields match the streams and sync state. */
+   struct hk_cmd_buffer sum_cb;
+   init_cmd(&sum_cb, &dev);
+   struct hk_cs s_cdm0 = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
+   struct hk_cs s_vdm = {.type = HK_CS_VDM, .stats = {.cmds = 1}};
+   struct hk_cs s_cdm1 = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
+   s_cdm0.ts_qresets.size = 1;
+   s_cdm1.host_qcopies.size = 1;
+   s_vdm.scratch.vs.main = true;
+   s_vdm.scratch.fs.preamble = 16;
+   s_cdm1.scratch.cs.main = true;
+   list_addtail(&s_cdm0.node, &sum_cb.control_streams);
+   list_addtail(&s_vdm.node, &sum_cb.control_streams);
+   list_addtail(&s_cdm1.node, &sum_cb.control_streams);
+   sum_cb.sync.req[0][HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   sum_cb.sync.att_barrier_vdm = &s_vdm;
+   sum_cb.sync.last[0][HK_SYNC_VDM] = &s_vdm;
+   hk_cmd_buffer_finalize_submit_flags(&sum_cb);
+   assert(sum_cb.submit_summary.sq_count[HK_SYNC_VDM] == 1);
+   assert(sum_cb.submit_summary.sq_count[HK_SYNC_CDM] == 2);
+   assert(!sum_cb.submit_summary.has_single_stream);
+   assert(sum_cb.submit_summary.has_host_qreset);
+   assert(sum_cb.submit_summary.has_host_qcopy);
+   assert(sum_cb.submit_summary.has_vs_scratch);
+   assert(sum_cb.submit_summary.has_fs_scratch);
+   assert(sum_cb.submit_summary.has_cs_scratch);
+   assert(!empty_cb.submit_summary.has_vs_scratch &&
+          !empty_cb.submit_summary.has_fs_scratch &&
+          !empty_cb.submit_summary.has_cs_scratch);
+   assert(sum_cb.submit_summary.has_head_vdm_edge);
+   assert(sum_cb.submit_summary.has_tail_vdm_edge);
+   assert(sum_cb.submit_summary.req_mask[HK_SYNC_CDM] == BITFIELD_BIT(0));
+   assert(sum_cb.submit_summary.req_mask[HK_SYNC_VDM] == HK_SYNC_GFX_FRAG);
+   assert(sum_cb.submit_summary.last_mask[HK_SYNC_VDM] == BITFIELD_BIT(0));
+   assert(sum_cb.submit_summary.last_mask[HK_SYNC_CDM] == 0);
+   assert(sum_cb.submit_summary.est_payload_bytes > 0);
+   assert(empty_cb.submit_summary.sq_count[HK_SYNC_VDM] == 0 &&
+          empty_cb.submit_summary.sq_count[HK_SYNC_CDM] == 0 &&
+          !empty_cb.submit_summary.has_head_vdm_edge &&
+          !empty_cb.submit_summary.has_tail_vdm_edge);
+   assert(cdm_cb.submit_summary.has_single_stream &&
+          !cdm_cb.submit_summary.has_head_vdm_edge &&
+          !cdm_cb.submit_summary.has_tail_vdm_edge);
 }
 
 static void
@@ -363,12 +419,115 @@ test_recent_conflict_bloom_parity(void)
    }
 }
 
+static void
+test_queue_trim_scratch(void)
+{
+   struct hk_queue *q = calloc(1, sizeof(*q));
+   assert(q != NULL);
+
+   /* Steady-state capacities at or below retain caps must stay warm. */
+   q->rpack.slices = calloc(HK_QUEUE_RPACK_SLICES_MAX_RETAIN,
+                            sizeof(*q->rpack.slices));
+   q->rpack.slices_cap = HK_QUEUE_RPACK_SLICES_MAX_RETAIN;
+   assert(q->rpack.slices != NULL);
+   assert(util_dynarray_ensure_cap(&q->rpack.slice_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->rpack.aux_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cbs,
+                                   HK_QUEUE_TS_MAT_CBS_MAX_RETAIN *
+                                      sizeof(struct hk_cmd_buffer)));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   q->lead_ts_detach.wrappers = calloc(HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN,
+                                       sizeof(*q->lead_ts_detach.wrappers));
+   q->lead_ts_detach.wrappers_cap = HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN;
+   assert(q->lead_ts_detach.wrappers != NULL);
+   assert(util_dynarray_ensure_cap(&q->lead_ts_detach.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->sync_resolved,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->absorb_mask,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->absorb_ts,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->qcopy_remap,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+
+   hk_queue_trim_scratch(q);
+   assert(q->rpack.slices != NULL &&
+          q->rpack.slices_cap == HK_QUEUE_RPACK_SLICES_MAX_RETAIN);
+   assert(q->rpack.slice_cs.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->rpack.aux_cs.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->ts_mat.cbs.capacity >=
+          HK_QUEUE_TS_MAT_CBS_MAX_RETAIN * sizeof(struct hk_cmd_buffer));
+   assert(q->ts_mat.cs_buf.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->lead_ts_detach.wrappers != NULL &&
+          q->lead_ts_detach.wrappers_cap ==
+             HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN);
+   assert(q->lead_ts_detach.cs_buf.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->sync_resolved.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+   assert(q->absorb_mask.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+   assert(q->absorb_ts.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+   assert(q->qcopy_remap.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+
+   /* Oversized spike capacities must be released cleanly back to 0. */
+   free(q->rpack.slices);
+   q->rpack.slices = calloc(HK_QUEUE_RPACK_SLICES_MAX_RETAIN + 4,
+                            sizeof(*q->rpack.slices));
+   q->rpack.slices_cap = HK_QUEUE_RPACK_SLICES_MAX_RETAIN + 4;
+   assert(q->rpack.slices != NULL);
+   assert(util_dynarray_ensure_cap(&q->rpack.slice_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->rpack.aux_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cbs,
+                                   (HK_QUEUE_TS_MAT_CBS_MAX_RETAIN + 2) *
+                                      sizeof(struct hk_cmd_buffer)));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   free(q->lead_ts_detach.wrappers);
+   q->lead_ts_detach.wrappers =
+      calloc(HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN + 2,
+             sizeof(*q->lead_ts_detach.wrappers));
+   q->lead_ts_detach.wrappers_cap = HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN + 2;
+   assert(q->lead_ts_detach.wrappers != NULL);
+   assert(util_dynarray_ensure_cap(&q->lead_ts_detach.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->sync_resolved,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->absorb_mask,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->absorb_ts,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->qcopy_remap,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+
+   hk_queue_trim_scratch(q);
+   assert(q->rpack.slices == NULL && q->rpack.slices_cap == 0);
+   assert(q->rpack.slice_cs.capacity == 0 && q->rpack.slice_cs.data == NULL);
+   assert(q->rpack.aux_cs.capacity == 0 && q->rpack.aux_cs.data == NULL);
+   assert(q->ts_mat.cbs.capacity == 0 && q->ts_mat.cbs.data == NULL);
+   assert(q->ts_mat.cs_buf.capacity == 0 && q->ts_mat.cs_buf.data == NULL);
+   assert(q->lead_ts_detach.wrappers == NULL &&
+          q->lead_ts_detach.wrappers_cap == 0);
+   assert(q->lead_ts_detach.cs_buf.capacity == 0 &&
+          q->lead_ts_detach.cs_buf.data == NULL);
+   assert(q->sync_resolved.capacity == 0 && q->sync_resolved.data == NULL);
+   assert(q->absorb_mask.capacity == 0 && q->absorb_mask.data == NULL);
+   assert(q->absorb_ts.capacity == 0 && q->absorb_ts.data == NULL);
+   assert(q->qcopy_remap.capacity == 0 && q->qcopy_remap.data == NULL);
+
+   free(q);
+}
+
 int
 main(void)
 {
    test_submit_flags();
    test_wait_dedup_equivalence();
    test_recent_conflict_bloom_parity();
+   test_queue_trim_scratch();
    puts("hk_submit_fastpath: ok");
    return 0;
 }

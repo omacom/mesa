@@ -40,6 +40,10 @@
 #include <limits.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -822,6 +826,102 @@ run_tests:
    }
 #endif
 }
+
+#if defined(ENABLE_SHADER_CACHE) && defined(FOZ_DB_UTIL) && \
+    defined(__linux__) && GTEST_HAS_DEATH_TEST
+static void
+test_foz_short_write()
+{
+   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP, true);
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "true", true);
+   struct disk_cache *cache =
+      disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_EQ(cache->type, DISK_CACHE_SINGLE_FILE);
+   struct foz_db *db = &cache->foz_db;
+   const off_t start = ftello(db->file[0]);
+   const off_t idx_start = ftello(db->db_idx);
+
+   /* Allow a complete index record but only part of the data record. */
+   struct rlimit saved;
+   ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &saved), 0);
+   struct rlimit limit = saved;
+   limit.rlim_cur = 128;
+   ASSERT_NE(signal(SIGXFSZ, SIG_IGN), SIG_ERR);
+   ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+   cache_key key = {1};
+   char payload[512] = {};
+   disk_cache_put(cache, key, payload, sizeof(payload), nullptr);
+   disk_cache_wait_for_idle(cache);
+   ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &saved), 0);
+
+   ASSERT_EQ(fseeko(db->file[0], 0, SEEK_END), 0);
+   ASSERT_EQ(ftello(db->file[0]), start);
+   ASSERT_EQ(fseeko(db->db_idx, 0, SEEK_END), 0);
+   ASSERT_EQ(ftello(db->db_idx), idx_start);
+   disk_cache_put(cache, key, payload, sizeof(payload), nullptr);
+   disk_cache_wait_for_idle(cache);
+   disk_cache_destroy(cache);
+
+   cache = disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_TRUE(does_cache_contain(cache, key));
+   disk_cache_destroy(cache);
+}
+
+TEST_F(Cache, SingleFileShortWrite)
+{
+   /* Isolate the file size limit and signal disposition in a subprocess. */
+   EXPECT_EXIT({
+      test_foz_short_write();
+      _exit(HasFailure() ? 1 : 0);
+   }, ::testing::ExitedWithCode(0), "");
+   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0);
+}
+#endif
+
+#if defined(ENABLE_SHADER_CACHE) && defined(FOZ_DB_UTIL) && defined(__linux__)
+TEST_F(Cache, SingleFileTornIndexRecovery)
+{
+   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP, true);
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "true", true);
+
+   struct disk_cache *cache =
+      disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_EQ(cache->type, DISK_CACHE_SINGLE_FILE);
+
+   cache_key key1 = {1}, key2 = {2};
+   char payload[64] = {42};
+   disk_cache_put(cache, key1, payload, sizeof(payload), nullptr);
+   disk_cache_wait_for_idle(cache);
+
+   /* Append a torn trailing index record directly to db_idx before reopening. */
+   FILE *idx = cache->foz_db.db_idx;
+   ASSERT_EQ(fseeko(idx, 0, SEEK_END), 0);
+   const char torn[7] = {1, 2, 3, 4, 5, 6, 7};
+   ASSERT_EQ(fwrite(torn, 1, sizeof(torn), idx), sizeof(torn));
+   ASSERT_EQ(fflush(idx), 0);
+   disk_cache_destroy(cache);
+
+   cache = disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_TRUE(does_cache_contain(cache, key1));
+   disk_cache_put(cache, key2, payload, sizeof(payload), nullptr);
+   disk_cache_wait_for_idle(cache);
+   disk_cache_destroy(cache);
+
+   cache = disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_TRUE(does_cache_contain(cache, key1));
+   EXPECT_TRUE(does_cache_contain(cache, key2));
+   disk_cache_destroy(cache);
+
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "false", true);
+   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0);
+}
+#endif
 
 TEST_F(Cache, Database)
 {
@@ -1938,6 +2038,28 @@ protected:
 
 #define IMPOSSIBLE_UNALIGNED_SIZE UINT64_C(0xefffffbd7fa092)
 #define IMPOSSIBLE_HUGE_SIZE (UINT64_MAX & ~UINT64_C(511))
+
+#ifndef MESA_SHADER_CACHE_MAX_SIZE
+TEST_F(CacheMultiFile, DriverDefaultSize)
+{
+   close_cache();
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+   os_unset_option("MESA_GLSL_CACHE_MAX_SIZE");
+   open_cache();
+   EXPECT_EQ(cache->max_size, UINT64_C(1) << 30);
+   close_cache();
+   cache = disk_cache_create_with_default_size("test", "make_check", 0,
+                                                UINT64_C(4) << 30);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_EQ(cache->max_size, UINT64_C(4) << 30);
+   close_cache();
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "128M", true);
+   cache = disk_cache_create_with_default_size("test", "make_check", 0,
+                                                UINT64_C(4) << 30);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_EQ(cache->max_size, UINT64_C(128) << 20);
+}
+#endif
 
 TEST_F(CacheMultiFile, SizeIsValid)
 {

@@ -275,3 +275,52 @@ TEST_F(SharedPhaseCSE, NeedsUniformEntry)
    p.divergent_entry = true;
    expect_kept(p);
 }
+
+TEST_F(SharedPhaseCSE, NonCandidateFastOutsSkipDivergenceAnalysis)
+{
+   b.shader->info.shared_element_index_agx = true;
+
+   nir_def *addr = nir_imm_int64(&b, 0x1000);
+   nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_store_global(&b, nir_iadd_imm(&b, val, 1), addr, .align_mul = 4);
+   nir_validate_shader(b.shader, "built");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   impl->valid_metadata = nir_metadata_none;
+
+   EXPECT_FALSE(agx_nir_share_bounds(b.shader, true));
+   EXPECT_FALSE(agx_nir_subsume_dom_ubo_bounds(b.shader, true));
+   EXPECT_FALSE(agx_nir_merge_global_words(b.shader));
+   EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+   EXPECT_FALSE(agx_nir_opt_shared_phase_cse(b.shader));
+   EXPECT_FALSE(agx_nir_opt_shared_flat_phase_cse(b.shader));
+   EXPECT_FALSE(agx_nir_opt_shared_vec2(b.shader));
+   EXPECT_EQ(impl->valid_metadata & nir_metadata_divergence, 0u);
+   nir_validate_shader(b.shader, "after fastout_wave5");
+}
+
+TEST_F(SharedPhaseCSE, SharedVec2ComputesDivergenceLazily)
+{
+   b.shader->info.shared_element_index_agx = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   phase p;
+   barrier(p);
+   nir_def *a = nir_load_shared(&b, 1, 32, nir_imm_intN_t(&b, 0, 16),
+                                .base = 0, .align_mul = 4);
+   nir_def *c = nir_load_shared(&b, 1, 32, nir_imm_intN_t(&b, 1, 16),
+                                .base = 0, .align_mul = 4);
+   barrier(p);
+   nir_store_global(&b, nir_iadd(&b, a, c), nir_imm_int64(&b, 0x1000),
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "built");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   impl->valid_metadata = nir_metadata_none;
+
+   EXPECT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+   EXPECT_EQ(shared_loads(), 1u);
+   nir_validate_shader(b.shader, "after shared_vec2_lazy_div");
+}

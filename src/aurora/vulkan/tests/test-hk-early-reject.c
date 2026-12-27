@@ -280,11 +280,69 @@ check_static_tests_variant_switch(void)
    CHECK(!hk_g17p_ds_allows_read_only_early_reject(&ds_mask, true, true));
 }
 
+static void
+check_reads_dst_helpers(void)
+{
+   CHECK(!hk_logic_op_reads_dst(VK_LOGIC_OP_CLEAR));
+   CHECK(!hk_logic_op_reads_dst(VK_LOGIC_OP_COPY));
+   CHECK(!hk_logic_op_reads_dst(VK_LOGIC_OP_COPY_INVERTED));
+   CHECK(!hk_logic_op_reads_dst(VK_LOGIC_OP_SET));
+   CHECK(hk_logic_op_reads_dst(VK_LOGIC_OP_XOR));
+   CHECK(hk_logic_op_reads_dst(VK_LOGIC_OP_AND));
+   CHECK(hk_logic_op_reads_dst(VK_LOGIC_OP_INVERT));
+
+   struct vk_color_blend_attachment_state cb = {
+      .blend_enable = false,
+      .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+      .dst_color_blend_factor = VK_BLEND_FACTOR_ZERO,
+      .color_blend_op = VK_BLEND_OP_ADD,
+      .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+      .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+      .alpha_blend_op = VK_BLEND_OP_ADD,
+      .write_mask = 0xf,
+   };
+
+   /* Unblended full mask does not read destination tilebuffer. */
+   CHECK(!hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
+   /* Empty write mask never reads destination tilebuffer. */
+   CHECK(!hk_blend_attachment_reads_dst(&cb, 0x0, false, true, false));
+   /* Partial write mask reads destination tilebuffer to preserve channels. */
+   CHECK(hk_blend_attachment_reads_dst(&cb, 0x7, false, true, false));
+
+   /* Trivial blend (ONE, ZERO, ADD) does not read destination tilebuffer. */
+   cb.blend_enable = true;
+   CHECK(!hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
+
+   /* Standard alpha blending reads destination tilebuffer. */
+   cb.src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+   cb.dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+   CHECK(hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
+   /* Pure-integer formats ignore blending. */
+   CHECK(!hk_blend_attachment_reads_dst(&cb, 0xf, true, true, true));
+
+   /* MIN/MAX ignore blend factors and always read destination. */
+   cb.src_color_blend_factor = VK_BLEND_FACTOR_ONE;
+   cb.dst_color_blend_factor = VK_BLEND_FACTOR_ZERO;
+   cb.color_blend_op = VK_BLEND_OP_MIN;
+   CHECK(hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
+   cb.color_blend_op = VK_BLEND_OP_ADD;
+   cb.alpha_blend_op = VK_BLEND_OP_MAX;
+   CHECK(hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
+   /* Format without alpha ignores alpha blend op. */
+   CHECK(!hk_blend_attachment_reads_dst(&cb, 0xf, true, false, false));
+
+   /* DST_COLOR / SRC_ALPHA_SATURATE on src factor reads destination. */
+   cb.alpha_blend_op = VK_BLEND_OP_ADD;
+   cb.src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+   CHECK(hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
+}
+
 int
 main(void)
 {
    check_draw_time_cases();
    check_static_dynamic_consistency();
    check_static_tests_variant_switch();
+   check_reads_dst_helpers();
    return 0;
 }

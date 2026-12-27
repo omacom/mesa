@@ -4,6 +4,7 @@
  */
 
 #include "agx_va_runtime_hole.h"
+#include "agx3c_va.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -722,7 +723,47 @@ test_extra_user_heap_layout(void)
       util_vma_heap_finish(&extra);
    }
 
-   /* M5 geometry: data window [0x40_0000_0000, 0x80_0000_0000) is completely
+   /* M5 geometry: expose the [driver_end, data_start) non-sparse overflow
+    * window (160 GiB with the default 32 GiB driver reservation) while
+    * preserving main_heap + its sparse RO alias in [data_start, data_end). */
+   {
+      struct agx_m5_va_layout layout;
+      assert(agx_m5_va_layout(0x4000, UINT64_C(0x3ffffff8000), 0x20000000,
+                              AGX_M5_SHADER_BASE, &layout));
+      assert(layout.driver_end == UINT64_C(0x1800000000));
+      assert(layout.data_start == UINT64_C(0x4000000000));
+      assert(layout.data_end == UINT64_C(0x8000000000));
+
+      const uint64_t main_start = layout.data_start;
+      const uint64_t main_size = UINT64_C(0x2000000000);
+      struct util_vma_heap extra;
+      assert(agx_extra_user_heap_init(AGX_CHIP_G17D, &extra, layout.driver_end,
+                                      layout.data_end, main_start, main_size));
+      assert(extra.free_size == layout.data_start - layout.driver_end);
+      assert(extra.free_size == (UINT64_C(160) << 30));
+
+      /* Neither driver reservation nor main_heap/sparse RO alias is exposed. */
+      assert(!util_vma_heap_alloc_addr(&extra, layout.driver_start, PAGE));
+      assert(!util_vma_heap_alloc_addr(&extra, layout.driver_end - PAGE, PAGE));
+      assert(!util_vma_heap_alloc_addr(&extra, main_start, PAGE));
+      assert(!util_vma_heap_alloc_addr(&extra, main_start + main_size, PAGE));
+      assert(!util_vma_heap_alloc_addr(&extra, layout.data_end - PAGE, PAGE));
+
+      const uint64_t ro_offset = main_size;
+      const uint64_t alloc = util_vma_heap_alloc(&extra, UINT64_C(1) << 30, PAGE);
+      assert(alloc >= layout.driver_end &&
+             alloc + (UINT64_C(1) << 30) <= layout.data_start);
+      uint64_t compact = 0;
+      assert(agx_m5_vdm_compact(alloc, &compact));
+      assert(alloc + (UINT64_C(1) << 30) <= (UINT64_C(1) << 39));
+      assert(((alloc & ~ro_offset) - main_start) >= main_size);
+
+      util_vma_heap_free(&extra, alloc, UINT64_C(1) << 30);
+      util_vma_heap_finish(&extra);
+   }
+
+   /* M5 geometry with a full-aperture driver reservation (driver_end ==
+    * data_start): data window [0x40_0000_0000, 0x80_0000_0000) is completely
     * spanned by main_heap + its sparse RO alias, so extra_heap is omitted. */
    {
       struct util_vma_heap extra;

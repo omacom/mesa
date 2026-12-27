@@ -11,9 +11,18 @@ struct scalar32 {
    bool is_boolean;
 };
 
+static uint32_t
+get_unsigned_upper_bound(nir_shader *shader, struct hash_table **ranges,
+                         nir_scalar value)
+{
+   if (!*ranges)
+      *ranges = _mesa_pointer_hash_table_create(NULL);
+   return nir_unsigned_upper_bound(shader, *ranges, value);
+}
+
 static bool
-zero_extended32(nir_shader *shader, struct hash_table *ranges, nir_scalar value,
-                struct scalar32 *low)
+zero_extended32(nir_shader *shader, struct hash_table **ranges,
+                nir_scalar value, struct scalar32 *low)
 {
    value = nir_scalar_chase_movs(value);
    if (value.def->bit_size != 64)
@@ -41,7 +50,7 @@ zero_extended32(nir_shader *shader, struct hash_table *ranges, nir_scalar value,
    const nir_scalar src = nir_scalar_chase_alu_src(value, 0);
    if (src.def->bit_size > 32)
       return false;
-   const uint32_t bound = nir_unsigned_upper_bound(shader, ranges, src);
+   const uint32_t bound = get_unsigned_upper_bound(shader, ranges, src);
    if (op == nir_op_i2i64 &&
        bound > ((UINT64_C(1) << (src.def->bit_size - 1)) - 1))
       return false;
@@ -83,7 +92,7 @@ scalarize(nir_builder *b, nir_instr *instr, void *data)
       return false;
    }
 
-   struct hash_table *ranges = data;
+   struct hash_table **ranges = data;
    nir_scalar src[2] = {
       nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0),
       nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1)};
@@ -94,7 +103,7 @@ scalarize(nir_builder *b, nir_instr *instr, void *data)
    if (shift) {
       if (!narrow[0] || src[1].def->bit_size != 32)
          return false;
-      count_bound = nir_unsigned_upper_bound(b->shader, ranges, src[1]);
+      count_bound = get_unsigned_upper_bound(b->shader, ranges, src[1]);
       if (left &&
           (count_bound >= 32 || low[0].bound > (UINT32_MAX >> count_bound)))
          return false;
@@ -137,10 +146,11 @@ agx_nir_scalarize_int64(nir_shader *shader)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, shader) {
-      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+      struct hash_table *ranges = NULL;
       progress |= nir_function_instructions_pass(
-         impl, scalarize, nir_metadata_control_flow, ranges);
-      _mesa_hash_table_destroy(ranges, NULL);
+         impl, scalarize, nir_metadata_control_flow, &ranges);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
    }
    return progress;
 }

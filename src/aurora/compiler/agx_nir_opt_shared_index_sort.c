@@ -1165,7 +1165,6 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
 
    /* Top-level must be a single `if (wg_id.x == 0)` with empty inactive arm
     * and zero side effects outside it, guaranteeing only 1 workgroup runs. */
@@ -1267,6 +1266,8 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
    }
    if (!init_loop || !pad_loop || !sort_outer_node)
       return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
 
    /* Match init_loop: `for (i = lid; i < N; i += WG) shared[i] = i;` */
    nir_phi_instr *init_iv = NULL;

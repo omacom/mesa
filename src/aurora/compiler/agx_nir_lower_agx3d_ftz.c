@@ -91,10 +91,11 @@ already_flushed(struct set *flushed, nir_def *def)
 }
 
 static void
-mark_flushed(struct set *flushed, nir_def *def)
+mark_flushed(struct set **flushed, nir_def *def)
 {
-   if (flushed)
-      _mesa_set_add(flushed, def);
+   if (!*flushed)
+      *flushed = _mesa_pointer_set_create(NULL);
+   _mesa_set_add(*flushed, def);
 }
 
 static bool
@@ -127,7 +128,7 @@ op_output_cannot_be_denorm_with_flushed_inputs(nir_alu_instr *alu)
 static bool
 agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   struct set *flushed = data;
+   struct set **flushed = data;
    bool progress = false;
 
    if (instr->type == nir_instr_type_alu) {
@@ -144,7 +145,7 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
             if (!fp32_type(info->input_types[i],
                            nir_src_bit_size(alu->src[i].src)))
                continue;
-            if (already_flushed(flushed, alu->src[i].src.ssa))
+            if (already_flushed(*flushed, alu->src[i].src.ssa))
                continue;
 
             b->cursor = nir_before_instr(&alu->instr);
@@ -161,7 +162,7 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
       if (!fp32_type(info->output_type, alu->def.bit_size))
          return progress;
 
-      if (sign_op && already_flushed(flushed, alu->src[0].src.ssa)) {
+      if (sign_op && already_flushed(*flushed, alu->src[0].src.ssa)) {
          mark_flushed(flushed, &alu->def);
          return progress;
       }
@@ -199,10 +200,10 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 bool
 agx_nir_lower_g18_ftz(nir_shader *nir)
 {
-   struct set *flushed = _mesa_pointer_set_create(NULL);
+   struct set *flushed = NULL;
    bool progress = nir_shader_instructions_pass(
       nir, agx_lower_g18_ftz_instr,
-      nir_metadata_block_index | nir_metadata_dominance, flushed);
+      nir_metadata_block_index | nir_metadata_dominance, &flushed);
    if (flushed)
       _mesa_set_destroy(flushed, NULL);
    return progress;

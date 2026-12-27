@@ -21,15 +21,35 @@ struct hk_device;
 #define HK_DESCRIPTOR_TABLE_CHUNK_B    (256u * 1024u)
 #define HK_DESCRIPTOR_TABLE_MAX_CHUNKS 128
 
+/* Indexed by descriptor word for mask and position, and by stack position
+ * for word_index. Only nonempty words are on the stack. Its inverse lets
+ * capture/replay take an arbitrary freed slot without scanning the stack.
+ */
+struct hk_descriptor_free_word {
+   uint64_t mask;
+   uint32_t position;
+   uint32_t word_index;
+};
+
+struct hk_descriptor_free_list {
+   struct hk_descriptor_free_word *words;
+   uint32_t word_count;
+   uint32_t nonempty;
+   uint32_t count; /**< Number of free descriptors */
+};
+
 struct hk_descriptor_table {
    simple_mtx_t mutex;
    bool mutex_initialized;
+   /* Spread single-chunk 8 B descriptor allocations across 128 B cache lines
+    * (stride 16) first, then fill the remaining subslots as a bijection over
+    * [0, max_alloc) so up to max_alloc/16 live slots never share a line. */
+   bool cacheline_spread;
 
    uint32_t desc_size;  /**< Size of a descriptor */
    uint32_t alloc;      /**< Number of descriptors backed by memory */
    uint32_t max_alloc;  /**< Maximum possible number of descriptors */
    uint32_t next_desc;  /**< Next unallocated descriptor */
-   uint32_t free_count; /**< Size of free_table */
 
    /** GPU address of entry 0, fixed for the lifetime of the table */
    uint64_t base_va;
@@ -48,29 +68,24 @@ struct hk_descriptor_table {
    struct agx_bo *chunks[HK_DESCRIPTOR_TABLE_MAX_CHUNKS];
    void *chunk_maps[HK_DESCRIPTOR_TABLE_MAX_CHUNKS];
 
-   /* Stack for free descriptor elements */
-   uint32_t *free_table;
-
-   /* Entries VK_EXT_descriptor_buffer capture/replay objects freed: kept for
-    * hk_descriptor_table_add_at(), which replays them, and never handed out
-    * otherwise, as the capture/replay VA region is kept from other
-    * allocations. */
-   uint32_t *replay_free_table;
-   uint32_t replay_free_count;
+   /* Capture/replay slots are never handed to ordinary allocations. */
+   struct hk_descriptor_free_list available;
+   struct hk_descriptor_free_list replay;
 };
 
 static inline void *
 hk_descriptor_table_entry(const struct hk_descriptor_table *table,
                           uint32_t index)
 {
-   if (!table || index >= table->alloc)
+   if (!table || index >= __atomic_load_n(&table->alloc, __ATOMIC_ACQUIRE))
       return NULL;
 
    if (table->va) {
       if (table->chunk_shift >= 32)
          return NULL;
       const uint32_t chunk = index >> table->chunk_shift;
-      if (chunk >= table->chunk_count || !table->chunk_maps[chunk])
+      if (chunk >= __atomic_load_n(&table->chunk_count, __ATOMIC_ACQUIRE) ||
+          !table->chunk_maps[chunk])
          return NULL;
       const uint32_t mask = (1u << table->chunk_shift) - 1;
       return (char *)table->chunk_maps[chunk] +

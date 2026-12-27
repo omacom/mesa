@@ -41,6 +41,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_factor_loop_mac.c',
   'agx_nir_opt_uniform_affine_bcsel.c',
   'agx_nir_opt_affine_iv_sr.c',
+  'agx_shader_profile.c',
   'agx_nir_opt_uniform_matmul.c',
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_guard_alu.c',
@@ -48,8 +49,10 @@ libasahi_agx_files = files(
   'agx_nir_opt_tail_merge_if.c',
   'agx_nir_opt_narrow_subword_loads.c',
   'agx_nir_opt_guard_chains.c',
+  'agx_nir_opt_workgroup_origin.c',
   'agx_nir_opt_pack_byte_lut_select.c',
   'agx_nir_opt_select_load.c',
+  'agx_nir_pair_record_loads.c',
   'agx_nir_opt_guard_selected_loads.c',
   'agx_nir_opt_u8x4_hsum.c',
   'agx_nir_opt_licm.c',
@@ -61,6 +64,8 @@ libasahi_agx_files = files(
   'agx_nir_opt_unswitch_affine_bounds.c',
   'agx_nir_opt_sink_branch_alu.c',
   'agx_nir_opt_sink_loop_sample_uses.c',
+  'agx_nir_opt_pair_cond_tex.c',
+  'agx_nir_opt_batch_raymarch_tex.c',
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_uniform_stride_chains.c',
   'agx_nir_lower_clip_m1_1.c',
@@ -94,6 +99,7 @@ libasahi_agx_files = files(
   'agx3_mesh_core.c',
   'agx_nir_opt_preamble.c',
   'agx_nir_opt_bcsel_guard.c',
+  'agx_nir_clamp_unorm16_unit_z.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
   'agx_lower_parallel_copy.c',
@@ -266,6 +272,13 @@ libasahi_compiler = static_library(
 )
 
 if with_tests
+  # NIR builder macros expand to {0, __VA_ARGS__}, which triggers Clang's
+  # -Wc99-designator on every C++ call passing designated arguments.
+  agx_test_cpp_args = [
+    cpp_msvc_compat_args,
+    cpp.get_supported_arguments('-Wno-c99-designator'),
+  ]
+
   test(
     'agx_nir_opt_dw_conv_3x3',
     executable(
@@ -897,6 +910,7 @@ if with_tests
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
          'test/test-pressure-cse.cpp',
+         'test/test-remat-high-pressure-chains.cpp',
          'test/test-ilp-cprog-cap.cpp',
          'test/test-agx3b-compute-occupancy-schedule.cpp',
          'test/test-rte-fma.cpp',
@@ -920,10 +934,12 @@ if with_tests
          'test/test-workgroup-split.cpp',
          'test/test-selected-f2i.cpp',
          'test/test-flrp-contract.cpp',
+         'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
          'test/test-monotonic-bit-insert.cpp',
          'test/test-agx3-feature-matching-opts.cpp',
          'test/test-agx3-byte-lut-extract.cpp',
+         'test/test-agx3-find-lsb.cpp',
          'test/test-iv-divmod.cpp',
          'test/test-agx3-fm-wave2.cpp',
          'test/test-buffer-format-groups.cpp',
@@ -932,6 +948,7 @@ if with_tests
          'test/test-lower-divmod64.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
+         'test/test-spill-far-clean-evict.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-phi-sources.cpp',
          'test/test-agx-register-cache.cpp',
@@ -953,6 +970,7 @@ if with_tests
          'test/test-uniform-remat.cpp',
          'test/test-lower-pseudo.cpp',
          'test/test-lower-parallel-copy.cpp',
+         'test/test-clone-pre-ilp.cpp',
          'test/test-lower-spill.cpp',
          'test/test-repair-ssa.cpp',
          'test/test-preamble-image-payload.cpp',
@@ -1010,6 +1028,8 @@ if with_tests
          'test/test-fuse-lea-constants.cpp',
          'test/test-agx3c-branch-sink.cpp',
          'test/test-divergence-load-agx.cpp',
+         'test/test-nir-pair-record-loads.cpp',
+         'test/test-shader-profile.cpp',
          'test/test-lower-address-exact-scale.cpp',
          'test/test-lower-address-checked-offsets.cpp',
          'test/test-ftz-subgroup-minmax.cpp',
@@ -1041,6 +1061,7 @@ if with_tests
          'test/test-shared-phase-cse.cpp',
          'test/test-u8x4-hsum.cpp',
          'test/test-guard-chains.cpp',
+      'test/test-workgroup-origin.cpp',
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
@@ -1048,6 +1069,7 @@ if with_tests
          '../lib/agx_chip.c',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       dependencies: [idep_gtest, idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
                      idep_agx_pack, idep_mesautil],
@@ -1138,6 +1160,20 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler]),
     suite : ['asahi'],
+  )
+  test(
+    'agx3_gen1_rq_alias',
+    executable(
+      'agx3_gen1_rq_alias_test',
+      files('test/test-gen1-rq-alias.cpp'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
   )
   test(
     'agx3_gen1_null_as',
@@ -1236,6 +1272,30 @@ if with_tests
     executable(
       'agx_nir_sink_loop_sample_uses_test',
       files('test/test-sink-loop-sample-uses.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_pair_cond_tex',
+    executable(
+      'agx_nir_pair_cond_tex_test',
+      files('test/test-pair-cond-tex.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_reassoc_loop_fma',
+    executable(
+      'agx_nir_reassoc_loop_fma_test',
+      files('test/test-reassoc-loop-fma.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -1366,6 +1426,19 @@ if with_tests
   )
 
   test(
+    'agx_lower_interpolation',
+    executable(
+      'agx_lower_interpolation_test',
+      files('test/test-agx-lower-interpolation.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx_uniform_idiv',
     executable(
       'agx_uniform_idiv_test',
@@ -1444,12 +1517,43 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Each compact gen1 intersector body against the full body it is cut
+  # from, instruction by instruction (mesa#2924).
+  test(
+    'agx3b_compact_bodies',
+    executable(
+      'agx3b_compact_bodies_test',
+      files('test/test-agx3b-compact-bodies.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3b_fadd_half_zero',
+    executable(
+      'agx3b_fadd_half_zero_test',
+      files('test/test-agx3b-fadd-half-zero.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
   test(
     'agx3b_subgroup_partitioned',
     executable(
       'agx3b_subgroup_partitioned_test',
       files('test/test-agx3b-subgroup-partitioned.cpp', '../lib/agx_chip.c'),
-      cpp_args : [cpp_msvc_compat_args],
+      cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
       dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],

@@ -4,21 +4,14 @@ series = "7.3"
 
 [upstream]
 repo = "https://github.com/aurora-silicon/mesa.git"
-ref = "rtb-1"
-intake = "bf3dbbe67b2d6cdf0fe826aace5b565f412405c0"
+ref = "release/27.0.0-beta3-compute"
+intake = "31cd8f72b079169ecf32322f4fb6bc5d0f85a94f"
 
 [inputs]
 repo = "https://github.com/omacom/mesa.git"
 
 [[carry]]
 pr = "aurora-silicon/mesa#1631"
-commit = "993881fc722d07ced2ebcf595b5c4b19b1627a48"
+commit = "20aad86d5734cf227a19578626c52eac60054b05"
 why = "advertise a pure DEVICE_LOCAL cached memory type via DRM_ASAHI_BIND_CACHED for GPU-populated buffers on drm/asahi kernels (coexists cleanly with mesa#2821 aurora_v2; falls back to uncached on older kernels)"
-note = "clean pick onto rtb-1 bf3dbbe67b2d from 993881fc722d (tag carry-input/1631-993881fc722d); carries forward from aurora-7.3.0-14"
-
-[[carry]]
-pr = "aurora-silicon/mesa#2905"
-commit = "1158188b3a82d6ab88cc4fea7c97dc42b60b9556"
-commits = ["bf3abfc17e2896de346d8ecc16312ac37ee0fc6b", "63227ec1f4961e7328558306e12fbe90dd67bb07", "f3c8b27c4a31c622ef80928e39f59c350cf8cb76", "1158188b3a82d6ab88cc4fea7c97dc42b60b9556"]
-why = "defer strong CDM flushes across coherent global-store transfers (excluding generic non-transfer MEMORY_READ consumers) and batch consecutive same-block-size AGX3/M5 native tiled uploads (including small mip tiles < 64 elements) into one compute dispatch; merged upstream (c0d0b8b6807b), carried until rtb-1 intake includes it"
-note = "clean 4-commit rebase of merged upstream aurora-silicon/mesa#2905 (f29fa37019c..0251f213196) onto rtb-1 bf3dbbe67b2d (tag carry-input/2905-1158188b3a82; drops hk_g17p_block_upload_supported drain hunk absent in bf3dbbe67b2d); cherry-picks cleanly with zero conflicts"
+note = "moved onto 31cd8f72b079: buffer and queue binds now go through agx_aurora_bind_cache_flags(), with the drm/asahi flag added next to it; otherwise as in aurora-7.3.0-16 (95f598e8a90e)"

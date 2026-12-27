@@ -1332,8 +1332,8 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
       unsigned uint4s = size / 16;
       unsigned bytes = uint4s * 16;
 
-      libagx_copy_uint4(batch, agx_1d(uint4s), AGX_BARRIER_ALL, dst_addr,
-                        src_addr);
+      libagx_copy_uint4(batch, agx_1d(agx_copy_uint4_threads_x(uint4s)),
+                        AGX_BARRIER_ALL, dst_addr, src_addr, uint4s);
 
       dst_addr += bytes;
       src_addr += bytes;
@@ -3457,7 +3457,7 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
    struct pipe_resource *dst = &dst_rsrc->base.b;
    const struct ail_layout *layout = &dst_rsrc->layout;
 
-   if (!agx_chip_native_agx3(dev->chip) || dst->nr_samples > 1 ||
+   if (!agx_chip_agx3bc_path(dev->chip) || dst->nr_samples > 1 ||
        dst_rsrc->separate_stencil)
       return false;
 

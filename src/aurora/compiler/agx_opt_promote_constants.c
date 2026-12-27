@@ -6,12 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "util/bitset.h"
-#include "util/hash_table.h"
-#include "util/ralloc.h"
 #include "agx_compiler.h"
 #include "util/half_float.h"
 #include <math.h>
 #include "agx_debug.h"
+#include "agx3_alu_core.h"
 #include "agx3_uniform_integer_instr.h"
 #include "util/u_debug.h"
 #include "agx_opcodes.h"
@@ -79,21 +78,179 @@ priority_compare(const void *A_, const void *B_)
    return (int)(*A)->first_use - (int)(*B)->first_use;
 }
 
+#define CONST_TABLE_INLINE_CAP   256u
+#define CONST_TABLE_INLINE_SLOTS 512u
+#define CONST_TABLE_EMPTY        UINT32_MAX
+
+#define SSA_ENTRY_UNRESOLVED (-1)
+#define SSA_ENTRY_ABSENT     (-2)
+
+/* Stack-backed flat constant pool with an open-addressed u64 -> index hash
+ * table (load factor <= 0.5). Avoids per-shader ralloc/hash_table allocations
+ * for shaders with <= 256 unique constants and grows seamlessly on the heap
+ * beyond that threshold. */
+struct const_table {
+   struct constant_info *entries;
+   uint32_t *slots;
+   uint32_t count;
+   uint32_t cap;
+   uint32_t slot_mask;
+   uint8_t shift;
+   struct constant_info inline_entries[CONST_TABLE_INLINE_CAP];
+   uint32_t inline_slots[CONST_TABLE_INLINE_SLOTS];
+};
+
 static void
-record_use(void *memctx, struct hash_table_u64 *constants, uint64_t imm,
-           enum agx_size size, uint32_t weight)
+const_table_init(struct const_table *t)
 {
-   struct constant_info *info = _mesa_hash_table_u64_search(constants, imm);
+   t->entries = t->inline_entries;
+   t->slots = t->inline_slots;
+   t->count = 0;
+   t->cap = CONST_TABLE_INLINE_CAP;
+   t->slot_mask = CONST_TABLE_INLINE_SLOTS - 1;
+   t->shift = 64 - 9; /* log2(CONST_TABLE_INLINE_SLOTS) == 9 */
+   memset(t->inline_slots, 0xff, sizeof(t->inline_slots));
+}
 
-   if (!info) {
-      info = rzalloc(memctx, struct constant_info);
-      info->value = imm;
-      info->first_use = _mesa_hash_table_u64_num_entries(constants);
-      _mesa_hash_table_u64_insert(constants, imm, info);
+static void
+const_table_finish(struct const_table *t)
+{
+   if (t->entries != t->inline_entries)
+      free(t->entries);
+   if (t->slots != t->inline_slots)
+      free(t->slots);
+}
+
+static inline uint32_t
+const_table_slot(const struct const_table *t, uint64_t key)
+{
+   return (uint32_t)(((key ^ (key >> 32)) * UINT64_C(0x9e3779b97f4a7c15)) >>
+                     t->shift) &
+          t->slot_mask;
+}
+
+static void
+const_table_grow(struct const_table *t)
+{
+   const uint32_t new_cap = t->cap * 2;
+   const uint32_t new_slots_count = new_cap * 2;
+   const uint32_t new_mask = new_slots_count - 1;
+   const uint8_t new_shift = t->shift - 1;
+
+   struct constant_info *new_entries = malloc(new_cap * sizeof(*new_entries));
+   memcpy(new_entries, t->entries, t->count * sizeof(*new_entries));
+   if (t->entries != t->inline_entries)
+      free(t->entries);
+   t->entries = new_entries;
+   t->cap = new_cap;
+
+   uint32_t *new_slots = malloc(new_slots_count * sizeof(*new_slots));
+   memset(new_slots, 0xff, new_slots_count * sizeof(*new_slots));
+   if (t->slots != t->inline_slots)
+      free(t->slots);
+   t->slots = new_slots;
+   t->slot_mask = new_mask;
+   t->shift = new_shift;
+
+   for (uint32_t i = 0; i < t->count; ++i) {
+      uint32_t slot = const_table_slot(t, t->entries[i].value);
+      while (t->slots[slot] != CONST_TABLE_EMPTY)
+         slot = (slot + 1) & t->slot_mask;
+      t->slots[slot] = i;
    }
+}
 
+static inline int32_t
+const_table_find_idx(const struct const_table *t, uint64_t key)
+{
+   uint32_t slot = const_table_slot(t, key);
+   for (;;) {
+      uint32_t idx = t->slots[slot];
+      if (idx == CONST_TABLE_EMPTY)
+         return -1;
+      if (t->entries[idx].value == key)
+         return (int32_t)idx;
+      slot = (slot + 1) & t->slot_mask;
+   }
+}
+
+static inline struct constant_info *
+const_table_find(struct const_table *t, uint64_t key)
+{
+   int32_t idx = const_table_find_idx(t, key);
+   return idx >= 0 ? &t->entries[idx] : NULL;
+}
+
+static inline uint32_t
+const_table_get_or_add(struct const_table *t, uint64_t key)
+{
+   uint32_t slot = const_table_slot(t, key);
+   for (;;) {
+      uint32_t idx = t->slots[slot];
+      if (idx == CONST_TABLE_EMPTY) {
+         if (unlikely(t->count == t->cap)) {
+            const_table_grow(t);
+            slot = const_table_slot(t, key);
+            while (t->slots[slot] != CONST_TABLE_EMPTY)
+               slot = (slot + 1) & t->slot_mask;
+         }
+         idx = t->count++;
+         t->slots[slot] = idx;
+         t->entries[idx] = (struct constant_info){
+            .value = key,
+            .first_use = idx,
+         };
+         return idx;
+      }
+      if (t->entries[idx].value == key)
+         return idx;
+      slot = (slot + 1) & t->slot_mask;
+   }
+}
+
+static inline void
+record_use_val(struct const_table *constants, uint64_t imm, enum agx_size size,
+               uint32_t weight)
+{
+   uint32_t idx = const_table_get_or_add(constants, imm);
+   struct constant_info *info = &constants->entries[idx];
    info->weighted_uses += weight;
    info->align_16 = MAX2(info->align_16, agx_size_align_16(size));
+}
+
+static inline void
+record_ssa_use(struct const_table *constants, int32_t *ssa_to_entry,
+               const uint64_t *values, uint32_t ssa, enum agx_size size,
+               uint32_t weight)
+{
+   int32_t idx = ssa_to_entry[ssa];
+   if (idx < 0) {
+      idx = (int32_t)const_table_get_or_add(constants, values[ssa]);
+      ssa_to_entry[ssa] = idx;
+   }
+   struct constant_info *info = &constants->entries[idx];
+   info->weighted_uses += weight;
+   info->align_16 = MAX2(info->align_16, agx_size_align_16(size));
+}
+
+static inline struct constant_info *
+lookup_ssa_const(struct const_table *constants, int32_t *ssa_to_entry,
+                 const uint64_t *values, uint32_t ssa)
+{
+   int32_t idx = ssa_to_entry[ssa];
+   if (likely(idx >= 0))
+      return &constants->entries[idx];
+   if (idx == SSA_ENTRY_ABSENT)
+      return NULL;
+   idx = const_table_find_idx(constants, values[ssa]);
+   ssa_to_entry[ssa] = idx >= 0 ? idx : SSA_ENTRY_ABSENT;
+   return idx >= 0 ? &constants->entries[idx] : NULL;
+}
+
+static inline bool
+const_info_valid_for_size(const struct constant_info *info, enum agx_size size)
+{
+   return info && info->promoted && info->align_16 >= agx_size_align_16(size);
 }
 
 /*
@@ -135,16 +292,49 @@ agx3b_avoids_half_float_uniform_in_loop(const agx_context *ctx,
    }
 }
 
+static bool
+shader_has_mov_imm(const agx_context *ctx)
+{
+   if (!ctx->alloc)
+      return false;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM)
+         return true;
+   }
+   return false;
+}
+
 static uint8_t *
-build_loop_depth_map(agx_context *ctx, void *memctx, unsigned *nr_blocks_out)
+build_loop_depth_map(agx_context *ctx, uint8_t *stack_depth,
+                     unsigned stack_cap, unsigned *nr_blocks_out)
 {
    unsigned nr_blocks = 0;
-   agx_foreach_block(ctx, block)
+   bool any_loop_header = false;
+   agx_foreach_block(ctx, block) {
       nr_blocks = MAX2(nr_blocks, block->index + 1);
-   *nr_blocks_out = nr_blocks;
+      any_loop_header |= block->loop_header;
+   }
 
-   uint8_t *loop_depth = rzalloc_array(memctx, uint8_t, MAX2(nr_blocks, 1u));
-   unsigned *max_back = rzalloc_array(memctx, unsigned, MAX2(nr_blocks, 1u));
+   if (!any_loop_header) {
+      *nr_blocks_out = 0;
+      return NULL;
+   }
+
+   *nr_blocks_out = nr_blocks;
+   const unsigned sz = MAX2(nr_blocks, 1u);
+   uint8_t *loop_depth = sz <= stack_cap
+                            ? stack_depth
+                            : calloc(sz, sizeof(*loop_depth));
+   if (loop_depth == stack_depth)
+      memset(stack_depth, 0, sz * sizeof(*loop_depth));
+
+   unsigned stack_back[128];
+   unsigned *max_back = sz <= ARRAY_SIZE(stack_back)
+                           ? stack_back
+                           : calloc(sz, sizeof(*max_back));
+   if (max_back == stack_back)
+      memset(stack_back, 0, sz * sizeof(*max_back));
    agx_foreach_block(ctx, block) {
       agx_foreach_successor(block, succ) {
          if (succ->loop_header && succ->index <= block->index)
@@ -162,6 +352,9 @@ build_loop_depth_map(agx_context *ctx, void *memctx, unsigned *nr_blocks_out)
             loop_depth[i]++;
       }
    }
+
+   if (max_back != stack_back)
+      free(max_back);
    return loop_depth;
 }
 
@@ -222,7 +415,7 @@ m5_isel_mask_encodes(const agx_context *ctx, const agx_instr *I, unsigned mask,
       sources[1] = tmp;
       candidate.icond = rev;
    }
-   if (!agx3_m5_isel_native_uniform(ctx, &candidate))
+   if (!agx3c_isel_native_uniform(ctx, &candidate))
       return false;
    if (swap_out)
       *swap_out = swap_cmp;
@@ -354,7 +547,7 @@ m5_fcmpsel_mask_encodes(const agx_context *ctx, const agx_instr *I,
     * unordered select into a tied min/max, which treats NaN differently. */
    return agx_fcmpsel_is_tied_minmax(&candidate) ==
              agx_fcmpsel_is_tied_minmax(I) &&
-          agx3_m5_fcmpsel_native_uniform(ctx, &candidate);
+          agx3c_fcmpsel_native_uniform(ctx, &candidate);
 }
 
 static unsigned
@@ -518,7 +711,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    /* M5 floating-point operations read an aligned f32 uniform exactly where
     * the native uniform-operand encoder admits it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size))
+       agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
 
    return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
@@ -634,9 +827,345 @@ constant_use_accepts_uniform_effective(agx_context *ctx, const agx_instr *I,
                                        block_in_loop);
 }
 
+static enum agx_fcond
+agx3b_reverse_fcond(enum agx_fcond cond)
+{
+   switch (cond) {
+   case AGX_FCOND_LT: return AGX_FCOND_GT;
+   case AGX_FCOND_GT: return AGX_FCOND_LT;
+   case AGX_FCOND_LE: return AGX_FCOND_GE;
+   case AGX_FCOND_GE: return AGX_FCOND_LE;
+   default: return cond;
+   }
+}
+
+/* Exact AGX3B native FCMPSEL uniform legality verified directly against
+ * agx3_alu_fcmp_select() (mirroring agx3_pack_binary.c), including s0<->s1
+ * canonicalization because late promotion runs after
+ * agx_lower_uniform_sources(). */
+static bool
+agx3b_fcmpsel_late_mask_encodes(const agx_context *ctx, const agx_instr *I,
+                                unsigned mask, const unsigned uniforms[4],
+                                bool block_in_loop, bool *swap_cmp_out)
+{
+   if (!mask || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+       ctx->is_preamble || I->op != AGX_OPCODE_FCMPSEL || I->nr_dests != 1 ||
+       I->nr_srcs != 4 || I->saturate ||
+       (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32) ||
+       agx_channels(I->dest[0]) != 1 || agx_fcmpsel_is_tied_minmax(I))
+      return false;
+
+   if (I->fcond != AGX_FCOND_EQ && I->fcond != AGX_FCOND_LT &&
+       I->fcond != AGX_FCOND_GT && I->fcond != AGX_FCOND_LE &&
+       I->fcond != AGX_FCOND_GE)
+      return false;
+
+   agx_index src[4];
+   memcpy(src, I->src, sizeof(src));
+   for (unsigned s = 0; s < 4; ++s) {
+      if (!(mask & (1u << s)))
+         continue;
+      const enum agx_size sz = src[s].size;
+      if (uniforms[s] >= 512 || src[s].memory || src[s].abs || src[s].neg ||
+          (sz != AGX_SIZE_16 && !(sz == AGX_SIZE_32 && !(uniforms[s] & 1u))) ||
+          (sz == AGX_SIZE_16 && block_in_loop && uniforms[s] >= 256) ||
+          (s >= 2 && sz != I->dest[0].size))
+         return false;
+      src[s] = agx_replace_index(src[s], agx_uniform(uniforms[s], sz));
+   }
+
+   /* Mirror agx_lower_uniform_sources(): slot-0 uniform beside a plain
+    * register swaps into slot 1 so agx3_pack_binary's uniform_ok accepts it. */
+   bool swap_cmp = false;
+   unsigned condition = I->fcond;
+   if (src[0].type == AGX_INDEX_UNIFORM && src[1].type == AGX_INDEX_NORMAL) {
+      agx_index tmp = src[0];
+      src[0] = src[1];
+      src[1] = tmp;
+      condition = agx3b_reverse_fcond(I->fcond);
+      swap_cmp = true;
+   }
+
+   const agx_index c0 = src[0], c1 = src[1];
+   const bool c0_imm = c0.type == AGX_INDEX_IMMEDIATE;
+   const bool c1_imm = c1.type == AGX_INDEX_IMMEDIATE;
+   const bool c0_uni = c0.type == AGX_INDEX_UNIFORM;
+   const bool c1_uni = c1.type == AGX_INDEX_UNIFORM;
+   const bool c0_reg = c0.type == AGX_INDEX_NORMAL && !c0.memory &&
+                       agx_channels(c0) == 1 &&
+                       (c0.size == AGX_SIZE_16 || c0.size == AGX_SIZE_32);
+   const bool c1_reg = c1.type == AGX_INDEX_NORMAL && !c1.memory &&
+                       agx_channels(c1) == 1 &&
+                       (c1.size == AGX_SIZE_16 || c1.size == AGX_SIZE_32);
+   const bool c0_uni_ok =
+      c0_uni && !c0.memory && !c0.abs && !c0.neg && c0.value < 512 &&
+      (c0.size == AGX_SIZE_16 || (c0.size == AGX_SIZE_32 && !(c0.value & 1u)));
+   const bool c1_uni_ok =
+      c1_uni && !c1.memory && !c1.abs && !c1.neg && c1.value < 512 &&
+      (c1.size == AGX_SIZE_16 || (c1.size == AGX_SIZE_32 && !(c1.value & 1u)));
+   const bool c0_imm_ok = c0_imm && !c0.memory && !c0.abs && !c0.neg &&
+                          c0.value <= 0xff;
+   const bool c1_imm_ok = c1_imm && !c1.memory && !c1.abs && !c1.neg &&
+                          c1.value <= 0xff;
+
+   if ((c0_imm && c1_imm) || (c0_imm && !c0_imm_ok) || (c1_imm && !c1_imm_ok) ||
+       (!c0_imm && !c0_uni && !c0_reg) || (!c1_imm && !c1_uni && !c1_reg))
+      return false;
+
+   const bool uniform_ok =
+      (!c0_uni && !c1_uni) ||
+      (c0_uni != c1_uni && (c0_uni ? c1_imm_ok : c0_imm_ok) &&
+       (c0_uni ? c1 : c0).value == 0 && (c0_uni ? c0_uni_ok : c1_uni_ok)) ||
+      (c1_uni_ok && !c0_uni && !c0_imm && c0_reg && !c0.neg);
+   if (!uniform_ok)
+      return false;
+
+   const bool reverse = c0_imm;
+   const agx_index cmp0 = reverse ? c1 : c0;
+   const agx_index cmp1 = reverse ? c0 : c1;
+   if (reverse)
+      condition = agx3b_reverse_fcond((enum agx_fcond)condition);
+
+   const agx_index tv = I->invert_cond ? src[3] : src[2];
+   const agx_index fv = I->invert_cond ? src[2] : src[3];
+   const bool tv_imm = tv.type == AGX_INDEX_IMMEDIATE;
+   const bool fv_imm = fv.type == AGX_INDEX_IMMEDIATE;
+   const bool tv_uni = tv.type == AGX_INDEX_UNIFORM;
+   const bool fv_uni = fv.type == AGX_INDEX_UNIFORM;
+   const bool tv_reg = tv.type == AGX_INDEX_NORMAL && !tv.memory &&
+                       agx_channels(tv) == 1 && tv.size == I->dest[0].size;
+   const bool fv_reg = fv.type == AGX_INDEX_NORMAL && !fv.memory &&
+                       agx_channels(fv) == 1 && fv.size == I->dest[0].size;
+
+   if (tv.neg || fv.neg || tv.abs || fv.abs || tv.memory || fv.memory ||
+       (tv_imm && tv.value > 0xff) || (fv_imm && fv.value > 0xff) ||
+       (tv_uni &&
+        (tv.value >= 512 || tv.size != I->dest[0].size ||
+         (tv.size == AGX_SIZE_32 && (tv.value & 1u)))) ||
+       (fv_uni &&
+        (fv.value >= 512 || fv.size != I->dest[0].size ||
+         (fv.size == AGX_SIZE_32 && (fv.value & 1u)))) ||
+       (!tv_imm && !tv_uni && !tv_reg) || (!fv_imm && !fv_uni && !fv_reg))
+      return false;
+
+   /* Do not turn a non-tied select into a tied min/max by sharing a uniform. */
+   agx_instr trial = *I;
+   trial.src = src;
+   if (agx_fcmpsel_is_tied_minmax(&trial))
+      return false;
+
+   const struct agx3_fsel_desc d = {
+      .dest = 0,
+      .dest_16 = I->dest[0].size == AGX_SIZE_16,
+      .cmp0 = (cmp0.type == AGX_INDEX_UNIFORM || cmp0.type == AGX_INDEX_IMMEDIATE)
+                 ? cmp0.value
+                 : 2,
+      .cmp0_uniform = cmp0.type == AGX_INDEX_UNIFORM,
+      .cmp0_abs = cmp0.abs,
+      .cmp0_neg = cmp0.neg,
+      .cmp0_16 = cmp0.size == AGX_SIZE_16,
+      .cmp1_is_immediate = cmp1.type == AGX_INDEX_IMMEDIATE,
+      .cmp1_uniform = cmp1.type == AGX_INDEX_UNIFORM,
+      .cmp1 = (cmp1.type == AGX_INDEX_UNIFORM || cmp1.type == AGX_INDEX_IMMEDIATE)
+                 ? cmp1.value
+                 : 4,
+      .cmp1_abs = cmp1.abs,
+      .cmp1_neg = cmp1.neg,
+      .cmp1_16 = cmp1.size == AGX_SIZE_16,
+      .sel0_kind = tv_imm   ? AGX3_FSEL_SEL_IMMEDIATE
+                   : tv_uni ? AGX3_FSEL_SEL_UNIFORM
+                            : AGX3_FSEL_SEL_REGISTER,
+      .sel1_kind = fv_imm   ? AGX3_FSEL_SEL_IMMEDIATE
+                   : fv_uni ? AGX3_FSEL_SEL_UNIFORM
+                            : AGX3_FSEL_SEL_REGISTER,
+      .sel0 = (tv_imm || tv_uni) ? tv.value : 6,
+      .sel1 = (fv_imm || fv_uni) ? fv.value : 8,
+      .sel_16 = I->dest[0].size == AGX_SIZE_16,
+      .condition = condition,
+      .wait_mask = 0,
+   };
+
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+   uint8_t len = 0;
+   if (!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+      return false;
+
+   if (swap_cmp_out)
+      *swap_cmp_out = swap_cmp;
+   return true;
+}
+
+static unsigned
+agx3b_fcmpsel_late_best_mask(const agx_context *ctx, const agx_instr *I,
+                             unsigned avail, const unsigned uniforms[4],
+                             bool block_in_loop, bool *swap_cmp_out)
+{
+   unsigned best = 0;
+   unsigned best_cnt = 0;
+   bool best_swap = false;
+   for (unsigned sub = avail; sub; sub = (sub - 1) & avail) {
+      unsigned cnt = util_bitcount(sub);
+      if (cnt <= best_cnt)
+         continue;
+      bool swap_cmp = false;
+      if (agx3b_fcmpsel_late_mask_encodes(ctx, I, sub, uniforms, block_in_loop,
+                                          &swap_cmp)) {
+         best = sub;
+         best_cnt = cnt;
+         best_swap = swap_cmp;
+      }
+   }
+   if (swap_cmp_out)
+      *swap_cmp_out = best_swap;
+   return best;
+}
+
+static bool
+agx3b_fcmpsel_late_record_uses(const agx_context *ctx, const agx_instr *I,
+                               const BITSET_WORD *is_immediate,
+                               const uint64_t *values, int32_t *ssa_to_entry,
+                               unsigned probe_uniform, bool block_in_loop,
+                               uint32_t weight, struct const_table *constants)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || probe_uniform >= 512 ||
+       agx_fcmpsel_is_tied_minmax(I))
+      return false;
+
+   unsigned avail = 0;
+   unsigned uniforms[4] = {probe_uniform, probe_uniform, probe_uniform,
+                           probe_uniform};
+   agx_foreach_ssa_src(I, s) {
+      if (BITSET_TEST(is_immediate, I->src[s].value))
+         avail |= 1u << s;
+   }
+   if (!avail)
+      return false;
+
+   unsigned best = agx3b_fcmpsel_late_best_mask(ctx, I, avail, uniforms,
+                                                block_in_loop, NULL);
+   if (!best)
+      return false;
+
+   u_foreach_bit(s, best) {
+      record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
+                     I->src[s].size, weight);
+   }
+   return true;
+}
+
+static bool
+agx3b_fcmpsel_late_apply_uniforms(const agx_context *ctx, agx_instr *I,
+                                  const BITSET_WORD *is_immediate,
+                                  const uint64_t *values, int32_t *ssa_to_entry,
+                                  bool block_in_loop,
+                                  struct const_table *constants)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
+       agx_fcmpsel_is_tied_minmax(I))
+      return false;
+
+   unsigned avail = 0;
+   unsigned uniforms[4] = {0};
+   agx_foreach_ssa_src(I, s) {
+      if (!BITSET_TEST(is_immediate, I->src[s].value))
+         continue;
+      struct constant_info *info =
+         lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
+      if (const_info_valid_for_size(info, I->src[s].size)) {
+         avail |= 1u << s;
+         uniforms[s] = info->uniform;
+      }
+   }
+   if (!avail)
+      return false;
+
+   bool swap_cmp = false;
+   unsigned best = agx3b_fcmpsel_late_best_mask(ctx, I, avail, uniforms,
+                                                block_in_loop, &swap_cmp);
+   if (!best)
+      return false;
+
+   u_foreach_bit(s, best) {
+      agx_replace_src(I, s, agx_uniform(uniforms[s], I->src[s].size));
+   }
+   if (swap_cmp) {
+      agx_index tmp = I->src[0];
+      I->src[0] = I->src[1];
+      I->src[1] = tmp;
+      I->fcond = agx3b_reverse_fcond(I->fcond);
+   }
+   return true;
+}
+
+static bool
+agx3b_isel_record_uses(const agx_context *ctx, const agx_instr *I,
+                       const BITSET_WORD *is_immediate, const uint64_t *values,
+                       int32_t *ssa_to_entry, unsigned probe_uniform,
+                       uint32_t weight, struct const_table *constants)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       !((I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2) ||
+         (I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4)) ||
+       probe_uniform + 2 > 512)
+      return false;
+
+   unsigned avail = 0;
+   unsigned uniforms[4] = {probe_uniform, probe_uniform, probe_uniform,
+                           probe_uniform};
+   agx_foreach_ssa_src(I, s) {
+      if (BITSET_TEST(is_immediate, I->src[s].value))
+         avail |= 1u << s;
+   }
+   unsigned best = agx3b_isel_best_mask(ctx, I, avail, uniforms);
+   if (!best)
+      return false;
+
+   u_foreach_bit(s, best) {
+      record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
+                     I->src[s].size, weight);
+   }
+   return true;
+}
+
+static bool
+agx3b_isel_apply_uniforms(const agx_context *ctx, agx_instr *I,
+                          const BITSET_WORD *is_immediate,
+                          const uint64_t *values, int32_t *ssa_to_entry,
+                          struct const_table *constants)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       !((I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2) ||
+         (I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4)))
+      return false;
+
+   unsigned avail = 0;
+   unsigned uniforms[4] = {0};
+   agx_foreach_ssa_src(I, s) {
+      if (!BITSET_TEST(is_immediate, I->src[s].value))
+         continue;
+      struct constant_info *info =
+         lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
+      if (const_info_valid_for_size(info, I->src[s].size)) {
+         avail |= 1u << s;
+         uniforms[s] = info->uniform;
+      }
+   }
+   unsigned best = agx3b_isel_best_mask(ctx, I, avail, uniforms);
+   if (!best)
+      return false;
+
+   u_foreach_bit(s, best) {
+      agx_replace_src(I, s, agx_uniform(uniforms[s], I->src[s].size));
+   }
+   return true;
+}
+
 /* The late AGX3 round promotes constants that AGX3 constant materialization
  * and CF/modifier lowering (e.g. 0x7fffffff/0x80000000 bitops and materialized
- * IADD/IMAD/float constants) left in GPRs for native uniform-operand forms. */
+ * IADD/IMAD/float/FCMPSEL/ICMPSEL constants) left in GPRs for native
+ * uniform-operand forms. */
 static bool
 late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
@@ -649,6 +1178,17 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      if (agx3b_is_unary_float_op(I->op)) {
+         if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS ||
+             agx3b_avoids_half_float_uniform_in_loop(ctx, I, size,
+                                                     block_in_loop))
+            return false;
+         agx_instr candidate = *I;
+         agx_index src0 = agx_replace_index(I->src[0], agx_uniform(uniform, size));
+         candidate.src = &src0;
+         return agx3b_uniform_unary_float_instruction(ctx, &candidate, false,
+                                                      NULL);
+      }
       if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
          return false;
       return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
@@ -659,14 +1199,14 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
 
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
            I->op == AGX_OPCODE_FFMA) &&
-          agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size);
+          agx3c_float_accepts_uniform(ctx, I, s, uniform, size);
 }
 
 static bool
 m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
                        const BITSET_WORD *is_immediate, const uint64_t *values,
-                       unsigned probe_uniform, uint32_t weight, void *memctx,
-                       struct hash_table_u64 *constants)
+                       int32_t *ssa_to_entry, unsigned probe_uniform,
+                       uint32_t weight, struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
@@ -682,8 +1222,8 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
       if (imm1 && !imm0) {
          unsigned uniforms[4] = {0, probe_uniform, 0, probe_uniform};
          if (m5_fcmpsel_mask_encodes(ctx, I, 0xa, uniforms)) {
-            record_use(memctx, constants, values[I->src[1].value],
-                       I->src[1].size, weight);
+            record_ssa_use(constants, ssa_to_entry, values, I->src[1].value,
+                           I->src[1].size, weight);
             return true;
          }
       } else if (imm0 && !imm1 && I->src[0].size == AGX_SIZE_32 &&
@@ -695,8 +1235,8 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
          swapped.src = ssrc;
          unsigned uniforms[4] = {0, probe_uniform, 0, probe_uniform};
          if (m5_fcmpsel_mask_encodes(ctx, &swapped, 0xa, uniforms)) {
-            record_use(memctx, constants, values[I->src[0].value],
-                       I->src[0].size, weight);
+            record_ssa_use(constants, ssa_to_entry, values, I->src[0].value,
+                           I->src[0].size, weight);
             return true;
          }
       }
@@ -713,8 +1253,8 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
    unsigned best = m5_fcmpsel_best_mask(ctx, I, avail, uniforms);
    if (best) {
       u_foreach_bit(s, best) {
-         record_use(memctx, constants, values[I->src[s].value], I->src[s].size,
-                    weight);
+         record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
+                        I->src[s].size, weight);
       }
       return true;
    }
@@ -724,8 +1264,8 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
 static bool
 m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                           const BITSET_WORD *is_immediate,
-                          const uint64_t *values,
-                          struct hash_table_u64 *constants)
+                          const uint64_t *values, int32_t *ssa_to_entry,
+                          struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
@@ -740,8 +1280,9 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                         BITSET_TEST(is_immediate, I->src[1].value);
       if (imm1 && !imm0) {
          struct constant_info *info =
-            _mesa_hash_table_u64_search(constants, values[I->src[1].value]);
-         if (info && info->promoted) {
+            lookup_ssa_const(constants, ssa_to_entry, values, I->src[1].value);
+         if (const_info_valid_for_size(info, I->src[1].size) &&
+             const_info_valid_for_size(info, I->src[3].size)) {
             unsigned uniforms[4] = {0, info->uniform, 0, info->uniform};
             if (m5_fcmpsel_mask_encodes(ctx, I, 0xa, uniforms)) {
                agx_replace_src(I, 1,
@@ -756,8 +1297,9 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                  I->src[1].type == AGX_INDEX_NORMAL &&
                  m5_fcmpsel_normal_f32(values[I->src[0].value])) {
          struct constant_info *info =
-            _mesa_hash_table_u64_search(constants, values[I->src[0].value]);
-         if (info && info->promoted) {
+            lookup_ssa_const(constants, ssa_to_entry, values, I->src[0].value);
+         if (const_info_valid_for_size(info, I->src[0].size) &&
+             const_info_valid_for_size(info, I->src[2].size)) {
             agx_instr swapped = *I;
             agx_index ssrc[4] = {I->src[1], I->src[0], I->src[3], I->src[2]};
             swapped.src = ssrc;
@@ -785,8 +1327,8 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
       if (!BITSET_TEST(is_immediate, I->src[s].value))
          continue;
       struct constant_info *info =
-         _mesa_hash_table_u64_search(constants, values[I->src[s].value]);
-      if (info && info->promoted) {
+         lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
+      if (const_info_valid_for_size(info, I->src[s].size)) {
          avail |= 1u << s;
          uniforms[s] = info->uniform;
       }
@@ -847,10 +1389,10 @@ agx3b_tied_minmax_uniform_ok(enum agx_size size, unsigned uniform,
 static bool
 agx3b_tied_minmax_record_uses(const agx_context *ctx, const agx_instr *I,
                               const BITSET_WORD *is_immediate,
-                              const uint64_t *values, unsigned probe_uniform,
-                              unsigned max_uniforms, bool block_in_loop,
-                              uint32_t weight, void *memctx,
-                              struct hash_table_u64 *constants)
+                              const uint64_t *values, int32_t *ssa_to_entry,
+                              unsigned probe_uniform, unsigned max_uniforms,
+                              bool block_in_loop, uint32_t weight,
+                              struct const_table *constants)
 {
    unsigned u;
    if (!agx3b_tied_minmax_candidate(ctx, I, is_immediate, &u))
@@ -858,25 +1400,26 @@ agx3b_tied_minmax_record_uses(const agx_context *ctx, const agx_instr *I,
 
    if (agx3b_tied_minmax_uniform_ok(I->src[u].size, probe_uniform,
                                     max_uniforms, block_in_loop))
-      record_use(memctx, constants, values[I->src[u].value], I->src[u].size,
-                 weight);
+      record_ssa_use(constants, ssa_to_entry, values, I->src[u].value,
+                     I->src[u].size, weight);
    return true;
 }
 
 static bool
 agx3b_tied_minmax_apply_uniforms(const agx_context *ctx, agx_instr *I,
                                  const BITSET_WORD *is_immediate,
-                                 const uint64_t *values, unsigned max_uniforms,
-                                 bool block_in_loop,
-                                 struct hash_table_u64 *constants)
+                                 const uint64_t *values, int32_t *ssa_to_entry,
+                                 unsigned max_uniforms, bool block_in_loop,
+                                 struct const_table *constants)
 {
    unsigned u;
    if (!agx3b_tied_minmax_candidate(ctx, I, is_immediate, &u))
       return false;
 
    struct constant_info *info =
-      _mesa_hash_table_u64_search(constants, values[I->src[u].value]);
-   if (info && info->promoted &&
+      lookup_ssa_const(constants, ssa_to_entry, values, I->src[u].value);
+   if (const_info_valid_for_size(info, I->src[u].size) &&
+       const_info_valid_for_size(info, I->src[u + 2].size) &&
        agx3b_tied_minmax_uniform_ok(I->src[u].size, info->uniform,
                                     max_uniforms, block_in_loop)) {
       agx_replace_src(I, u, agx_uniform(info->uniform, I->src[u].size));
@@ -887,16 +1430,36 @@ agx3b_tied_minmax_apply_uniforms(const agx_context *ctx, agx_instr *I,
 }
 
 static void
-pass(agx_context *ctx, void *memctx, bool late_m5_float)
+pass(agx_context *ctx, bool late_m5_float)
 {
-   /* Map from SSA indices to struct constant_info */
-   struct hash_table_u64 *constants = _mesa_hash_table_u64_create(memctx);
+   /* Flat stack-backed pool + open-addressed u64 -> entry index table */
+   struct const_table constants;
+   const_table_init(&constants);
 
-   /* Map from SSA indices to immediate values */
-   uint64_t *values = rzalloc_array(memctx, uint64_t, ctx->alloc);
+   /* Map from SSA indices to immediate values and const_table indices.
+    * Entries are only accessed when is_immediate[v] is set, and are
+    * initialized lazily when visiting MOV_IMM definitions. */
+   uint64_t stack_values[1024];
+   uint64_t *values = ctx->alloc <= ARRAY_SIZE(stack_values)
+                         ? stack_values
+                         : malloc(ctx->alloc * sizeof(*values));
+
+   int32_t stack_ssa_to_entry[1024];
+   int32_t *ssa_to_entry = ctx->alloc <= ARRAY_SIZE(stack_ssa_to_entry)
+                              ? stack_ssa_to_entry
+                              : malloc(ctx->alloc * sizeof(*ssa_to_entry));
 
    /* Set of SSA indices that map to immediate values */
-   BITSET_WORD *is_immediate = BITSET_RZALLOC(memctx, ctx->alloc);
+   BITSET_DECLARE(stack_is_immediate, 1024);
+   BITSET_WORD *is_immediate =
+      ctx->alloc <= 1024
+         ? stack_is_immediate
+         : calloc(BITSET_WORDS(ctx->alloc), sizeof(BITSET_WORD));
+   if (is_immediate == stack_is_immediate)
+      memset(stack_is_immediate, 0, BITSET_BYTES(ctx->alloc));
+
+   struct constant_info *stack_flat[CONST_TABLE_INLINE_CAP];
+   struct constant_info **flat = stack_flat;
 
    /* AGX3B image writes can address a four-half-aligned PBE heap across
     * the full file. Reserve its pointer and eight blend halves for a
@@ -927,7 +1490,10 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
    const unsigned push_before = ctx->out->push_count;
 
    unsigned nr_blocks = 0;
-   uint8_t *loop_depth = build_loop_depth_map(ctx, memctx, &nr_blocks);
+   uint8_t stack_loop_depth[128];
+   uint8_t *loop_depth =
+      build_loop_depth_map(ctx, stack_loop_depth, ARRAY_SIZE(stack_loop_depth),
+                           &nr_blocks);
 
    /* Gather constant definitions and use */
    agx_foreach_block(ctx, block) {
@@ -938,34 +1504,46 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
       agx_foreach_instr_in_block(block, I) {
          if (I->op == AGX_OPCODE_MOV_IMM) {
             assert(I->dest[0].type == AGX_INDEX_NORMAL);
-            BITSET_SET(is_immediate, I->dest[0].value);
-            values[I->dest[0].value] = I->imm;
+            const uint32_t v = I->dest[0].value;
+            BITSET_SET(is_immediate, v);
+            values[v] = I->imm;
+            ssa_to_entry[v] = SSA_ENTRY_UNRESOLVED;
          } else if (late_m5_float) {
             unsigned multiplier;
             if (m5_constant_fma_pair(ctx, I, is_immediate, pair_probe,
                                      block_in_loop, &multiplier)) {
-               record_use(memctx, constants, values[I->src[multiplier].value],
-                          I->src[multiplier].size, weight);
-               record_use(memctx, constants, values[I->src[2].value],
-                          I->src[2].size, weight);
+               record_ssa_use(&constants, ssa_to_entry, values,
+                              I->src[multiplier].value, I->src[multiplier].size,
+                              weight);
+               record_ssa_use(&constants, ssa_to_entry, values, I->src[2].value,
+                              I->src[2].size, weight);
                continue;
             }
+            if (agx3b_isel_record_uses(ctx, I, is_immediate, values,
+                                       ssa_to_entry, probe_uniform, weight,
+                                       &constants))
+               continue;
             if (block_in_loop && !ctx->key->dev.emit_agx3d &&
                 m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
-                                       probe_uniform, weight, memctx,
-                                       constants))
+                                       ssa_to_entry, probe_uniform, weight,
+                                       &constants))
                continue;
             if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
-                                              probe_uniform, max_uniforms,
-                                              block_in_loop, weight, memctx,
-                                              constants))
+                                              ssa_to_entry, probe_uniform,
+                                              max_uniforms, block_in_loop,
+                                              weight, &constants))
+               continue;
+            if (agx3b_fcmpsel_late_record_uses(ctx, I, is_immediate, values,
+                                               ssa_to_entry, probe_uniform,
+                                               block_in_loop, weight,
+                                               &constants))
                continue;
             agx_foreach_ssa_src(I, s) {
                if (BITSET_TEST(is_immediate, I->src[s].value) &&
                    late_agx3_float_use(ctx, I, s, probe_uniform, I->src[s].size,
                                        block_in_loop))
-                  record_use(memctx, constants, values[I->src[s].value],
-                             I->src[s].size, weight);
+                  record_ssa_use(&constants, ssa_to_entry, values,
+                                 I->src[s].value, I->src[s].size, weight);
             }
          } else {
             unsigned multiplier;
@@ -973,33 +1551,17 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                                        &multiplier) ||
                 m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
                                      block_in_loop, &multiplier)) {
-               record_use(memctx, constants, values[I->src[multiplier].value],
-                          I->src[multiplier].size, weight);
-               record_use(memctx, constants, values[I->src[2].value],
-                          I->src[2].size, weight);
+               record_ssa_use(&constants, ssa_to_entry, values,
+                              I->src[multiplier].value, I->src[multiplier].size,
+                              weight);
+               record_ssa_use(&constants, ssa_to_entry, values, I->src[2].value,
+                              I->src[2].size, weight);
                continue;
             }
-            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-                !ctx->is_preamble &&
-                ((I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2) ||
-                 (I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4)) &&
-                probe_uniform + 2 <= 512) {
-               unsigned avail = 0;
-               unsigned uniforms[4] = {probe_uniform, probe_uniform,
-                                       probe_uniform, probe_uniform};
-               agx_foreach_ssa_src(I, s) {
-                  if (BITSET_TEST(is_immediate, I->src[s].value))
-                     avail |= 1u << s;
-               }
-               unsigned best = agx3b_isel_best_mask(ctx, I, avail, uniforms);
-               if (best) {
-                  u_foreach_bit(s, best) {
-                     record_use(memctx, constants, values[I->src[s].value],
-                                I->src[s].size, weight);
-                  }
-                  continue;
-               }
-            }
+            if (agx3b_isel_record_uses(ctx, I, is_immediate, values,
+                                       ssa_to_entry, probe_uniform, weight,
+                                       &constants))
+               continue;
             if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                 !ctx->is_preamble &&
                 I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4 &&
@@ -1015,37 +1577,39 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                   m5_isel_best_mask(ctx, I, avail, uniforms, NULL, NULL);
                if (best) {
                   u_foreach_bit(s, best) {
-                     record_use(memctx, constants, values[I->src[s].value],
-                                I->src[s].size, weight);
+                     record_ssa_use(&constants, ssa_to_entry, values,
+                                    I->src[s].value, I->src[s].size, weight);
                   }
                   continue;
                }
             }
             if (m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
-                                       probe_uniform, weight, memctx,
-                                       constants))
+                                       ssa_to_entry, probe_uniform, weight,
+                                       &constants))
                continue;
             if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
-                                              probe_uniform, max_uniforms,
-                                              block_in_loop, weight, memctx,
-                                              constants))
+                                              ssa_to_entry, probe_uniform,
+                                              max_uniforms, block_in_loop,
+                                              weight, &constants))
                continue;
             agx_foreach_ssa_src(I, s) {
                if (!BITSET_TEST(is_immediate, I->src[s].value))
                   continue;
-               uint64_t val = values[I->src[s].value];
+               const uint32_t v = I->src[s].value;
+               uint64_t val = values[v];
                enum agx_size sz = I->src[s].size;
                bool clear_mod = false;
                if (constant_use_accepts_uniform(ctx, I, s, probe_uniform, sz,
                                                 block_in_loop)) {
-                  record_use(memctx, constants, val, sz, weight);
+                  record_ssa_use(&constants, ssa_to_entry, values, v, sz,
+                                 weight);
                } else if (agx3_effective_float_const(ctx, I, s, val,
                                                      block_in_loop, &val, &sz,
                                                      &clear_mod) &&
                           constant_use_accepts_uniform_effective(
                              ctx, I, s, probe_uniform, sz, clear_mod,
                              block_in_loop)) {
-                  record_use(memctx, constants, val, sz, weight);
+                  record_use_val(&constants, val, sz, weight);
                }
             }
          }
@@ -1053,33 +1617,48 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
    }
 
    /* Early exit if there were no constants */
-   unsigned nr_nodes = _mesa_hash_table_u64_num_entries(constants);
-   if (nr_nodes == 0)
-      return;
+   const unsigned flat_count = constants.count;
+   if (flat_count == 0)
+      goto out;
 
-   /* Collect nodes that are promotable */
-   struct constant_info **flat =
-      rzalloc_array(memctx, struct constant_info *, nr_nodes);
+   /* Collect nodes that are promotable (flat pool is already dense). */
+   if (flat_count > ARRAY_SIZE(stack_flat))
+      flat = malloc(flat_count * sizeof(*flat));
 
-   unsigned flat_count = 0;
-   hash_table_u64_foreach(constants, entry) {
-      flat[flat_count++] = entry.data;
-   }
+   for (unsigned i = 0; i < flat_count; ++i)
+      flat[i] = &constants.entries[i];
 
    /* Select constants. Even when we can promote everything, sorting keeps hot
     * constants in lower uniforms, required by some instructions.
     */
    qsort(flat, flat_count, sizeof(*flat), priority_compare);
 
-   /* Promote as many constants as we can */
-   bool has_rodata = late_m5_float && ctx->out->rodata.size_16;
+   /* Promote as many constants as we can. Track 16-bit alignment padding holes
+    * left inside rodata when aligning wider constants so subsequent 16-bit
+    * constants pack into them instead of wasting uniform slots and rodata. */
+   const bool had_initial_rodata = late_m5_float && ctx->out->rodata.size_16;
+   bool has_rodata = had_initial_rodata;
+   unsigned placed_width_mask = 0;
+   bool placed_upper_bits = false;
+   uint16_t half_holes[32];
+   unsigned hole_head = 0, hole_tail = 0;
    for (unsigned i = 0; i < flat_count; ++i) {
       struct constant_info *info = flat[i];
       assert(info->weighted_uses > 0);
 
+      const bool info_upper_bits =
+         (info->align_16 == 1 && (info->value >> 16) != 0) ||
+         (info->align_16 == 2 && (info->value >> 32) != 0);
+
       /* In the late M5 round, reuse constants already uploaded in rodata from
-       * the ordinary round before allocating new uniform slots. */
-      if (late_m5_float && ctx->out->rodata.size_16) {
+       * the ordinary round before allocating new uniform slots. When rodata
+       * started empty and every entry placed so far shares info->align_16
+       * (with no upper-bit truncation), unique 64-bit table keys cannot match
+       * any aligned slot, so skip the O(N) scan. */
+      const bool skip_reuse_scan =
+         !had_initial_rodata && !placed_upper_bits && !info_upper_bits &&
+         placed_width_mask == (1u << info->align_16);
+      if (late_m5_float && ctx->out->rodata.size_16 && !skip_reuse_scan) {
          const unsigned base = ctx->out->rodata.base_uniform;
          const unsigned size_16 = ctx->out->rodata.size_16;
          bool reused = false;
@@ -1098,12 +1677,25 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             continue;
       }
 
+      if (has_rodata && info->align_16 == 1 && hole_head < hole_tail) {
+         unsigned uniform = half_holes[hole_head++];
+         info->uniform = uniform;
+         info->promoted = true;
+         unsigned uniform_offs = uniform - ctx->out->rodata.base_uniform;
+         assert(uniform_offs < ARRAY_SIZE(ctx->rodata));
+         memcpy(&ctx->rodata[uniform_offs], &info->value, 2);
+         placed_width_mask |= 1u << info->align_16;
+         placed_upper_bits |= info_upper_bits;
+         continue;
+      }
+
       /* Try to assign a uniform */
       /* Native Ioto publishes 32-bit uniform words. Align the beginning of
        * the constant range even when its first constant is only 16 bits. */
       unsigned range_align = ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
                              !has_rodata ? MAX2(info->align_16, 2) : info->align_16;
-      unsigned uniform = ALIGN_POT(ctx->out->push_count, range_align);
+      unsigned prev_count = ctx->out->push_count;
+      unsigned uniform = ALIGN_POT(prev_count, range_align);
       unsigned new_count = uniform + info->align_16;
       if (new_count > max_uniforms)
          continue;
@@ -1115,6 +1707,10 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
       if (!has_rodata) {
          ctx->out->rodata.base_uniform = uniform;
          has_rodata = true;
+      } else {
+         for (unsigned h = prev_count;
+              h < uniform && hole_tail < ARRAY_SIZE(half_holes); ++h)
+            half_holes[hole_tail++] = (uint16_t)h;
       }
 
       info->uniform = uniform;
@@ -1127,6 +1723,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
       memcpy(&ctx->rodata[uniform_offs], &info->value, size_B);
 
       ctx->out->rodata.size_16 = new_count - ctx->out->rodata.base_uniform;
+      placed_width_mask |= 1u << info->align_16;
+      placed_upper_bits |= info_upper_bits;
    }
 
    /* Keep the trailing half inside the owned constant blob and uniform
@@ -1184,11 +1782,12 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             unsigned multiplier;
             if (m5_constant_fma_pair(ctx, I, is_immediate, pair_probe,
                                      block_in_loop, &multiplier)) {
-               struct constant_info *m = _mesa_hash_table_u64_search(
-                  constants, values[I->src[multiplier].value]);
-               struct constant_info *c = _mesa_hash_table_u64_search(
-                  constants, values[I->src[2].value]);
-               if (m && c && m->promoted && c->promoted) {
+               struct constant_info *m = lookup_ssa_const(
+                  &constants, ssa_to_entry, values, I->src[multiplier].value);
+               struct constant_info *c = lookup_ssa_const(
+                  &constants, ssa_to_entry, values, I->src[2].value);
+               if (const_info_valid_for_size(m, I->src[multiplier].size) &&
+                   const_info_valid_for_size(c, I->src[2].size)) {
                   agx_instr candidate = *I;
                   agx_index sources[3];
                   memcpy(sources, I->src, sizeof(sources));
@@ -1208,20 +1807,27 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                   }
                }
             }
+            if (agx3b_isel_apply_uniforms(ctx, I, is_immediate, values,
+                                          ssa_to_entry, &constants))
+               continue;
             if (block_in_loop && !ctx->key->dev.emit_agx3d &&
                 m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
-                                          constants))
+                                          ssa_to_entry, &constants))
                continue;
             if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
-                                                 max_uniforms, block_in_loop,
-                                                 constants))
+                                                 ssa_to_entry, max_uniforms,
+                                                 block_in_loop, &constants))
+               continue;
+            if (agx3b_fcmpsel_late_apply_uniforms(ctx, I, is_immediate, values,
+                                                  ssa_to_entry, block_in_loop,
+                                                  &constants))
                continue;
             agx_foreach_ssa_src(I, s) {
                if (!BITSET_TEST(is_immediate, I->src[s].value))
                   continue;
-               struct constant_info *info =
-                  _mesa_hash_table_u64_search(constants, values[I->src[s].value]);
-               if (info && info->promoted &&
+               struct constant_info *info = lookup_ssa_const(
+                  &constants, ssa_to_entry, values, I->src[s].value);
+               if (const_info_valid_for_size(info, I->src[s].size) &&
                    late_agx3_float_use(ctx, I, s, info->uniform, I->src[s].size,
                                        block_in_loop))
                   agx_replace_src(I, s,
@@ -1232,11 +1838,12 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
          unsigned multiplier;
          if (agx3_constant_mad_pair(ctx, I, is_immediate, probe_uniform,
                                     &multiplier)) {
-            struct constant_info *m = _mesa_hash_table_u64_search(
-               constants, values[I->src[multiplier].value]);
-            struct constant_info *c = _mesa_hash_table_u64_search(
-               constants, values[I->src[2].value]);
-            if (m && c && m->promoted && c->promoted) {
+            struct constant_info *m = lookup_ssa_const(
+               &constants, ssa_to_entry, values, I->src[multiplier].value);
+            struct constant_info *c = lookup_ssa_const(
+               &constants, ssa_to_entry, values, I->src[2].value);
+            if (const_info_valid_for_size(m, I->src[multiplier].size) &&
+                const_info_valid_for_size(c, I->src[2].size)) {
                agx_instr candidate = *I;
                agx_index sources[3];
                memcpy(sources, I->src, sizeof(sources));
@@ -1260,38 +1867,17 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                }
             }
          }
-         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-             !ctx->is_preamble &&
-             ((I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2) ||
-              (I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4))) {
-            unsigned avail = 0;
-            unsigned uniforms[4] = {0};
-            agx_foreach_ssa_src(I, s) {
-               if (!BITSET_TEST(is_immediate, I->src[s].value))
-                  continue;
-               struct constant_info *info = _mesa_hash_table_u64_search(
-                  constants, values[I->src[s].value]);
-               if (info && info->promoted) {
-                  avail |= 1u << s;
-                  uniforms[s] = info->uniform;
-               }
-            }
-            unsigned best = agx3b_isel_best_mask(ctx, I, avail, uniforms);
-            if (best) {
-               u_foreach_bit(s, best) {
-                  agx_replace_src(I, s,
-                                  agx_uniform(uniforms[s], I->src[s].size));
-               }
-               continue;
-            }
-         }
+         if (agx3b_isel_apply_uniforms(ctx, I, is_immediate, values,
+                                       ssa_to_entry, &constants))
+            continue;
          if (m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
                                   block_in_loop, &multiplier)) {
-            struct constant_info *m = _mesa_hash_table_u64_search(
-               constants, values[I->src[multiplier].value]);
-            struct constant_info *c = _mesa_hash_table_u64_search(
-               constants, values[I->src[2].value]);
-            if (m && c && m->promoted && c->promoted) {
+            struct constant_info *m = lookup_ssa_const(
+               &constants, ssa_to_entry, values, I->src[multiplier].value);
+            struct constant_info *c = lookup_ssa_const(
+               &constants, ssa_to_entry, values, I->src[2].value);
+            if (const_info_valid_for_size(m, I->src[multiplier].size) &&
+                const_info_valid_for_size(c, I->src[2].size)) {
                agx_instr candidate = *I;
                agx_index sources[3];
                memcpy(sources, I->src, sizeof(sources));
@@ -1319,9 +1905,9 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             agx_foreach_ssa_src(I, s) {
                if (!BITSET_TEST(is_immediate, I->src[s].value))
                   continue;
-               struct constant_info *info = _mesa_hash_table_u64_search(
-                  constants, values[I->src[s].value]);
-               if (info && info->promoted) {
+               struct constant_info *info = lookup_ssa_const(
+                  &constants, ssa_to_entry, values, I->src[s].value);
+               if (const_info_valid_for_size(info, I->src[s].size)) {
                   avail |= 1u << s;
                   uniforms[s] = info->uniform;
                }
@@ -1345,21 +1931,22 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
          }
          if (m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
-                                       constants))
+                                       ssa_to_entry, &constants))
             continue;
          if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
-                                              max_uniforms, block_in_loop,
-                                              constants))
+                                              ssa_to_entry, max_uniforms,
+                                              block_in_loop, &constants))
             continue;
          agx_foreach_ssa_src(I, s) {
             if (!BITSET_TEST(is_immediate, I->src[s].value))
                continue;
 
-            uint64_t raw_val = values[I->src[s].value];
+            const uint32_t v = I->src[s].value;
+            uint64_t raw_val = values[v];
             struct constant_info *info =
-               _mesa_hash_table_u64_search(constants, raw_val);
+               lookup_ssa_const(&constants, ssa_to_entry, values, v);
 
-            if (info && info->promoted &&
+            if (const_info_valid_for_size(info, I->src[s].size) &&
                 constant_use_accepts_uniform(ctx, I, s,
                                              info->uniform, I->src[s].size,
                                              block_in_loop)) {
@@ -1373,8 +1960,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             if (agx3_effective_float_const(ctx, I, s, raw_val, block_in_loop,
                                            &eff_val, &eff_sz, &clear_mod)) {
                struct constant_info *einfo =
-                  _mesa_hash_table_u64_search(constants, eff_val);
-               if (einfo && einfo->promoted &&
+                  const_table_find(&constants, eff_val);
+               if (const_info_valid_for_size(einfo, eff_sz) &&
                    constant_use_accepts_uniform_effective(
                       ctx, I, s, einfo->uniform, eff_sz, clear_mod,
                       block_in_loop)) {
@@ -1388,6 +1975,19 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
          }
       }
    }
+
+out:
+   if (flat != stack_flat)
+      free(flat);
+   if (loop_depth && loop_depth != stack_loop_depth)
+      free(loop_depth);
+   if (is_immediate != stack_is_immediate)
+      free(is_immediate);
+   if (ssa_to_entry != stack_ssa_to_entry)
+      free(ssa_to_entry);
+   if (values != stack_values)
+      free(values);
+   const_table_finish(&constants);
 }
 
 void
@@ -1396,12 +1996,10 @@ agx_opt_promote_constants(agx_context *ctx)
    /* We do not promote constants in preambles since it's pointless and wastes
     * uniform slots.
     */
-   if (ctx->is_preamble)
+   if (ctx->is_preamble || !shader_has_mov_imm(ctx))
       return;
 
-   void *memctx = ralloc_context(NULL);
-   pass(ctx, memctx, false);
-   ralloc_free(memctx);
+   pass(ctx, false);
 }
 
 /*
@@ -1421,10 +2019,9 @@ agx_opt_promote_m5_float_constants(agx_context *ctx)
         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        ctx->key->g17p_rodata_hint ||
        (rodata->size_16 &&
-        ctx->out->push_count != rodata->base_uniform + rodata->size_16))
+        ctx->out->push_count != rodata->base_uniform + rodata->size_16) ||
+       !shader_has_mov_imm(ctx))
       return;
 
-   void *memctx = ralloc_context(NULL);
-   pass(ctx, memctx, true);
-   ralloc_free(memctx);
+   pass(ctx, true);
 }

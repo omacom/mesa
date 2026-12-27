@@ -1030,7 +1030,13 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
    /* Don't attempt to unroll a second inner loop in this pass, wait until the
     * next pass as we have altered the cf.
     */
-   if (!progress && loop->control != nir_loop_control_dont_unroll) {
+   const bool unroll_outer = !progress && has_nested_loop &&
+                             shader->options->max_unroll_iterations_nested &&
+                             loop->info->max_trip_count >= 2 &&
+                             loop->info->max_trip_count <= shader->options->max_unroll_iterations_nested &&
+                             loop->info->exact_trip_count_known && loop->info->limiting_terminator &&
+                             list_is_singular(&loop->info->loop_terminator_list);
+   if (!progress && (unroll_outer || loop->control != nir_loop_control_dont_unroll)) {
 
       /* Remove the conditional break statements associated with all terminators
        * that are associated with a fixed iteration count, except for the one
@@ -1119,10 +1125,10 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
          (loop->info->exact_trip_count_known && loop->info->max_trip_count <= 1);
 
       if (!loop->info->limiting_terminator ||
-          (!breaks_after_first_iteration && has_nested_loop))
+          (!breaks_after_first_iteration && has_nested_loop && !unroll_outer))
          goto exit;
 
-      if (!check_unrolling_restrictions(impl->function->shader, loop))
+      if (!unroll_outer && !check_unrolling_restrictions(impl->function->shader, loop))
          goto exit;
 
       if (loop->info->exact_trip_count_known) {

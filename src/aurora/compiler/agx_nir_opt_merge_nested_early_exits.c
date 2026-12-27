@@ -78,6 +78,20 @@ instr_allowed_in_prelude(const nir_instr *instr)
       case nir_intrinsic_load_preamble:
       case nir_intrinsic_load_push_constant:
       case nir_intrinsic_load_sysval_agx:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_global_invocation_id:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_front_face:
+      case nir_intrinsic_load_vertex_id:
+      case nir_intrinsic_load_instance_id:
+      case nir_intrinsic_load_primitive_id:
+      case nir_intrinsic_load_sample_id:
+      case nir_intrinsic_load_layer_id:
+      case nir_intrinsic_load_view_index:
          return true;
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_global_constant:
@@ -104,20 +118,46 @@ instr_allowed_in_exit_arm(const nir_instr *instr)
    if (instr_allowed_in_prelude(instr))
       return true;
 
+   if (instr->type == nir_instr_type_jump) {
+      const nir_jump_type jt = nir_instr_as_jump(instr)->type;
+      return jt == nir_jump_break || jt == nir_jump_continue ||
+             jt == nir_jump_return;
+   }
+
    if (instr->type != nir_instr_type_intrinsic)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    switch (intr->intrinsic) {
-   case nir_intrinsic_store_agx:
-   case nir_intrinsic_store_global:
-   case nir_intrinsic_store_ssbo:
-   case nir_intrinsic_store_shared: {
+   case nir_intrinsic_store_deref: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (!deref ||
+          !nir_deref_mode_is_one_of(deref, nir_var_shader_out |
+                                            nir_var_mem_ssbo |
+                                            nir_var_mem_global |
+                                            nir_var_mem_shared))
+         return false;
       if (nir_intrinsic_has_access(intr) &&
           (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
          return false;
       return true;
    }
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store: {
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+         return false;
+      return true;
+   }
+   case nir_intrinsic_demote:
+   case nir_intrinsic_terminate:
+      return true;
    default:
       return false;
    }
@@ -209,6 +249,13 @@ instrs_equivalent(const nir_instr *ia, const nir_instr *ib,
             return false;
       }
       return true;
+   }
+
+   case nir_instr_type_jump: {
+      const nir_jump_instr *ja = nir_instr_as_jump(ia);
+      const nir_jump_instr *jb = nir_instr_as_jump(ib);
+      return ja->type == jb->type && ja->target == jb->target &&
+             ja->else_target == jb->else_target;
    }
 
    default:
@@ -382,6 +429,30 @@ try_merge_outer_if(nir_if *outer_if, bool arm_a_is_then)
 
    nir_block *outer_merge_blk =
       nir_cf_node_as_block(nir_cf_node_next(&outer_if->cf_node));
+
+   const bool arm_a_jumps = nir_block_ends_in_jump(arm_a_blk);
+   if (arm_a_jumps) {
+      /* Identical jump-ending exit arms (break/continue/return) must target
+       * the exact same successor block, agree on every successor phi, and
+       * leave post_blk / outer_merge_blk free of phis. */
+      if (!nir_block_ends_in_jump(arm_b_blk) ||
+          arm_a_blk->successors[0] != arm_b_blk->successors[0])
+         return false;
+      nir_block *jump_succ = arm_a_blk->successors[0];
+      if (jump_succ) {
+         nir_foreach_phi(succ_phi, jump_succ) {
+            nir_phi_src *sa = nir_phi_get_src_from_block(succ_phi, arm_a_blk);
+            nir_phi_src *sb = nir_phi_get_src_from_block(succ_phi, arm_b_blk);
+            if (!sa || !sb || sa->src.ssa != sb->src.ssa)
+               return false;
+         }
+      }
+      if (!exec_list_is_empty(&post_blk->instr_list))
+         return false;
+      nir_instr *first_merge = nir_block_first_instr(outer_merge_blk);
+      if (first_merge && first_merge->type == nir_instr_type_phi)
+         return false;
+   }
 
    /* Every phi in post_blk may only feed phis in outer_merge_blk. */
    nir_foreach_phi(inner_phi, post_blk) {
@@ -1142,6 +1213,33 @@ collect_hoist_order(nir_instr *instr, nir_loop *loop,
 }
 
 static bool
+cond_can_have_multi_cmp_guard(nir_def *cond)
+{
+   if (cond->bit_size != 1 || cond->num_components != 1)
+      return false;
+   nir_instr *instr = nir_def_instr(cond);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_bcsel:
+   case nir_op_ior:
+   case nir_op_iand:
+   case nir_op_inot:
+      return true;
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_ieq:
+   case nir_op_ine:
+      return alu->src[0].src.ssa->bit_size == 1;
+   default:
+      return false;
+   }
+}
+
+static bool
 hoist_guard_bit_in_loop(nir_loop *loop)
 {
    if (!nir_loop_has_back_edge(loop))
@@ -1163,6 +1261,10 @@ hoist_guard_bit_in_loop(nir_loop *loop)
           nir_block_ends_in_break(nir_if_last_else_block(nif)))
          continue;
 
+      if (!cond_can_have_multi_cmp_guard(nif->condition.ssa) ||
+          nir_block_dominates(nir_def_instr(nif->condition.ssa)->block, pre))
+         continue;
+
       /* Walk down the 1-bit bcsel/ior/iand chain from nif->condition to find
        * the maximal loop-invariant 1-bit root sub-expression. */
       struct util_dynarray worklist;
@@ -1171,6 +1273,7 @@ hoist_guard_bit_in_loop(nir_loop *loop)
 
       void *mem_ctx = ralloc_context(NULL);
       struct hash_table *seen_roots = _mesa_pointer_hash_table_create(mem_ctx);
+      struct hash_table *visited = _mesa_pointer_hash_table_create(mem_ctx);
       unsigned hoisted_roots = 0;
 
       while (util_dynarray_num_elements(&worklist, nir_def *) > 0 &&
@@ -1184,7 +1287,7 @@ hoist_guard_bit_in_loop(nir_loop *loop)
          if (nir_block_dominates(instr->block, pre))
             continue;
 
-         struct hash_table *visited = _mesa_pointer_hash_table_create(mem_ctx);
+         _mesa_hash_table_clear(visited, NULL);
          unsigned cmp_count = 0;
          if (cur->bit_size == 1 && cur->num_components == 1 &&
              guard_instr_hoistable(instr, loop, visited, &cmp_count) &&
@@ -1296,12 +1399,43 @@ hoist_guard_bits_in_list(struct exec_list *cf_list)
    return progress;
 }
 
+static bool
+cf_list_has_loop_with_non_break_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_with_non_break_if(&nif->then_list) ||
+             cf_list_has_loop_with_non_break_if(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         foreach_list_typed(nir_cf_node, child, node, &loop->body) {
+            if (child->type == nir_cf_node_if) {
+               nir_if *nif = nir_cf_node_as_if(child);
+               if (!nir_block_ends_in_break(nir_if_last_then_block(nif)) &&
+                   !nir_block_ends_in_break(nir_if_last_else_block(nif)) &&
+                   cond_can_have_multi_cmp_guard(nif->condition.ssa))
+                  return true;
+            }
+         }
+         if (cf_list_has_loop_with_non_break_if(&loop->body))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_hoist_loop_invariant_guard_bits(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop_with_non_break_if(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_metadata_require(impl, nir_metadata_dominance);
       if (hoist_guard_bits_in_list(&impl->body)) {
          nir_progress(true, impl, nir_metadata_control_flow);

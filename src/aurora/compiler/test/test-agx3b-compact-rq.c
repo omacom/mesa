@@ -17,8 +17,8 @@
 #include "agx_nir_gen1_ray_query.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "agx_test_check.h"
 
-#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -29,6 +29,7 @@ enum rq_test_kind {
    RQ_CANDIDATE_LOAD_ONLY,
    RQ_SINGLE_STEP_PROCEED,
    RQ_MIXED_TWO_QUERIES,
+   RQ_REINITIALIZED,
 };
 
 static nir_shader *
@@ -48,8 +49,9 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *as = nir_imm_int64(&b, 0x100000000ull);
-   nir_def *flags = dynamic_flags ? nir_iand_imm(&b, gid, 0x1ffu)
-                                  : nir_imm_int(&b, const_flags);
+   nir_def *flags = nir_imm_int(&b, const_flags);
+   if (dynamic_flags)
+      flags = nir_ior(&b, nir_iand_imm(&b, gid, 0xffu), flags);
    nir_def *mask = nir_imm_int(&b, 0xff);
    nir_def *origin = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
    nir_def *dir = nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f);
@@ -58,7 +60,15 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 
    nir_rq_initialize(&b, &qd->def, as, flags, mask, origin, tmin, dir, tmax);
 
-   if (kind == RQ_SINGLE_STEP_PROCEED) {
+   if (kind == RQ_REINITIALIZED) {
+      /* One possible initializer allows procedural hits. */
+      nir_push_if(&b, nir_ieq_imm(&b, gid, 0));
+      nir_rq_initialize(&b, &qd->def, as, nir_imm_int(&b, 1), mask,
+                        origin, tmin, dir, tmax);
+      nir_pop_if(&b, NULL);
+   }
+
+   if (kind == RQ_SINGLE_STEP_PROCEED || kind == RQ_REINITIALIZED) {
       (void)nir_rq_proceed(&b, 1, &qd->def);
    } else {
       nir_push_loop(&b);
@@ -137,14 +147,15 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 }
 
 static void
-check_compact_lowering(uint32_t flags, uint32_t expected_control,
+check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
+                       uint32_t expected_control,
                        bool load_instance_and_uv, bool load_positions)
 {
-   nir_shader *nir = build_rq_shader(RQ_EMPTY_LOOP, flags, false,
+   nir_shader *nir = build_rq_shader(kind, flags, false,
                                      load_instance_and_uv, load_positions);
-   assert(agx3b_nir_ray_query_can_use_compact_scs(nir, load_positions));
+   CHECK(agx3b_nir_ray_query_can_use_compact_scs(nir, load_positions));
    if (load_positions)
-      assert(!agx3b_nir_ray_query_can_use_compact_scs(nir, false));
+      CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, false));
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 124,
@@ -158,7 +169,7 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
       .as_table_uniform = 164,
       .position_fetch = load_positions,
    };
-   assert(agx_nir_lower_gen1_ray_query(nir, &layout));
+   CHECK(agx_nir_lower_gen1_ray_query(nir, &layout));
    nir_validate_shader(nir, "compact_lowered");
 
    unsigned intersects = 0;
@@ -168,6 +179,8 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
    bool saw_inst_2432 = false;
    bool saw_control = false;
    bool saw_candidate_offset = false;
+   const bool expect_level1_dist =
+      (flags & 0x4u) && !(flags & 0x2u) && ((flags & 0xc0u) != 0xc0u);
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -176,7 +189,7 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
-               assert(nir_intrinsic_base(intr) == 126);
+               CHECK(nir_intrinsic_base(intr) == 126);
                intersects++;
             } else if (intr->intrinsic == nir_intrinsic_continue_ray_gen1_agx) {
                if (nir_intrinsic_base(intr) == 1)
@@ -211,13 +224,66 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
       }
    }
 
-   assert(intersects == 1);
-   assert(refill_continues == 0);
-   assert(saw_mask_1792);
-   assert(saw_control);
-   assert(!saw_candidate_offset);
-   assert(sweep_touches == 12);
-   assert(saw_inst_2432 == (load_instance_and_uv || load_positions));
+   CHECK(intersects == 1);
+   CHECK(refill_continues == 0);
+   CHECK(saw_mask_1792);
+   CHECK(saw_control);
+   CHECK(!saw_candidate_offset);
+   CHECK(sweep_touches == 12);
+   CHECK(saw_inst_2432 == (load_instance_and_uv || load_positions));
+
+   /* After SSA + constant folding, only flag16 queries (TerminateOnFirstHit
+    * without NoOpaque or dual opacity cull) select the level-1 (+0x20000)
+    * distance payload on hit. */
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+
+   bool saw_level1_dist = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_uniform_agx &&
+                nir_intrinsic_base(intr) == 24) {
+               nir_instr *idx_instr = nir_def_instr(intr->src[1].ssa);
+               if (idx_instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(idx_instr)->op == nir_op_iadd) {
+                  nir_alu_instr *add = nir_instr_as_alu(idx_instr);
+                  if ((nir_src_is_const(add->src[0].src) &&
+                       nir_src_as_uint(add->src[0].src) == 0x20000u) ||
+                      (nir_src_is_const(add->src[1].src) &&
+                       nir_src_as_uint(add->src[1].src) == 0x20000u))
+                     saw_level1_dist = true;
+               } else if (idx_instr->type == nir_instr_type_alu &&
+                          nir_instr_as_alu(idx_instr)->op == nir_op_bcsel) {
+                  nir_alu_instr *sel = nir_instr_as_alu(idx_instr);
+                  for (unsigned s = 1; s <= 2; s++) {
+                     nir_instr *arm = nir_def_instr(sel->src[s].src.ssa);
+                     if (arm->type == nir_instr_type_alu &&
+                         nir_instr_as_alu(arm)->op == nir_op_iadd) {
+                        nir_alu_instr *add = nir_instr_as_alu(arm);
+                        if ((nir_src_is_const(add->src[0].src) &&
+                             nir_src_as_uint(add->src[0].src) == 0x20000u) ||
+                            (nir_src_is_const(add->src[1].src) &&
+                             nir_src_as_uint(add->src[1].src) == 0x20000u))
+                           saw_level1_dist = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+   CHECK(saw_level1_dist == expect_level1_dist);
    ralloc_free(nir);
 }
 
@@ -225,8 +291,12 @@ static void
 check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
                          bool dynamic_flags)
 {
-   nir_shader *nir = build_rq_shader(kind, flags, dynamic_flags, true, false);
-   assert(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
+   /* Without barycentric reads, the load at 1928 can only be a box entry. */
+   const bool check_box_t = kind == RQ_REINITIALIZED ||
+                            (kind == RQ_SINGLE_STEP_PROCEED && dynamic_flags);
+   nir_shader *nir = build_rq_shader(kind, flags, dynamic_flags, !check_box_t,
+                                     false);
+   CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118,
@@ -239,23 +309,31 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
       .context_uniform = 160,
       .as_table_uniform = 164,
    };
-   assert(agx_nir_lower_gen1_ray_query(nir, &layout));
+   CHECK(agx_nir_lower_gen1_ray_query(nir, &layout));
    nir_validate_shader(nir, "candidate_lowered");
 
    unsigned intersects = 0;
+   bool saw_box_t = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_intersect_ray_gen1_agx) {
-               assert(nir_intrinsic_base(nir_instr_as_intrinsic(instr)) == 123);
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
+                nir_intrinsic_base(intr) == 1928)
+               saw_box_t = true;
+            if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
+               CHECK(nir_intrinsic_base(intr) == 123);
                intersects++;
             }
          }
       }
    }
-   assert(intersects >= 1);
+   CHECK(intersects >= 1);
+   if (check_box_t)
+      CHECK(saw_box_t == (kind == RQ_REINITIALIZED || !(flags & 0x200u)));
    ralloc_free(nir);
 }
 
@@ -265,47 +343,63 @@ check_compact_runtime_bodies(void)
    uint8_t compact[0x4000], cand[0x4000];
    size_t compact_len = 0, cand_len = 0;
 
-   assert(agx3b_rt_gen1_compact_triangle_body_generate(compact, sizeof(compact), &compact_len));
-   assert(agx3_rt_gen1_triangle_body_generate(cand, sizeof(cand), &cand_len));
-   assert(compact_len > 64 && compact_len < cand_len);
+   CHECK(agx3b_rt_gen1_compact_triangle_body_generate(compact, sizeof(compact), &compact_len));
+   CHECK(agx3_rt_gen1_triangle_body_generate(cand, sizeof(cand), &cand_len));
+   CHECK(compact_len > 64 && compact_len < cand_len);
 
-   assert(agx3b_rt_gen1_compact_aabb_body_generate(compact, sizeof(compact), &compact_len));
-   assert(agx3_rt_gen1_aabb_body_generate(cand, sizeof(cand), &cand_len));
-   assert(compact_len > 64 && compact_len < cand_len);
+   CHECK(agx3b_rt_gen1_compact_aabb_body_generate(compact, sizeof(compact), &compact_len));
+   CHECK(agx3_rt_gen1_aabb_body_generate(cand, sizeof(cand), &cand_len));
+   CHECK(compact_len > 64 && compact_len < cand_len);
 
-   assert(agx3b_rt_gen1_compact_instance_push_body_generate(compact, sizeof(compact), &compact_len));
-   assert(agx3_rt_gen1_instance_push_body_generate(cand, sizeof(cand), &cand_len));
-   assert(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
+   CHECK(agx3b_rt_gen1_compact_instance_push_body_generate(compact, sizeof(compact), &compact_len));
+   CHECK(agx3_rt_gen1_instance_push_body_generate(cand, sizeof(cand), &cand_len));
+   CHECK(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
 
    unsigned clique_count = 0;
    for (unsigned i = 0, slot, source_slot;
         agx3b_rt_gen1_compact_clique_slot(i, &slot, &source_slot); ++i) {
-      assert(agx3b_rt_gen1_compact_clique_body_generate(slot, compact, sizeof(compact), &compact_len));
-      assert(agx3_rt_gen1_clique_body_generate(source_slot, cand, sizeof(cand), &cand_len));
-      assert(compact_len > 64);
+      CHECK(agx3b_rt_gen1_compact_clique_body_generate(slot, compact, sizeof(compact), &compact_len));
+      CHECK(agx3_rt_gen1_clique_body_generate(source_slot, cand, sizeof(cand), &cand_len));
+      CHECK(compact_len > 64);
       if (slot == 140u)
-         assert(compact_len < cand_len);
+         CHECK(compact_len < cand_len);
       else if (slot == 147u)
-         assert(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
+         CHECK(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
       else
-         assert(compact_len == cand_len && memcmp(compact, cand, compact_len) == 0);
+         CHECK(compact_len == cand_len && memcmp(compact, cand, compact_len) == 0);
       clique_count++;
    }
-   assert(clique_count == 6);
+   CHECK(clique_count == 6);
 }
 
 int
 main(void)
 {
    /* Opaque-only & safe-flag empty-loop ray queries use compact 88 B/thread SCS. */
-   check_compact_lowering(0x1u, 0x4922u, false, false);
-   check_compact_lowering(0x1u | 0x4u | 0x8u | 0x200u, 0x4922u, true, true);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x1u, 0x4922u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x1u | 0x4u | 0x8u | 0x200u,
+                          0x4922u, true, true);
    /* No ForceOpaque with empty proceed loop commits opaque hits via 0x0122
     * and cleanly ignores non-opaque triangles and AABBs. */
-   check_compact_lowering(0x0u, 0x0122u, false, false);
-   check_compact_lowering(0x4u | 0x200u, 0x0122u, true, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x0u, 0x0122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x4u | 0x200u, 0x0122u, true, false);
 
-   /* Candidate-inspecting, confirm/generate, single-step, and mixed shaders
+   /* A single Proceed can finish immediately whenever hardware can never
+    * suspend for a candidate: SkipAABB plus Opaque / CullNoOpaque / SkipTriangles
+    * (with NoOpaque clear and not both opacity culls set). */
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x201u, 0x4922u, true, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x205u, 0x4922u, false, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x211u, 0x4922u, false, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x280u, 0x00040122u, false, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x300u, 0x40000122u, false, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x203u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x2c1u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x0u, true);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, true);
+   check_candidate_fallback(RQ_REINITIALIZED, 0x201u, false);
+
+   /* Candidate-inspecting, confirm/generate, and mixed shaders
     * stay on the 304 B/thread candidate-queue ABI. */
    check_candidate_fallback(RQ_ALPHA_TEST_CONFIRM, 0x0u, false);
    check_candidate_fallback(RQ_PROCEDURAL_GENERATE, 0x0u, false);
@@ -313,11 +407,16 @@ main(void)
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x1u, false);
    check_candidate_fallback(RQ_MIXED_TWO_QUERIES, 0x1u, false);
 
-   /* Dynamic or software-filtered ray flags stay on the 304 B/thread ABI. */
-   check_candidate_fallback(RQ_EMPTY_LOOP, 0x0u, true);
-   const uint32_t software_flags[] = {0x2u, 0x10u, 0x20u, 0x40u, 0x80u, 0x100u};
-   for (unsigned i = 0; i < sizeof(software_flags) / sizeof(software_flags[0]); ++i)
-      check_candidate_fallback(RQ_EMPTY_LOOP, software_flags[i], false);
+   /* Empty-loop queries never observe Proceed or candidates, so hardware
+    * flags (facing cull, opacity cull, SkipTriangles, NoOpaque, dynamic flags)
+    * all qualify for compact Profile 1. */
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x10u, 0x0122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x20u, 0x0122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x40u, 0x00020122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x80u, 0x00040122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x100u, 0x40000122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x2u, 0x9122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0xc0u, 0x40009122u, false, false);
 
    check_compact_runtime_bodies();
    puts("agx3b_compact_rq: PASS");

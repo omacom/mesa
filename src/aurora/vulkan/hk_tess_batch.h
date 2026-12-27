@@ -43,13 +43,19 @@ struct hk_tess_batch {
    /* Draws recorded into the side streams since the last flush. */
    unsigned draws;
 
-   /* Where the weak barrier hk_tess_batch_stage() last dropped from each
+   /* Where the trailing barrier hk_tess_batch_stage() last dropped from each
     * stage ended, so it can come back if no launch takes its place. */
    void *dropped[HK_TESS_STAGES];
+   bool dropped_mem[HK_TESS_STAGES];
+   bool last_overlap[HK_TESS_STAGES];
 
    /* The pre-graphics stream is being fetched for a batched draw, which must
     * not flush the batch. */
    bool recording;
+
+   /* Any batched VS/TCS shader writes storage images or uses ray traversal,
+    * requiring strong inter-stage CDM cache flushes. */
+   bool writes_images;
 };
 
 /*
@@ -58,15 +64,17 @@ struct hk_tess_batch {
  * pipeline/clipper/primitives-generated counters may join the batch; indirect
  * and primitive-restart draws use GPU setup/unroll kernels.
  * Admitted: native AGX3 (G15/G16/G17P), which share the direct CDM launch and
- * weak-barrier upgrade path, and M5 HAL300 (AGX3C). G17P measured on M4 Pro /
- * T6040 (27 ms -> 1 ms on 1024 draws, barrier elision verified by
- * vulkan-tess-batch-order). Closed: AGX3D (untested).
+ * weak-barrier upgrade path, M5 HAL300 (AGX3C), and G18G HAL400 (AGX3D, which
+ * batches inline within HK_G18_BATCH_LAUNCHES and elides trailing inline
+ * flags=5 barriers between independent launches in the same stage). G17P
+ * measured on M4 Pro / T6040 (27 ms -> 1 ms on 1024 draws, barrier elision
+ * verified by vulkan-tess-batch-order).
  */
 static inline bool
 hk_tess_batchable(enum agx_chip chip, struct agx_draw draw, bool geometry,
                   bool counters)
 {
-   return agx_chip_agx3bc_path(chip) &&
+   return agx_chip_agx3_path(chip) &&
           !agx_is_indirect(draw.b) && !draw.restart && !geometry && !counters;
 }
 
@@ -116,6 +124,7 @@ struct hk_gs_batch {
    struct hk_cs *stages[HK_GS_STAGES];
    unsigned draws;
    void *dropped[HK_GS_STAGES];
+   bool dropped_mem[HK_GS_STAGES];
    bool last_overlap[HK_GS_STAGES];
    struct util_dynarray setup_jobs;
    bool recording;
@@ -124,14 +133,16 @@ struct hk_gs_batch {
 /*
  * Geometry-shader draws without transform feedback, pipeline/primitives
  * counters, or ray traversal may join the batch. Admitted: native AGX3
- * (G15/G16/G17P) and M5 HAL300 (AGX3C), matching hk_tess_batchable().
- * Closed: AGX3D (separate dispatch path, untested).
+ * (G15/G16/G17P), M5 HAL300 (AGX3C), and direct GS draws on G18G HAL400
+ * (AGX3D; indirect G18G launches emit helper+exec stream pairs directly onto
+ * pre_gfx and stay unbatched).
  */
 static inline bool
-hk_gs_batchable(enum agx_chip chip, bool xfb, bool counters,
+hk_gs_batchable(enum agx_chip chip, bool indirect, bool xfb, bool counters,
                 bool ray_traversal)
 {
-   return agx_chip_agx3bc_path(chip) &&
+   return (agx_chip_agx3bc_path(chip) ||
+           (agx_chip_is_agx3d(chip) && !indirect)) &&
           !xfb && !counters && !ray_traversal;
 }
 
@@ -140,3 +151,48 @@ void hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
                           struct hk_shader *vs, struct hk_shader *main,
                           struct agx_grid grid_vs, struct agx_grid grid_gs,
                           struct agx_workgroup wg);
+
+/*
+ * Batch the four pre-graphics software conservative-mesh stages
+ * (libagx_mesh_conservative_prep, SW mesh compute, libagx_mesh_conservative_finish,
+ * conservative-rasterizer expansion GS) across independent draws in a render
+ * pass so consecutive draws emit one batched prep -> 1 flush -> all SW mesh ->
+ * 1 flush -> one batched finish -> 1 flush -> all expansion GS -> 1 flush
+ * instead of two serial 1-thread setup launches and strong flushes per draw.
+ */
+enum hk_mesh_cons_stage {
+   HK_MESH_CONS_STAGE_PREP,
+   HK_MESH_CONS_STAGE_MESH,
+   HK_MESH_CONS_STAGE_FINISH,
+   HK_MESH_CONS_STAGE_GS,
+   HK_MESH_CONS_STAGES,
+};
+
+struct hk_mesh_cons_batch {
+   struct hk_cs *stages[HK_MESH_CONS_STAGES];
+   unsigned draws;
+   void *dropped[HK_MESH_CONS_STAGES];
+   bool last_overlap[HK_MESH_CONS_STAGES];
+   struct util_dynarray prep_jobs;
+   struct util_dynarray finish_jobs;
+   bool recording;
+};
+
+/*
+ * Software conservative-mesh draws without a task stage or ray traversal may
+ * join the batch. Admitted: native AGX3 (G15/G16/G17P) and M5 HAL300 (AGX3C),
+ * matching hk_gs_batchable(). Closed: AGX3D (separate dispatch path, untested).
+ */
+static inline bool
+hk_mesh_cons_batchable(enum agx_chip chip, bool has_task, bool ray_traversal)
+{
+   return agx_chip_agx3bc_path(chip) && !has_task && !ray_traversal;
+}
+
+void hk_launch_mesh_cons_batched(
+   struct hk_cmd_buffer *cmd,
+   const struct libagx_mesh_conservative_prep_job *prep_job,
+   const struct libagx_mesh_conservative_finish_job *finish_job,
+   struct hk_shader *mesh_sw, struct hk_shader *cons_main,
+   struct agx_grid grid_mesh, struct agx_workgroup wg_mesh,
+   struct agx_grid grid_gs);

@@ -342,6 +342,139 @@ test_check_in_bounds_wrap(void)
    CHECK(!eval_check_in_bounds_amul(0u, 4, 2));
 }
 
+static void
+test_local_read_input_attachment_intrinsics(void)
+{
+   /* Color input attachment lowered by vk_nir_lower_input_attachment_loads(). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ia-color");
+      const struct glsl_type *subpass_t =
+         glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_image, subpass_t, "ia0");
+      var->data.index = 1;
+      var->data.descriptor_set = 0;
+      var->data.binding = 2;
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *val = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &deref->def, nir_imm_ivec2(&b, 0, 0), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+         .dest_type = nir_type_float32, .base = 1, .range = 1);
+      nir_store_output(&b, val, nir_imm_int(&b, 0), .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "ia-color setup");
+
+      struct hk_local_read_info info = {0};
+      bool has_any = false;
+      CHECK(hk_nir_scan_input_attachments(b.shader, &info, &has_any));
+      CHECK(has_any);
+      CHECK(info.ia_mask == BITFIELD_BIT(1));
+      CHECK(info.binding_count == 1);
+      CHECK(info.bindings[0].ia_idx == 1);
+      CHECK(info.bindings[0].set == 0);
+      CHECK(info.bindings[0].binding == 2);
+
+      hk_nir_lower_input_attachments_to_outputs(b.shader);
+      nir_validate_shader(b.shader, "ia-color lowered");
+      CHECK(b.shader->info.fs.uses_fbfetch_output);
+      CHECK(b.shader->info.outputs_read == BITFIELD64_BIT(FRAG_RESULT_DATA1));
+
+      bool found_load = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            CHECK(intr->intrinsic !=
+                  nir_intrinsic_image_deref_input_attachment_load);
+            if (intr->intrinsic == nir_intrinsic_load_output) {
+               CHECK(nir_intrinsic_io_semantics(intr).location ==
+                     FRAG_RESULT_DATA1);
+               CHECK(nir_intrinsic_io_semantics(intr).fb_fetch_output);
+               found_load = true;
+            }
+         }
+      }
+      CHECK(found_load);
+      ralloc_free(b.shader);
+   }
+
+   /* Arrayed color input attachment with constant element index. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ia-array");
+      const struct glsl_type *subpass_t =
+         glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT);
+      const struct glsl_type *arr_t = glsl_array_type(subpass_t, 4, 0);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_image, arr_t, "ia_arr");
+      var->data.index = 1;
+      var->data.descriptor_set = 0;
+      var->data.binding = 3;
+
+      nir_deref_instr *deref =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, var), 2);
+      nir_def *val = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &deref->def, nir_imm_ivec2(&b, 0, 0), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 2), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+         .dest_type = nir_type_float32, .base = 1, .range = 4);
+      nir_store_output(&b, val, nir_imm_int(&b, 0), .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "ia-array setup");
+
+      struct hk_local_read_info info = {0};
+      bool has_any = false;
+      CHECK(hk_nir_scan_input_attachments(b.shader, &info, &has_any));
+      CHECK(has_any);
+      CHECK(info.ia_mask == BITFIELD_BIT(3));
+      CHECK(info.binding_count == 1);
+      CHECK(info.bindings[0].ia_idx == 3);
+      CHECK(info.bindings[0].elem == 2);
+
+      hk_nir_lower_input_attachments_to_outputs(b.shader);
+      nir_validate_shader(b.shader, "ia-array lowered");
+      CHECK(b.shader->info.outputs_read == BITFIELD64_BIT(FRAG_RESULT_DATA3));
+      ralloc_free(b.shader);
+   }
+
+   /* Depth and stencil input attachments must fail closed to DRAM. */
+   for (unsigned is_stencil = 0; is_stencil < 2; ++is_stencil) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ia-zs");
+      const struct glsl_type *subpass_t = glsl_image_type(
+         GLSL_SAMPLER_DIM_SUBPASS, false,
+         is_stencil ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_image, subpass_t, "ia_zs");
+      var->data.index = NIR_VARIABLE_NO_INDEX;
+      var->data.descriptor_set = 0;
+      var->data.binding = 0;
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *val = is_stencil
+         ? nir_image_deref_stencil_input_attachment_load(
+              &b, 1, 32, &deref->def, nir_imm_ivec2(&b, 0, 0),
+              nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+              .dest_type = nir_type_uint32)
+         : nir_image_deref_depth_input_attachment_load(
+              &b, 1, 32, &deref->def, nir_imm_ivec2(&b, 0, 0),
+              nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+              .dest_type = nir_type_float32);
+      nir_store_output(&b, val, nir_imm_int(&b, 0), .write_mask = 0x1,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "ia-zs setup");
+
+      struct hk_local_read_info info = {0};
+      bool has_any = false;
+      CHECK(!hk_nir_scan_input_attachments(b.shader, &info, &has_any));
+      CHECK(has_any);
+      CHECK(info.ia_mask == 0);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -350,6 +483,7 @@ main(void)
    test_pbe_record();
    test_root_reads();
    test_check_in_bounds_wrap();
+   test_local_read_input_attachment_intrinsics();
    glsl_type_singleton_decref();
    printf("hk_scalar_chase: PASS\n");
    return 0;

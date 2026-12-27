@@ -554,8 +554,8 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
    struct agx_device *dev = agx_device(screen);
    bool ok = true;
 
-   const bool want_ix =
-      agx_chip_gen9_interchange(dev->chip);
+   const bool want_ix = agx_gallium_interchange_supported(
+      dev->chip, PIPE_FORMAT_B8G8R8A8_UNORM);
    bool ext_only = true;
    const bool ix_bgra = screen->is_dmabuf_modifier_supported(
       screen, DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -610,6 +610,14 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
          fprintf(stderr, "scanout modifier %#llx on %s (want %#llx)\n",
                  (unsigned long long)ix_rsrc->modifier,
                  agx_chip_name(dev->chip), (unsigned long long)want_mod);
+         ok = false;
+      }
+      /* A compositor's frame is dropped if its end-of-tile store has no
+       * descriptor, whatever layout the driver picked. */
+      if (!agx_level_renderable(ctx, ix, ix_templ.format, 0, 0)) {
+         fprintf(stderr, "scanout modifier %#llx is not storable on %s\n",
+                 (unsigned long long)ix_rsrc->modifier,
+                 agx_chip_name(dev->chip));
          ok = false;
       }
       if (want_ix) {

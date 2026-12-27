@@ -166,6 +166,209 @@ check_full_interface(unsigned tail, bool explicit_layer)
    return ok;
 }
 
+/* Constant non-zero slot offsets on a sub-vec4 varying array must fold into
+ * io_semantics.location so store_uvs_agx targets the tightly packed UVS slot
+ * (not base + offset * 4) in both relocatable and linked modes. */
+static bool
+check_const_offset_subvec4(bool linked_mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "const-off");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1});
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_store_output(&b, nir_imm_ivec2(&b, (int)(100 + i * 2), (int)(101 + i * 2)),
+                       nir_imm_int(&b, i), .write_mask = 0x3,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                        .num_slots = 3});
+   }
+   b.shader->info.outputs_written =
+      VARYING_BIT_POS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 3);
+   b.shader->info.known_interpolation_qualifiers = linked_mode;
+   b.shader->info.perspective_varyings = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 3);
+
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(b.shader, &layout, false, !linked_mode, -1);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+
+   struct agx_varyings_vs assigned;
+   agx_assign_uvs(&assigned, &layout, 0, 0);
+
+   bool ok = layout.size == 4 + 3 * 2;
+   unsigned matched_mask = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_uvs_agx)
+               continue;
+            if (!nir_src_is_const(intr->src[1])) {
+               ok = false;
+               continue;
+            }
+            const unsigned idx = nir_src_as_uint(intr->src[1]);
+            ok &= idx < layout.size;
+            if (nir_src_is_const(intr->src[0])) {
+               const uint32_t val = nir_src_as_uint(intr->src[0]);
+               if (val >= 100 && val < 106) {
+                  const unsigned elem = (val - 100) / 2;
+                  const unsigned comp = (val - 100) % 2;
+                  const unsigned expect =
+                     assigned.slots[VARYING_SLOT_VAR0 + elem] + comp;
+                  ok &= idx == expect;
+                  matched_mask |= 1u << (val - 100);
+               }
+            }
+         }
+      }
+   }
+   ok &= matched_mask == 0x3fu;
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Writing only element 1 of a varying array yields a single written varying
+ * slot (single_vary=true): store_uvs_agx must target group_offs[UVS_VARYINGS]
+ * without adding offset * 4 past layout.size. */
+static bool
+check_const_offset_sparse_single_vary(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "sparse");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1});
+   nir_store_output(&b, nir_imm_ivec2(&b, 200, 201), nir_imm_int(&b, 1),
+                    .write_mask = 0x3, .src_type = nir_type_uint32,
+                    .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                     .num_slots = 3});
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(1);
+   b.shader->info.known_interpolation_qualifiers = true;
+   b.shader->info.perspective_varyings = VARYING_BIT_VAR(1);
+
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(b.shader, &layout, false, false, -1);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+
+   bool ok = layout.size == 6 && layout.components[VARYING_SLOT_VAR0] == 0 &&
+             layout.components[VARYING_SLOT_VAR1] == 2;
+   unsigned matched = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_uvs_agx)
+               continue;
+            if (!nir_src_is_const(intr->src[1])) {
+               ok = false;
+               continue;
+            }
+            const unsigned idx = nir_src_as_uint(intr->src[1]);
+            ok &= idx < layout.size;
+            if (nir_src_is_const(intr->src[0])) {
+               const uint32_t val = nir_src_as_uint(intr->src[0]);
+               if (val == 200 || val == 201) {
+                  ok &= idx == layout.group_offs[UVS_VARYINGS] + (val - 200);
+                  matched |= 1u << (val - 200);
+               }
+            }
+         }
+      }
+   }
+   ok &= matched == 0x3u;
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Constant offset=1 on VARYING_SLOT_CLIP_DIST0 resolves to CLIP_DIST1:
+ * - when clip_distance_array_size == 4 (cull distance in CLIP_DIST1), no
+ *   out-of-bounds UVS_CLIP_DIST store may be emitted past clip_base + 3;
+ * - when clip_distance_array_size == 6, clip components 4..5 write clip_base+4..5. */
+static bool
+check_const_offset_clip_cull(unsigned clip_size)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "clip-off");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1});
+   nir_store_output(&b, nir_imm_ivec2(&b, 300, 301), nir_imm_int(&b, 1),
+                    .write_mask = 0x3, .src_type = nir_type_uint32,
+                    .io_semantics = {.location = VARYING_SLOT_CLIP_DIST0,
+                                     .num_slots = 2});
+   nir_store_output(&b, nir_imm_int(&b, 400), zero, .write_mask = 0x1,
+                    .src_type = nir_type_uint32,
+                    .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                     .num_slots = 1});
+   b.shader->info.outputs_written =
+      VARYING_BIT_POS | VARYING_BIT_CLIP_DIST1 | VARYING_BIT_VAR(0);
+   b.shader->info.clip_distance_array_size = clip_size;
+   b.shader->info.known_interpolation_qualifiers = true;
+   b.shader->info.perspective_varyings =
+      VARYING_BIT_CLIP_DIST1 | VARYING_BIT_VAR(0);
+
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(b.shader, &layout, false, false, -1);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+
+   const unsigned clip_base = layout.group_offs[UVS_CLIP_DIST];
+   const unsigned vary_base = layout.group_offs[UVS_VARYINGS];
+   const unsigned vary_end = vary_base + layout.user_size;
+   unsigned clip_hits = 0, vary_300_hits = 0, vary_400_hits = 0;
+   bool ok = clip_base == vary_end && clip_base + clip_size == layout.size;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_uvs_agx)
+               continue;
+            if (!nir_src_is_const(intr->src[1])) {
+               ok = false;
+               continue;
+            }
+            const unsigned idx = nir_src_as_uint(intr->src[1]);
+            ok &= idx < layout.size;
+            if (!nir_src_is_const(intr->src[0]))
+               continue;
+            const uint32_t val = nir_src_as_uint(intr->src[0]);
+            if (val == 300 || val == 301) {
+               if (idx >= clip_base && idx < clip_base + clip_size) {
+                  ok &= clip_size == 6 && idx == clip_base + 4 + (val - 300);
+                  clip_hits |= 1u << (val - 300);
+               } else {
+                  ok &= idx >= vary_base && idx < vary_end;
+                  vary_300_hits++;
+               }
+            } else if (val == 400) {
+               ok &= idx >= vary_base && idx < vary_end;
+               vary_400_hits++;
+            }
+         }
+      }
+   }
+   ok &= vary_300_hits == 2 && vary_400_hits == 1;
+   ok &= clip_hits == (clip_size == 6 ? 0x3u : 0u);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -186,6 +389,18 @@ main(void)
    if (!check_full_interface(3, false) || !check_full_interface(3, true) ||
        !check_full_interface(4, false)) {
       fprintf(stderr, "full vertex interface: FAIL\n");
+      ok = false;
+   }
+   if (!check_const_offset_subvec4(false) || !check_const_offset_subvec4(true)) {
+      fprintf(stderr, "const offset sub-vec4 array: FAIL\n");
+      ok = false;
+   }
+   if (!check_const_offset_sparse_single_vary()) {
+      fprintf(stderr, "const offset sparse single vary: FAIL\n");
+      ok = false;
+   }
+   if (!check_const_offset_clip_cull(4) || !check_const_offset_clip_cull(6)) {
+      fprintf(stderr, "const offset clip/cull distance: FAIL\n");
       ok = false;
    }
    glsl_type_singleton_decref();

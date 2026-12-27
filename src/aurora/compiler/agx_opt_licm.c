@@ -1830,15 +1830,38 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
 {
    /* Passes that delete blocks leave gaps in the indices. */
    unsigned nr_blocks = 0;
-   agx_foreach_block(ctx, block)
+   bool has_loop = false;
+   agx_foreach_block(ctx, block) {
       nr_blocks = MAX2(nr_blocks, block->index + 1);
+      if (!has_loop) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index <= block->index) {
+               has_loop = true;
+               break;
+            }
+         }
+      }
+   }
+   if (!has_loop)
+      return false;
 
-   agx_block **blocks = calloc(MAX2(nr_blocks, 1), sizeof(*blocks));
-   struct licm_loop *loops = calloc(MAX2(nr_blocks, 1), sizeof(*loops));
+   agx_block *stack_blocks[128];
+   struct licm_loop stack_loops[128];
+   const unsigned blk_sz = MAX2(nr_blocks, 1u);
+   agx_block **blocks = blk_sz <= ARRAY_SIZE(stack_blocks)
+                           ? stack_blocks
+                           : calloc(blk_sz, sizeof(*blocks));
+   struct licm_loop *loops = blk_sz <= ARRAY_SIZE(stack_loops)
+                                ? stack_loops
+                                : calloc(blk_sz, sizeof(*loops));
    unsigned nr_loops = 0;
    bool progress = false;
    if (!blocks || !loops)
       goto out_loops;
+   if (blocks == stack_blocks)
+      memset(stack_blocks, 0, blk_sz * sizeof(*blocks));
+   if (loops == stack_loops)
+      memset(stack_loops, 0, blk_sz * sizeof(*loops));
 
    agx_foreach_block(ctx, block)
       blocks[block->index] = block;
@@ -1862,18 +1885,56 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    if (!nr_loops)
       goto out_loops;
 
+   /* Fast-out if no loop has a single dedicated preheader. */
+   bool has_valid_loop = false;
+   for (unsigned l = 0; l < nr_loops; ++l) {
+      agx_block *header = blocks[loops[l].header];
+      if (!header)
+         continue;
+      agx_block *pre = NULL;
+      unsigned outside = 0;
+      agx_foreach_predecessor(header, p) {
+         if ((*p)->index < loops[l].header) {
+            pre = *p;
+            outside++;
+         }
+      }
+      if (outside == 1 && agx_num_successors(pre) == 1) {
+         has_valid_loop = true;
+         break;
+      }
+   }
+   if (!has_valid_loop)
+      goto out_loops;
+
    /* Innermost first: an operand hoisted out of an inner loop lands in the
     * outer loop's body and is considered again there. */
    qsort(loops, nr_loops, sizeof(*loops), cmp_loop_size);
 
-   agx_index *replace = calloc(MAX2(ctx->alloc, 1), sizeof(*replace));
-   unsigned *def_block_idx = malloc(MAX2(ctx->alloc, 1) * sizeof(*def_block_idx));
-   BITSET_WORD *pinned = BITSET_CALLOC(MAX2(ctx->alloc, 1));
-   BITSET_WORD *cand_ssa = BITSET_CALLOC(MAX2(ctx->alloc, 1));
+   const unsigned alloc_sz = MAX2(ctx->alloc, 1u);
+   agx_index stack_replace[1024];
+   unsigned stack_def_block_idx[1024];
+   BITSET_DECLARE(stack_pinned, 1024);
+   BITSET_DECLARE(stack_cand_ssa, 1024);
+   agx_index *replace = alloc_sz <= ARRAY_SIZE(stack_replace)
+                           ? stack_replace
+                           : calloc(alloc_sz, sizeof(*replace));
+   unsigned *def_block_idx = alloc_sz <= ARRAY_SIZE(stack_def_block_idx)
+                                ? stack_def_block_idx
+                                : malloc(alloc_sz * sizeof(*def_block_idx));
+   BITSET_WORD *pinned = alloc_sz <= 1024 ? stack_pinned : BITSET_CALLOC(alloc_sz);
+   BITSET_WORD *cand_ssa =
+      alloc_sz <= 1024 ? stack_cand_ssa : BITSET_CALLOC(alloc_sz);
    if (!replace || !def_block_idx || !pinned || !cand_ssa)
       goto out_alloc;
+   if (replace == stack_replace)
+      memset(stack_replace, 0, alloc_sz * sizeof(*replace));
+   if (pinned == stack_pinned)
+      memset(stack_pinned, 0, BITSET_BYTES(alloc_sz));
+   if (cand_ssa == stack_cand_ssa)
+      memset(stack_cand_ssa, 0, BITSET_BYTES(alloc_sz));
 
-   for (unsigned i = 0; i < MAX2(ctx->alloc, 1); ++i)
+   for (unsigned i = 0; i < alloc_sz; ++i)
       def_block_idx[i] = UINT32_MAX;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -1890,21 +1951,36 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
       }
    }
 
-   agx_foreach_instr_global(ctx, I) {
-      if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
-          I->dest[0].memory || I->dest[0].value >= ctx->alloc ||
-          BITSET_TEST(pinned, I->dest[0].value))
-         continue;
-      if (I->op == AGX_OPCODE_MOV_IMM ||
-          (I->op == AGX_OPCODE_MOV && I->nr_srcs == 1 &&
-           I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
-           !ctx->uniforms_written) ||
-          (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3 && I->nr_srcs == 1 &&
-           I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
-           !I->src[0].abs && !I->src[0].neg && !I->saturate)) {
-         BITSET_SET(cand_ssa, I->dest[0].value);
+   bool has_loop_cand = false;
+   agx_foreach_block(ctx, block) {
+      bool in_loop = false;
+      for (unsigned l = 0; l < nr_loops; ++l) {
+         if (block->index >= loops[l].header && block->index <= loops[l].latch) {
+            in_loop = true;
+            break;
+         }
+      }
+      agx_foreach_instr_in_block(block, I) {
+         if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].memory || I->dest[0].value >= ctx->alloc ||
+             BITSET_TEST(pinned, I->dest[0].value))
+            continue;
+         if (I->op == AGX_OPCODE_MOV_IMM ||
+             (I->op == AGX_OPCODE_MOV && I->nr_srcs == 1 &&
+              I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+              !ctx->uniforms_written) ||
+             (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3 && I->nr_srcs == 1 &&
+              I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+              !I->src[0].abs && !I->src[0].neg && !I->saturate)) {
+            BITSET_SET(cand_ssa, I->dest[0].value);
+            if (in_loop)
+               has_loop_cand = true;
+         }
       }
    }
+
+   if (!has_loop_cand)
+      goto out_alloc;
 
    struct licm_analysis an;
    if (!licm_analysis_init(&an, ctx, blocks, nr_blocks, file_regs, cand_ssa)) {
@@ -2170,13 +2246,19 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    util_dynarray_fini(&moves);
 
 out_alloc:
-   free(cand_ssa);
-   free(pinned);
-   free(def_block_idx);
-   free(replace);
+   if (cand_ssa != stack_cand_ssa)
+      free(cand_ssa);
+   if (pinned != stack_pinned)
+      free(pinned);
+   if (def_block_idx != stack_def_block_idx)
+      free(def_block_idx);
+   if (replace != stack_replace)
+      free(replace);
 out_loops:
-   free(loops);
-   free(blocks);
+   if (loops != stack_loops)
+      free(loops);
+   if (blocks != stack_blocks)
+      free(blocks);
    return progress;
 }
 
@@ -2268,7 +2350,10 @@ dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
                 unsigned nr_loops, const BITSET_WORD *pinned,
                 struct util_dynarray *active, struct util_dynarray *groups)
 {
-   struct dom_walk_frame *stack = malloc(nr_blocks * sizeof(*stack));
+   struct dom_walk_frame stack_frames[128];
+   struct dom_walk_frame *stack = nr_blocks <= ARRAY_SIZE(stack_frames)
+                                     ? stack_frames
+                                     : malloc(nr_blocks * sizeof(*stack));
    if (!stack)
       return;
 
@@ -2374,7 +2459,8 @@ dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
       }
    }
 
-   free(stack);
+   if (stack != stack_frames)
+      free(stack);
 }
 
 static void
@@ -2620,67 +2706,137 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       return false;
 
    /* Bail if any instruction writes a uniform destination, and skip quickly if
-    * there are no uniform copies at all. */
-   bool has_uniform_mov = false;
+    * no uniform copy key appears in at least two distinct blocks. */
+   struct {
+      uint32_t key;
+      const agx_block *block;
+   } seen_keys[64];
+   unsigned nr_seen_keys = 0;
+   bool has_cross_block_dup = false;
+   bool has_loop = false;
    unsigned max_width = 0;
-   agx_foreach_instr_global(ctx, I) {
-      agx_foreach_dest(I, d) {
-         if (I->dest[d].type == AGX_INDEX_UNIFORM)
-            return false;
-         if (I->dest[d].type == AGX_INDEX_NORMAL) {
-            max_width = MAX2(max_width, util_next_power_of_two(
-                                           agx_index_size_16(I->dest[d])));
+   agx_foreach_block(ctx, block) {
+      if (!has_loop) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index <= block->index) {
+               has_loop = true;
+               break;
+            }
          }
       }
-      if (I->op == AGX_OPCODE_MOV && I->nr_dests == 1 &&
-          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_UNIFORM &&
-          !I->src[0].memory && !I->src[0].abs && !I->src[0].neg)
-         has_uniform_mov = true;
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_UNIFORM)
+               return false;
+            if (I->dest[d].type == AGX_INDEX_NORMAL) {
+               max_width = MAX2(max_width, util_next_power_of_two(
+                                              agx_index_size_16(I->dest[d])));
+            }
+         }
+         if (!has_cross_block_dup && I->op == AGX_OPCODE_MOV &&
+             I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             !I->dest[0].memory && I->nr_srcs == 1 &&
+             I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+             !I->src[0].abs && !I->src[0].neg) {
+            const uint32_t key = dom_uniform_key(I);
+            bool found = false;
+            for (unsigned k = 0; k < nr_seen_keys; ++k) {
+               if (seen_keys[k].key == key) {
+                  if (seen_keys[k].block != block)
+                     has_cross_block_dup = true;
+                  found = true;
+                  break;
+               }
+            }
+            if (!found) {
+               if (nr_seen_keys < ARRAY_SIZE(seen_keys)) {
+                  seen_keys[nr_seen_keys].key = key;
+                  seen_keys[nr_seen_keys].block = block;
+                  nr_seen_keys++;
+               } else {
+                  has_cross_block_dup = true;
+               }
+            }
+         }
+      }
    }
-   if (!has_uniform_mov)
+   if (!has_cross_block_dup ||
+       (!ctx->has_spill_pcopy_reserved && file_regs < max_width))
       return false;
 
-   agx_block **blocks = calloc(nr_blocks, sizeof(*blocks));
-   struct licm_loop *loops = calloc(nr_blocks, sizeof(*loops));
-   unsigned *block_width = calloc(nr_blocks, sizeof(*block_width));
-   unsigned *orig_demand = calloc(nr_blocks, sizeof(*orig_demand));
-   BITSET_WORD *pinned = BITSET_CALLOC(MAX2(ctx->alloc, 1));
-   unsigned *rpo_order = malloc(nr_blocks * sizeof(*rpo_order));
-   unsigned *rpo_pos = malloc(nr_blocks * sizeof(*rpo_pos));
-   unsigned *idom = malloc(nr_blocks * sizeof(*idom));
-   unsigned *dom_first = malloc(nr_blocks * sizeof(*dom_first));
-   unsigned *dom_next = malloc(nr_blocks * sizeof(*dom_next));
-   unsigned *dfs_stack = malloc(nr_blocks * sizeof(*dfs_stack));
-   uint8_t *dfs_state = calloc(nr_blocks, sizeof(*dfs_state));
-   agx_index *replace = calloc(MAX2(ctx->alloc, 1), sizeof(*replace));
+   const unsigned alloc_sz = MAX2(ctx->alloc, 1u);
+   agx_block *stack_blocks[128];
+   struct licm_loop stack_loops[128];
+   BITSET_DECLARE(stack_pinned, 1024);
+   unsigned stack_rpo_order[128];
+   unsigned stack_rpo_pos[128];
+   unsigned stack_idom[128];
+   unsigned stack_dom_first[128];
+   unsigned stack_dom_next[128];
+   unsigned stack_dfs_stack[128];
+   uint8_t stack_dfs_state[128];
+
+   agx_block **blocks = nr_blocks <= ARRAY_SIZE(stack_blocks)
+                           ? stack_blocks
+                           : calloc(nr_blocks, sizeof(*blocks));
+   struct licm_loop *loops =
+      !has_loop ? NULL
+                : (nr_blocks <= ARRAY_SIZE(stack_loops)
+                      ? stack_loops
+                      : calloc(nr_blocks, sizeof(*loops)));
+   BITSET_WORD *pinned = alloc_sz <= 1024 ? stack_pinned : BITSET_CALLOC(alloc_sz);
+   unsigned *rpo_order = nr_blocks <= ARRAY_SIZE(stack_rpo_order)
+                            ? stack_rpo_order
+                            : malloc(nr_blocks * sizeof(*rpo_order));
+   unsigned *rpo_pos = nr_blocks <= ARRAY_SIZE(stack_rpo_pos)
+                          ? stack_rpo_pos
+                          : malloc(nr_blocks * sizeof(*rpo_pos));
+   unsigned *idom = nr_blocks <= ARRAY_SIZE(stack_idom)
+                       ? stack_idom
+                       : malloc(nr_blocks * sizeof(*idom));
+   unsigned *dom_first = nr_blocks <= ARRAY_SIZE(stack_dom_first)
+                            ? stack_dom_first
+                            : malloc(nr_blocks * sizeof(*dom_first));
+   unsigned *dom_next = nr_blocks <= ARRAY_SIZE(stack_dom_next)
+                           ? stack_dom_next
+                           : malloc(nr_blocks * sizeof(*dom_next));
+   unsigned *dfs_stack = nr_blocks <= ARRAY_SIZE(stack_dfs_stack)
+                            ? stack_dfs_stack
+                            : malloc(nr_blocks * sizeof(*dfs_stack));
+   uint8_t *dfs_state = nr_blocks <= ARRAY_SIZE(stack_dfs_state)
+                           ? stack_dfs_state
+                           : calloc(nr_blocks, sizeof(*dfs_state));
 
    bool progress = false;
-   if (!blocks || !loops || !block_width || !orig_demand ||
+   if (!blocks || (has_loop && !loops) ||
        !pinned || !rpo_order || !rpo_pos || !idom || !dom_first || !dom_next ||
-       !dfs_stack || !dfs_state || !replace)
+       !dfs_stack || !dfs_state)
       goto out_alloc;
+
+   if (blocks == stack_blocks)
+      memset(stack_blocks, 0, nr_blocks * sizeof(*blocks));
+   if (loops == stack_loops)
+      memset(stack_loops, 0, nr_blocks * sizeof(*loops));
+   if (pinned == stack_pinned)
+      memset(stack_pinned, 0, BITSET_BYTES(alloc_sz));
+   if (dfs_state == stack_dfs_state)
+      memset(stack_dfs_state, 0, nr_blocks * sizeof(*dfs_state));
 
    unsigned nr_loops = 0;
    agx_foreach_block(ctx, block) {
       blocks[block->index] = block;
-      agx_foreach_instr_in_block(block, I) {
-         agx_foreach_ssa_dest(I, d) {
-            block_width[block->index] =
-               MAX2(block_width[block->index],
-                    util_next_power_of_two(agx_index_size_16(I->dest[d])));
-         }
-      }
-      agx_foreach_successor(block, succ) {
-         if (!succ->loop_header || succ->index > block->index)
-            continue;
+      if (has_loop) {
+         agx_foreach_successor(block, succ) {
+            if (!succ->loop_header || succ->index > block->index)
+               continue;
 
-         unsigned i;
-         for (i = 0; i < nr_loops && loops[i].header != succ->index; ++i)
-            ;
-         if (i == nr_loops)
-            loops[nr_loops++] = (struct licm_loop){succ->index, block->index};
-         loops[i].latch = MAX2(loops[i].latch, block->index);
+            unsigned i;
+            for (i = 0; i < nr_loops && loops[i].header != succ->index; ++i)
+               ;
+            if (i == nr_loops)
+               loops[nr_loops++] = (struct licm_loop){succ->index, block->index};
+            loops[i].latch = MAX2(loops[i].latch, block->index);
+         }
       }
    }
 
@@ -2784,8 +2940,43 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       util_dynarray_num_elements(&groups, struct dom_cse_group);
    if (nr_groups > 0 &&
        (ctx->has_spill_pcopy_reserved || file_regs >= max_width)) {
-      BITSET_WORD *cand_ssa = BITSET_CALLOC(MAX2(ctx->alloc, 1));
-      if (cand_ssa) {
+      unsigned stack_block_width[128];
+      unsigned stack_orig_demand[128];
+      agx_index stack_replace[1024];
+      BITSET_DECLARE(stack_cand_ssa, 1024);
+
+      unsigned *block_width = nr_blocks <= ARRAY_SIZE(stack_block_width)
+                                 ? stack_block_width
+                                 : calloc(nr_blocks, sizeof(*block_width));
+      unsigned *orig_demand = nr_blocks <= ARRAY_SIZE(stack_orig_demand)
+                                 ? stack_orig_demand
+                                 : calloc(nr_blocks, sizeof(*orig_demand));
+      agx_index *replace = alloc_sz <= ARRAY_SIZE(stack_replace)
+                              ? stack_replace
+                              : calloc(alloc_sz, sizeof(*replace));
+      BITSET_WORD *cand_ssa =
+         alloc_sz <= 1024 ? stack_cand_ssa : BITSET_CALLOC(alloc_sz);
+
+      bool alloc_ok = block_width && orig_demand && replace && cand_ssa;
+      if (alloc_ok) {
+         if (block_width == stack_block_width)
+            memset(stack_block_width, 0, nr_blocks * sizeof(*block_width));
+         if (orig_demand == stack_orig_demand)
+            memset(stack_orig_demand, 0, nr_blocks * sizeof(*orig_demand));
+         if (replace == stack_replace)
+            memset(stack_replace, 0, alloc_sz * sizeof(*replace));
+         if (cand_ssa == stack_cand_ssa)
+            memset(stack_cand_ssa, 0, BITSET_BYTES(alloc_sz));
+
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               agx_foreach_ssa_dest(I, d) {
+                  block_width[block->index] =
+                     MAX2(block_width[block->index],
+                          util_next_power_of_two(agx_index_size_16(I->dest[d])));
+               }
+            }
+         }
          for (unsigned gi = 0; gi < nr_groups; ++gi) {
             struct dom_cse_group *g =
                util_dynarray_element(&groups, struct dom_cse_group, gi);
@@ -2801,7 +2992,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
 
       struct licm_analysis an;
       bool an_ok =
-         cand_ssa && licm_analysis_init(&an, ctx, blocks, nr_blocks, file_regs,
+         alloc_ok && licm_analysis_init(&an, ctx, blocks, nr_blocks, file_regs,
                                         cand_ssa);
       if (an_ok) {
          licm_analysis_refresh_full(&an);
@@ -2890,11 +3081,18 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
          licm_reset_trial_marks(&an);
          licm_analysis_fini(&an);
       } else {
-         if (cand_ssa)
+         if (alloc_ok)
             licm_analysis_fini(&an);
          agx_compute_liveness(ctx);
       }
-      free(cand_ssa);
+      if (cand_ssa != stack_cand_ssa)
+         free(cand_ssa);
+      if (replace != stack_replace)
+         free(replace);
+      if (orig_demand != stack_orig_demand)
+         free(orig_demand);
+      if (block_width != stack_block_width)
+         free(block_width);
    }
 
    util_dynarray_foreach(&groups, struct dom_cse_group, g)
@@ -2906,19 +3104,26 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
    util_dynarray_fini(&active);
 
 out_alloc:
-   free(replace);
-   free(dfs_state);
-   free(dfs_stack);
-   free(dom_next);
-   free(dom_first);
-   free(idom);
-   free(rpo_pos);
-   free(rpo_order);
-   free(pinned);
-   free(orig_demand);
-   free(block_width);
-   free(loops);
-   free(blocks);
+   if (dfs_state != stack_dfs_state)
+      free(dfs_state);
+   if (dfs_stack != stack_dfs_stack)
+      free(dfs_stack);
+   if (dom_next != stack_dom_next)
+      free(dom_next);
+   if (dom_first != stack_dom_first)
+      free(dom_first);
+   if (idom != stack_idom)
+      free(idom);
+   if (rpo_pos != stack_rpo_pos)
+      free(rpo_pos);
+   if (rpo_order != stack_rpo_order)
+      free(rpo_order);
+   if (pinned != stack_pinned)
+      free(pinned);
+   if (loops != stack_loops)
+      free(loops);
+   if (blocks != stack_blocks)
+      free(blocks);
    return progress;
 }
 
@@ -2931,48 +3136,688 @@ out_alloc:
  *      (depth > use_depth), such as outer-loop or cold-branch immediates
  *      defined in block0 and kept live across a hot inner loop.
  */
+static bool
+is_thread_constant_compute_sr(enum agx_sr sr)
+{
+   switch (sr) {
+   case AGX_SR_THREAD_POSITION_IN_GRID_X:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
+   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
+   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_THREADS_PER_THREADGROUP_Z:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_remat_const_operand(agx_index src, bool uniforms_written)
+{
+   return src.type == AGX_INDEX_IMMEDIATE ||
+          (!uniforms_written && src.type == AGX_INDEX_UNIFORM);
+}
+
+static agx_instr *
+remat_sr_def_for_instr(const agx_instr *I, agx_instr *const *sr_defs,
+                       unsigned orig_alloc, bool uniforms_written,
+                       int *sr_src_idx_out)
+{
+   if (sr_src_idx_out)
+      *sr_src_idx_out = -1;
+   if (!I || I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory ||
+       (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32))
+      return NULL;
+
+   if (I->op == AGX_OPCODE_GET_SR && is_thread_constant_compute_sr(I->sr))
+      return (agx_instr *)I;
+
+   if (I->op == AGX_OPCODE_MOV && I->nr_srcs == 1 && !I->saturate &&
+       I->src[0].type == AGX_INDEX_NORMAL && I->src[0].value < orig_alloc &&
+       sr_defs[I->src[0].value] &&
+       I->src[0].size == sr_defs[I->src[0].value]->dest[0].size) {
+      if (sr_src_idx_out)
+         *sr_src_idx_out = 0;
+      return sr_defs[I->src[0].value];
+   }
+
+   if (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && !I->saturate) {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (I->src[s].type == AGX_INDEX_NORMAL &&
+             I->src[s].value < orig_alloc && sr_defs[I->src[s].value] &&
+             I->src[s].size == sr_defs[I->src[s].value]->dest[0].size &&
+             is_remat_const_operand(I->src[1 - s], uniforms_written)) {
+            if (sr_src_idx_out)
+               *sr_src_idx_out = (int)s;
+            return sr_defs[I->src[s].value];
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static agx_index
+emit_remat_clone(agx_context *ctx, agx_builder *b, const agx_instr *def,
+                 const agx_instr *sr_def, int sr_src_idx)
+{
+   agx_index tmp = agx_temp(ctx, def->dest[0].size);
+   if (def->op == AGX_OPCODE_MOV_IMM) {
+      agx_mov_imm_to(b, tmp, def->imm);
+      return tmp;
+   }
+   if (def->op == AGX_OPCODE_GET_SR) {
+      agx_get_sr_to(b, tmp, def->sr);
+      return tmp;
+   }
+
+   assert(sr_def && sr_src_idx >= 0);
+   agx_index sr_tmp = agx_temp(ctx, sr_def->dest[0].size);
+   agx_get_sr_to(b, sr_tmp, sr_def->sr);
+
+   if (def->op == AGX_OPCODE_MOV) {
+      agx_mov_to(b, tmp, agx_replace_index(def->src[0], sr_tmp));
+      return tmp;
+   }
+
+   assert(def->op == AGX_OPCODE_IADD);
+   agx_index s0 = sr_src_idx == 0 ? agx_replace_index(def->src[0], sr_tmp)
+                                  : def->src[0];
+   agx_index s1 = sr_src_idx == 1 ? agx_replace_index(def->src[1], sr_tmp)
+                                  : def->src[1];
+   agx_iadd_to(b, tmp, s0, s1, def->shift);
+   return tmp;
+}
+
+static bool
+instr_changes_exec_mask(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_JMP_EXEC_ANY:
+   case AGX_OPCODE_JMP_EXEC_NONE:
+   case AGX_OPCODE_POP_EXEC:
+   case AGX_OPCODE_BREAK:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+   case AGX_OPCODE_ELSE_ICMP:
+   case AGX_OPCODE_ELSE_FCMP:
+   case AGX_OPCODE_WHILE_ICMP:
+   case AGX_OPCODE_WHILE_FCMP:
+   case AGX_OPCODE_STOP:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_is_remat_if_branch(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP;
+}
+
+
+static bool
+dag_is_pure_remat_op(const agx_instr *I, bool uniforms_written)
+{
+   if (!I || I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+      return false;
+
+   if (I->op == AGX_OPCODE_MOV_IMM)
+      return true;
+   if (I->op == AGX_OPCODE_GET_SR)
+      return is_thread_constant_compute_sr(I->sr);
+
+   switch (I->op) {
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_ICMP:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_SIGNEXT:
+   case AGX_OPCODE_NOT:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_CONVERT:
+      break;
+   default:
+      return false;
+   }
+
+   if (I->saturate || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start)
+      return false;
+
+   agx_foreach_src(I, s) {
+      enum agx_index_type t = I->src[s].type;
+      if (t == AGX_INDEX_NORMAL || t == AGX_INDEX_IMMEDIATE ||
+          t == AGX_INDEX_NULL)
+         continue;
+      if (t == AGX_INDEX_UNIFORM && !uniforms_written)
+         continue;
+      return false;
+   }
+   return true;
+}
+
+static bool
+dag_collect_slice(unsigned v, unsigned orig_alloc, unsigned loop_header,
+                  agx_instr *const *def_instr, agx_block *const *def_block,
+                  const unsigned *loop_depth, bool uniforms_written,
+                  uint8_t *visit, unsigned *order, unsigned *order_cnt,
+                  unsigned max_nodes)
+{
+   if (v >= orig_alloc)
+      return false;
+   if (visit[v] == 2)
+      return true;
+   if (visit[v] == 1)
+      return false;
+
+   agx_instr *I = def_instr[v];
+   agx_block *B = def_block[v];
+   if (!I || !B || B->index >= loop_header || loop_depth[B->index] != 0)
+      return false;
+   if (!dag_is_pure_remat_op(I, uniforms_written))
+      return false;
+
+   visit[v] = 1;
+   agx_foreach_ssa_src(I, s) {
+      if (!dag_collect_slice(I->src[s].value, orig_alloc, loop_header,
+                             def_instr, def_block, loop_depth, uniforms_written,
+                             visit, order, order_cnt, max_nodes))
+         return false;
+   }
+   visit[v] = 2;
+   if (*order_cnt >= max_nodes)
+      return false;
+   order[(*order_cnt)++] = v;
+   return true;
+}
+
+/*
+ * Sink pure thread-constant coordinate / index DAGs (rooted in GET_SR,
+ * MOV_IMM, and read-only uniforms) that are live across a high-pressure
+ * M5 compute loop, unused inside the loop body, and only consumed in
+ * post-loop blocks dominated by a single post-loop exit/merge block.
+ */
+static bool
+agx_opt_sink_loop_dead_dags(agx_context *ctx, agx_block **blocks,
+                            unsigned nr_blocks, const struct licm_loop *loops,
+                            unsigned nr_loops, const unsigned *loop_depth,
+                            bool uniforms_written)
+{
+   if (ctx->is_preamble || ctx->stage != MESA_SHADER_COMPUTE || !ctx->key ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.emit_agx3d || !nr_loops ||
+       uniforms_written || !ctx->alloc)
+      return false;
+
+   const unsigned orig_alloc = ctx->alloc;
+   agx_instr **all_def = calloc(orig_alloc, sizeof(*all_def));
+   agx_block **all_def_blk = calloc(orig_alloc, sizeof(*all_def_blk));
+   uint8_t *sz16 = calloc(orig_alloc, sizeof(*sz16));
+   if (!all_def || !all_def_blk || !sz16) {
+      free(all_def); free(all_def_blk); free(sz16);
+      return false;
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            unsigned v = I->dest[d].value;
+            if (v < orig_alloc) {
+               all_def[v] = I;
+               all_def_blk[v] = block;
+               sz16[v] = agx_index_size_16(I->dest[d]);
+            }
+         }
+      }
+   }
+
+   agx_compute_liveness(ctx);
+
+   bool progress = false;
+   bool *in_loop_used = calloc(orig_alloc, sizeof(*in_loop_used));
+   uint8_t *visit = calloc(orig_alloc, sizeof(*visit));
+   bool *reach_from_loop = calloc(nr_blocks, sizeof(*reach_from_loop));
+   bool *reach_no_E = calloc(nr_blocks, sizeof(*reach_no_E));
+   unsigned *bfs = malloc(nr_blocks * sizeof(*bfs));
+   agx_index *clone_map = malloc(orig_alloc * sizeof(*clone_map));
+
+   if (!in_loop_used || !visit || !reach_from_loop || !reach_no_E ||
+       !bfs || !clone_map)
+      goto out;
+
+   for (unsigned l = 0; l < nr_loops; ++l) {
+      const unsigned hdr = loops[l].header;
+      const unsigned latch = loops[l].latch;
+      agx_block *H = blocks[hdr];
+      if (!H || loop_depth[hdr] != 1)
+         continue;
+
+      memset(in_loop_used, 0, orig_alloc * sizeof(*in_loop_used));
+      for (unsigned b = hdr; b <= latch && b < nr_blocks; ++b) {
+         if (!blocks[b]) continue;
+         agx_foreach_instr_in_block(blocks[b], I) {
+            agx_foreach_ssa_src(I, s) {
+               if (I->src[s].value < orig_alloc)
+                  in_loop_used[I->src[s].value] = true;
+            }
+         }
+      }
+
+      unsigned used_live_halves = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&H->live_in, v) {
+         if (v < orig_alloc && in_loop_used[v])
+            used_live_halves += sz16[v] ? sz16[v] : 2;
+      }
+      if (used_live_halves < 64)
+         continue;
+
+      memset(reach_from_loop, 0, nr_blocks * sizeof(*reach_from_loop));
+      unsigned qh = 0, qt = 0;
+      for (unsigned b = hdr; b <= latch && b < nr_blocks; ++b) {
+         if (!blocks[b]) continue;
+         agx_foreach_successor(blocks[b], succ) {
+            if (succ->index > latch && succ->index < nr_blocks &&
+                !reach_from_loop[succ->index]) {
+               reach_from_loop[succ->index] = true;
+               bfs[qt++] = succ->index;
+            }
+         }
+      }
+      while (qh < qt) {
+         unsigned bi = bfs[qh++];
+         agx_foreach_successor(blocks[bi], succ) {
+            if (succ->index < nr_blocks && !reach_from_loop[succ->index]) {
+               reach_from_loop[succ->index] = true;
+               bfs[qt++] = succ->index;
+            }
+         }
+      }
+
+      unsigned E_idx = nr_blocks;
+      for (unsigned b = latch + 1; b < nr_blocks; ++b) {
+         if (!reach_from_loop[b] || !blocks[b] || loop_depth[b] != 0)
+            continue;
+         bool has_cand_use = false;
+         agx_foreach_instr_in_block(blocks[b], I) {
+            if (I->op == AGX_OPCODE_PHI) continue;
+            agx_foreach_ssa_src(I, s) {
+               unsigned sv = I->src[s].value;
+               if (sv < orig_alloc && !in_loop_used[sv] &&
+                   u_sparse_bitset_test(&H->live_in, sv)) {
+                  has_cand_use = true;
+                  break;
+               }
+            }
+            if (has_cand_use) break;
+         }
+         if (has_cand_use) {
+            E_idx = b;
+            break;
+         }
+      }
+      if (E_idx >= nr_blocks)
+         continue;
+
+      memset(reach_no_E, 0, nr_blocks * sizeof(*reach_no_E));
+      qh = qt = 0;
+      if (blocks[0] && E_idx != 0) {
+         reach_no_E[0] = true;
+         bfs[qt++] = 0;
+      }
+      while (qh < qt) {
+         unsigned bi = bfs[qh++];
+         agx_foreach_successor(blocks[bi], succ) {
+            if (succ->index < nr_blocks && succ->index != E_idx &&
+                !reach_no_E[succ->index]) {
+               reach_no_E[succ->index] = true;
+               bfs[qt++] = succ->index;
+            }
+         }
+      }
+
+      unsigned cands[32];
+      unsigned nr_cands = 0;
+      unsigned total_order[64];
+      unsigned total_order_cnt = 0;
+      memset(visit, 0, orig_alloc * sizeof(*visit));
+
+      U_SPARSE_BITSET_FOREACH_SET(&H->live_in, v) {
+         if (v >= orig_alloc || in_loop_used[v] || nr_cands >= 32)
+            continue;
+
+         bool ok = true;
+         bool has_dom_use = false;
+         for (unsigned b = latch + 1; b < nr_blocks && ok; ++b) {
+            if (!blocks[b]) continue;
+            agx_foreach_instr_in_block(blocks[b], I) {
+               agx_foreach_ssa_src(I, s) {
+                  if (I->src[s].value != v) continue;
+                  if (b == E_idx && I->op == AGX_OPCODE_PHI) {
+                     ok = false;
+                     break;
+                  }
+                  if (reach_no_E[b]) {
+                     ok = false;
+                     break;
+                  }
+                  has_dom_use = true;
+               }
+               if (!ok) break;
+            }
+         }
+         if (!ok || !has_dom_use)
+            continue;
+
+         uint8_t *tmp_visit = malloc(orig_alloc);
+         if (!tmp_visit)
+            continue;
+         memcpy(tmp_visit, visit, orig_alloc);
+         unsigned tmp_cnt = total_order_cnt;
+         if (dag_collect_slice(v, orig_alloc, hdr, all_def, all_def_blk,
+                               loop_depth, uniforms_written, tmp_visit,
+                               total_order, &tmp_cnt, 64)) {
+            memcpy(visit, tmp_visit, orig_alloc);
+            total_order_cnt = tmp_cnt;
+            cands[nr_cands++] = v;
+         }
+         free(tmp_visit);
+      }
+
+      unsigned freed_halves = 0;
+      for (unsigned ci = 0; ci < nr_cands; ++ci)
+         freed_halves += sz16[cands[ci]] ? sz16[cands[ci]] : 2;
+      if (!nr_cands || freed_halves < 4)
+         continue;
+
+      agx_block *E = blocks[E_idx];
+      agx_instr *insert_before = NULL;
+      agx_foreach_instr_in_block(E, I) {
+         if (I->op == AGX_OPCODE_PHI || I->op == AGX_OPCODE_POP_EXEC ||
+             I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP ||
+             I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+             I->op == AGX_OPCODE_JMP_EXEC_ANY)
+            continue;
+         if (instr_after_logical_end(I))
+            break;
+         insert_before = I;
+         break;
+      }
+      agx_builder b = agx_init_builder(
+         ctx, insert_before ? agx_before_instr(insert_before)
+                            : agx_after_block_logical(E));
+
+      for (unsigned i = 0; i < orig_alloc; ++i)
+         clone_map[i] = agx_null();
+
+      for (unsigned k = 0; k < total_order_cnt; ++k) {
+         unsigned ov = total_order[k];
+         const agx_instr *orig = all_def[ov];
+         agx_index dst = agx_temp(ctx, orig->dest[0].size);
+         agx_instr *C = agx_alloc_instr(&b, orig->op, 1, orig->nr_srcs);
+         agx_index *cdest = C->dest;
+         agx_index *csrc = C->src;
+         memcpy(C, orig, sizeof(*C));
+         C->dest = cdest;
+         C->src = csrc;
+         C->nr_dests = 1;
+         memcpy(csrc, orig->src, sizeof(*csrc) * orig->nr_srcs);
+         cdest[0] = dst;
+         agx_foreach_ssa_src(C, s) {
+            unsigned sv = C->src[s].value;
+            if (sv < orig_alloc && !agx_is_null(clone_map[sv])) {
+               C->src[s].value = clone_map[sv].value;
+               C->src[s].kill = false;
+            }
+         }
+         agx_builder_insert(&b.cursor, C);
+         clone_map[ov] = dst;
+      }
+
+      for (unsigned bi = E_idx; bi < nr_blocks; ++bi) {
+         if (!blocks[bi] || reach_no_E[bi])
+            continue;
+         agx_foreach_instr_in_block(blocks[bi], I) {
+            if (bi == E_idx && I->op == AGX_OPCODE_PHI)
+               continue;
+            agx_foreach_ssa_src(I, s) {
+               unsigned sv = I->src[s].value;
+               if (sv >= orig_alloc) continue;
+               for (unsigned ci = 0; ci < nr_cands; ++ci) {
+                  if (cands[ci] == sv) {
+                     I->src[s].value = clone_map[sv].value;
+                     I->src[s].kill = false;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+
+      progress = true;
+   }
+
+out:
+   free(clone_map);
+   free(bfs);
+   free(reach_no_E);
+   free(reach_from_loop);
+   free(visit);
+   free(in_loop_used);
+   free(sz16);
+   free(all_def_blk);
+   free(all_def);
+   return progress;
+}
+
 bool
 agx_opt_sink_immediates(agx_context *ctx)
 {
-   unsigned nr_blocks = 0;
-   agx_foreach_block(ctx, block)
-      nr_blocks = MAX2(nr_blocks, block->index + 1);
-   if (nr_blocks <= 1 || !ctx->alloc)
+   if (!ctx->alloc)
       return false;
 
-   agx_block **blocks = calloc(nr_blocks, sizeof(*blocks));
-   struct licm_loop *loops = calloc(nr_blocks, sizeof(*loops));
-   unsigned *loop_depth = calloc(nr_blocks, sizeof(*loop_depth));
+   const bool allow_sr_remat =
+      !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE && ctx->key;
+   unsigned nr_blocks = 0;
+   bool has_loop = false;
+   bool has_mov_imm = false;
+   bool has_sr_def = false;
+   bool uniforms_written = false;
+   agx_foreach_block(ctx, block) {
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+      if (!has_loop) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index <= block->index) {
+               has_loop = true;
+               break;
+            }
+         }
+      }
+      agx_foreach_instr_in_block(block, I) {
+         if (allow_sr_remat && !uniforms_written) {
+            if (I->op == AGX_OPCODE_UNIFORM_STORE) {
+               uniforms_written = true;
+            } else {
+               agx_foreach_dest(I, d) {
+                  if (I->dest[d].type == AGX_INDEX_UNIFORM) {
+                     uniforms_written = true;
+                     break;
+                  }
+               }
+            }
+         }
+         if (!has_mov_imm && I->op == AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
+             I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32)) {
+            has_mov_imm = true;
+         } else if (allow_sr_remat && !has_sr_def &&
+                    I->op == AGX_OPCODE_GET_SR && I->nr_dests == 1 &&
+                    I->dest[0].type == AGX_INDEX_NORMAL &&
+                    !I->dest[0].memory &&
+                    (I->dest[0].size == AGX_SIZE_16 ||
+                     I->dest[0].size == AGX_SIZE_32) &&
+                    is_thread_constant_compute_sr(I->sr)) {
+            has_sr_def = true;
+         }
+      }
+   }
+   if (nr_blocks <= 1 || (!has_mov_imm && !has_sr_def))
+      return false;
+
+   agx_block *stack_blocks[128];
+   struct licm_loop stack_loops[128];
+   unsigned stack_loop_depth[128];
+   agx_block **blocks = NULL;
+   struct licm_loop *loops = NULL;
+   unsigned *loop_depth = NULL;
    unsigned nr_loops = 0;
 
-   agx_foreach_block(ctx, block)
-      blocks[block->index] = block;
+   if (has_loop) {
+      blocks = nr_blocks <= ARRAY_SIZE(stack_blocks)
+                  ? stack_blocks
+                  : calloc(nr_blocks, sizeof(*blocks));
+      loops = nr_blocks <= ARRAY_SIZE(stack_loops)
+                 ? stack_loops
+                 : calloc(nr_blocks, sizeof(*loops));
+      loop_depth = nr_blocks <= ARRAY_SIZE(stack_loop_depth)
+                      ? stack_loop_depth
+                      : calloc(nr_blocks, sizeof(*loop_depth));
+      if (!blocks || !loops || !loop_depth) {
+         if (loop_depth != stack_loop_depth)
+            free(loop_depth);
+         if (loops != stack_loops)
+            free(loops);
+         if (blocks != stack_blocks)
+            free(blocks);
+         return false;
+      }
+      if (blocks == stack_blocks)
+         memset(stack_blocks, 0, nr_blocks * sizeof(*blocks));
+      if (loops == stack_loops)
+         memset(stack_loops, 0, nr_blocks * sizeof(*loops));
+      if (loop_depth == stack_loop_depth)
+         memset(stack_loop_depth, 0, nr_blocks * sizeof(*loop_depth));
 
-   agx_foreach_block(ctx, block) {
-      agx_foreach_successor(block, succ) {
-         if (!succ->loop_header || succ->index > block->index)
-            continue;
+      agx_foreach_block(ctx, block)
+         blocks[block->index] = block;
 
-         unsigned i;
-         for (i = 0; i < nr_loops && loops[i].header != succ->index; ++i)
-            ;
-         if (i == nr_loops)
-            loops[nr_loops++] = (struct licm_loop){succ->index, block->index};
-         loops[i].latch = MAX2(loops[i].latch, block->index);
+      agx_foreach_block(ctx, block) {
+         agx_foreach_successor(block, succ) {
+            if (!succ->loop_header || succ->index > block->index)
+               continue;
+
+            unsigned i;
+            for (i = 0; i < nr_loops && loops[i].header != succ->index; ++i)
+               ;
+            if (i == nr_loops)
+               loops[nr_loops++] = (struct licm_loop){succ->index, block->index};
+            loops[i].latch = MAX2(loops[i].latch, block->index);
+         }
+      }
+
+      for (unsigned l = 0; l < nr_loops; ++l) {
+         for (unsigned b = loops[l].header; b <= loops[l].latch; ++b) {
+            if (blocks[b])
+               loop_depth[b]++;
+         }
       }
    }
 
-   for (unsigned l = 0; l < nr_loops; ++l) {
-      for (unsigned b = loops[l].header; b <= loops[l].latch; ++b) {
-         if (blocks[b])
-            loop_depth[b]++;
-      }
-   }
+   const unsigned orig_alloc = ctx->alloc;
+   agx_instr *stack_def_instr[1024];
+   agx_instr *stack_sr_defs[1024];
+   agx_instr *stack_remat_sr_def[1024];
+   int8_t stack_remat_sr_idx[1024];
+   agx_block *stack_def_block[1024];
+   agx_block *stack_use_block[1024];
+   agx_instr *stack_first_use[1024];
+   uint8_t stack_ssa_size16[1024];
 
-   agx_instr **def_instr = calloc(ctx->alloc, sizeof(*def_instr));
-   agx_block **def_block = calloc(ctx->alloc, sizeof(*def_block));
-   agx_block **use_block = calloc(ctx->alloc, sizeof(*use_block));
-   agx_instr **first_use = calloc(ctx->alloc, sizeof(*first_use));
+   agx_instr **def_instr = orig_alloc <= ARRAY_SIZE(stack_def_instr)
+                              ? stack_def_instr
+                              : calloc(orig_alloc, sizeof(*def_instr));
+   agx_instr **sr_defs =
+      !has_sr_def ? NULL
+                  : (orig_alloc <= ARRAY_SIZE(stack_sr_defs)
+                        ? stack_sr_defs
+                        : calloc(orig_alloc, sizeof(*sr_defs)));
+   agx_instr **remat_sr_def =
+      !has_sr_def ? NULL
+                  : (orig_alloc <= ARRAY_SIZE(stack_remat_sr_def)
+                        ? stack_remat_sr_def
+                        : calloc(orig_alloc, sizeof(*remat_sr_def)));
+   int8_t *remat_sr_idx =
+      !has_sr_def ? NULL
+                  : (orig_alloc <= ARRAY_SIZE(stack_remat_sr_idx)
+                        ? stack_remat_sr_idx
+                        : calloc(orig_alloc, sizeof(*remat_sr_idx)));
+   agx_block **def_block = orig_alloc <= ARRAY_SIZE(stack_def_block)
+                              ? stack_def_block
+                              : calloc(orig_alloc, sizeof(*def_block));
+   agx_block **use_block = orig_alloc <= ARRAY_SIZE(stack_use_block)
+                              ? stack_use_block
+                              : calloc(orig_alloc, sizeof(*use_block));
+   agx_instr **first_use = orig_alloc <= ARRAY_SIZE(stack_first_use)
+                              ? stack_first_use
+                              : calloc(orig_alloc, sizeof(*first_use));
+   uint8_t *ssa_size16 = orig_alloc <= ARRAY_SIZE(stack_ssa_size16)
+                            ? stack_ssa_size16
+                            : calloc(orig_alloc, sizeof(*ssa_size16));
+   bool progress = false;
+   if (!def_instr || !def_block || !use_block || !first_use || !ssa_size16 ||
+       (has_sr_def && (!sr_defs || !remat_sr_def || !remat_sr_idx)))
+      goto out_sink;
+
+   if (def_instr == stack_def_instr)
+      memset(stack_def_instr, 0, orig_alloc * sizeof(*def_instr));
+   if (sr_defs == stack_sr_defs)
+      memset(stack_sr_defs, 0, orig_alloc * sizeof(*sr_defs));
+   if (remat_sr_def == stack_remat_sr_def)
+      memset(stack_remat_sr_def, 0, orig_alloc * sizeof(*remat_sr_def));
+   if (remat_sr_idx == stack_remat_sr_idx)
+      memset(stack_remat_sr_idx, 0, orig_alloc * sizeof(*remat_sr_idx));
+   if (def_block == stack_def_block)
+      memset(stack_def_block, 0, orig_alloc * sizeof(*def_block));
+   if (use_block == stack_use_block)
+      memset(stack_use_block, 0, orig_alloc * sizeof(*use_block));
+   if (first_use == stack_first_use)
+      memset(stack_first_use, 0, orig_alloc * sizeof(*first_use));
+   if (ssa_size16 == stack_ssa_size16)
+      memset(stack_ssa_size16, 0, orig_alloc * sizeof(*ssa_size16));
+
    agx_block *const MULTI_USE = (agx_block *)(uintptr_t)1;
 
    agx_foreach_block(ctx, block) {
@@ -2981,20 +3826,49 @@ agx_opt_sink_immediates(agx_context *ctx)
          if (instr_after_logical_end(I))
             past_cf = true;
 
+         agx_foreach_ssa_dest(I, d) {
+            unsigned v = I->dest[d].value;
+            if (v < orig_alloc)
+               ssa_size16[v] = agx_index_size_16(I->dest[d]);
+         }
+
+         if (has_sr_def && I->op == AGX_OPCODE_GET_SR && I->nr_dests == 1 &&
+             I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             is_thread_constant_compute_sr(I->sr)) {
+            unsigned v = I->dest[0].value;
+            if (v < orig_alloc)
+               sr_defs[v] = I;
+         }
+
          if (I->op == AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
              I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
              (I->dest[0].size == AGX_SIZE_16 ||
               I->dest[0].size == AGX_SIZE_32)) {
             unsigned v = I->dest[0].value;
-            if (v < ctx->alloc) {
+            if (v < orig_alloc) {
                def_instr[v] = I;
                def_block[v] = block;
+            }
+         } else if (has_sr_def) {
+            int sr_idx = -1;
+            agx_instr *sr_def = remat_sr_def_for_instr(
+               I, sr_defs, orig_alloc, uniforms_written, &sr_idx);
+            if (sr_def) {
+               unsigned v = I->dest[0].value;
+               if (v < orig_alloc) {
+                  def_instr[v] = I;
+                  def_block[v] = block;
+                  remat_sr_def[v] = sr_def;
+                  remat_sr_idx[v] = (int8_t)sr_idx;
+               }
             }
          }
 
          agx_foreach_ssa_src(I, s) {
             unsigned v = I->src[s].value;
-            if (v >= ctx->alloc)
+            if (v >= orig_alloc)
                continue;
             if (I->op == AGX_OPCODE_PHI || past_cf) {
                use_block[v] = MULTI_USE;
@@ -3009,9 +3883,7 @@ agx_opt_sink_immediates(agx_context *ctx)
    }
 
    bool have_liveness = false;
-   bool progress = false;
    bool has_multi_imm = false;
-   const unsigned orig_alloc = ctx->alloc;
 
    for (unsigned v = 0; v < orig_alloc; ++v) {
       if (!def_instr[v] || !use_block[v])
@@ -3020,11 +3892,22 @@ agx_opt_sink_immediates(agx_context *ctx)
          has_multi_imm = true;
          continue;
       }
+      if (def_instr[v]->op != AGX_OPCODE_MOV_IMM) {
+         /* Single-block cross-block SR defs crossing loops can hold GPRs
+          * live through loop bodies; handle them via the pressure-gated
+          * remat path below (skip loop-free shaders where moving a single
+          * use can perturb straight-line scheduling). */
+         if (nr_loops > 0 && use_block[v] != def_block[v]) {
+            use_block[v] = MULTI_USE;
+            has_multi_imm = true;
+         }
+         continue;
+      }
       if (use_block[v] == def_block[v])
          continue;
 
-      const unsigned def_d = loop_depth[def_block[v]->index];
-      const unsigned use_d = loop_depth[use_block[v]->index];
+      const unsigned def_d = loop_depth ? loop_depth[def_block[v]->index] : 0;
+      const unsigned use_d = loop_depth ? loop_depth[use_block[v]->index] : 0;
       bool should_sink = (use_d <= def_d);
 
       if (!should_sink && nr_loops) {
@@ -3053,242 +3936,347 @@ agx_opt_sink_immediates(agx_context *ctx)
    }
 
    /* When cross-block register pressure is high, unpromoted mov_imm values
+    * (and on AGX3, thread-constant compute sysvals like gid/wid = get_sr+u)
     * defined in an outer block (often block0) and consumed across mutually
-    * exclusive branches or PHIs otherwise stay live across hundreds of blocks,
-    * consuming dozens of GPRs and cutting wave occupancy. Rematerialize such
-    * non-loop immediates into each consuming block (and into predecessor
-    * blocks for PHI sources) so they only live locally and only execute on
-    * taken branches. */
+    * exclusive branches or after loops otherwise stay live across hundreds of
+    * blocks, consuming dozens of GPRs and cutting wave occupancy.
+    * Rematerialize such non-loop values into each consuming block (and into
+    * predecessor blocks for PHI sources) so they only live locally and only
+    * execute on taken branches. */
    if (has_multi_imm && !ctx->is_preamble) {
-      agx_compute_liveness(ctx);
-      have_liveness = true;
-
-      uint8_t *ssa_size16 = calloc(orig_alloc, sizeof(*ssa_size16));
-      unsigned *block_live_in = calloc(nr_blocks, sizeof(*block_live_in));
-      bool *multi_elig = calloc(orig_alloc, sizeof(*multi_elig));
-      unsigned *multi_use_blocks = calloc(orig_alloc, sizeof(*multi_use_blocks));
-      bool *used_in_def_block = calloc(orig_alloc, sizeof(*used_in_def_block));
-      agx_instr **def_block_first_use =
-         calloc(orig_alloc, sizeof(*def_block_first_use));
-
-      if (ssa_size16 && block_live_in && multi_elig && multi_use_blocks &&
-          used_in_def_block && def_block_first_use) {
-         agx_foreach_block(ctx, block) {
-            agx_foreach_instr_in_block(block, I) {
-               agx_foreach_ssa_dest(I, d) {
-                  unsigned v = I->dest[d].value;
-                  if (v < orig_alloc)
-                     ssa_size16[v] = agx_index_size_16(I->dest[d]);
-               }
-            }
-         }
-
-         unsigned max_live_in = 0;
-         agx_foreach_block(ctx, block) {
-            unsigned halves = 0;
-            U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
-               halves += (v < orig_alloc && ssa_size16[v]) ? ssa_size16[v] : 2;
-            }
-            block_live_in[block->index] = halves;
-            max_live_in = MAX2(max_live_in, halves);
-         }
-
-         const unsigned pressure_floor =
-            ctx->occupancy_remat_cap
-               ? MIN2(64u, ctx->occupancy_remat_cap / 2)
-               : 64u;
-
-         if (max_live_in >= pressure_floor) {
-            for (unsigned v = 0; v < orig_alloc; ++v) {
-               if (def_instr[v] && use_block[v] == MULTI_USE)
-                  multi_elig[v] = true;
-            }
-
-            /* Check every use: disallow past-CF or deeper-loop uses.
-             * PHI operands are evaluated in their respective predecessor. */
-            agx_block **last_seen_blk = calloc(orig_alloc, sizeof(*last_seen_blk));
-            if (last_seen_blk) {
-               agx_foreach_block(ctx, block) {
-                  bool past_cf = false;
-                  const unsigned blk_d = loop_depth[block->index];
-                  agx_foreach_instr_in_block(block, I) {
-                     if (instr_after_logical_end(I))
-                        past_cf = true;
-                     if (I->op == AGX_OPCODE_PHI)
-                        continue;
-                     agx_foreach_ssa_src(I, s) {
-                        unsigned v = I->src[s].value;
-                        if (v >= orig_alloc || !multi_elig[v])
-                           continue;
-                        if (past_cf || blk_d > loop_depth[def_block[v]->index]) {
-                           multi_elig[v] = false;
-                           continue;
-                        }
-                        if (block == def_block[v]) {
-                           used_in_def_block[v] = true;
-                           if (!def_block_first_use[v])
-                              def_block_first_use[v] = I;
-                        } else if (last_seen_blk[v] != block) {
-                           last_seen_blk[v] = block;
-                           multi_use_blocks[v]++;
-                        }
-                     }
-                  }
-
-                  unsigned pred_idx = 0;
-                  agx_foreach_predecessor(block, pred_ptr) {
-                     agx_block *pred = *pred_ptr;
-                     const unsigned pred_d = loop_depth[pred->index];
-                     agx_foreach_phi_in_block(block, phi) {
-                        agx_index op = phi->src[pred_idx];
-                        if (op.type != AGX_INDEX_NORMAL)
-                           continue;
-                        unsigned v = op.value;
-                        if (v >= orig_alloc || !multi_elig[v])
-                           continue;
-                        if (pred_d > loop_depth[def_block[v]->index]) {
-                           multi_elig[v] = false;
-                           continue;
-                        }
-                        if (pred == def_block[v]) {
-                           used_in_def_block[v] = true;
-                        } else if (last_seen_blk[v] != pred) {
-                           last_seen_blk[v] = pred;
-                           multi_use_blocks[v]++;
-                        }
-                     }
-                     pred_idx++;
-                  }
-               }
-               free(last_seen_blk);
-
-               /* Only rematerialize constants that actually cross at least one
-                * high-pressure block live-in boundary. */
-               bool *crosses_pressure = calloc(orig_alloc, sizeof(*crosses_pressure));
-               if (crosses_pressure) {
-                  agx_foreach_block(ctx, block) {
-                     if (block_live_in[block->index] < pressure_floor)
-                        continue;
-                     U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
-                        if (v < orig_alloc && multi_elig[v])
-                           crosses_pressure[v] = true;
-                     }
-                  }
-
-                  bool any_remat = false;
-                  for (unsigned v = 0; v < orig_alloc; ++v) {
-                     if (!multi_elig[v])
-                        continue;
-                     if (!crosses_pressure[v] || multi_use_blocks[v] == 0 ||
-                         multi_use_blocks[v] > 128) {
-                        multi_elig[v] = false;
-                     } else {
-                        any_remat = true;
-                     }
-                  }
-
-                  if (any_remat) {
-                     agx_index *cur_clone =
-                        calloc(orig_alloc, sizeof(*cur_clone));
-                     if (cur_clone) {
-                        agx_foreach_block(ctx, block) {
-                           unsigned touched_cnt = 0;
-                           agx_foreach_instr_in_block(block, I) {
-                              if (I->op == AGX_OPCODE_PHI)
-                                 continue;
-                              agx_foreach_ssa_src(I, s) {
-                                 unsigned v = I->src[s].value;
-                                 if (v >= orig_alloc || !multi_elig[v] ||
-                                     block == def_block[v])
-                                    continue;
-                                 if (agx_is_null(cur_clone[v])) {
-                                    agx_instr *def = def_instr[v];
-                                    agx_index tmp =
-                                       agx_temp(ctx, def->dest[0].size);
-                                    agx_builder b = agx_init_builder(
-                                       ctx, agx_before_instr(I));
-                                    agx_mov_imm_to(&b, tmp, def->imm);
-                                    cur_clone[v] = tmp;
-                                    touched_cnt++;
-                                 }
-                                 I->src[s] = agx_replace_index(I->src[s],
-                                                               cur_clone[v]);
-                              }
-                           }
-
-                           agx_foreach_successor(block, succ) {
-                              unsigned pred_idx = 0;
-                              agx_foreach_predecessor(succ, pred_ptr) {
-                                 if (*pred_ptr == block) {
-                                    agx_foreach_phi_in_block(succ, phi) {
-                                       agx_index op = phi->src[pred_idx];
-                                       if (op.type != AGX_INDEX_NORMAL)
-                                          continue;
-                                       unsigned v = op.value;
-                                       if (v >= orig_alloc || !multi_elig[v] ||
-                                           block == def_block[v])
-                                          continue;
-                                       if (agx_is_null(cur_clone[v])) {
-                                          agx_instr *def = def_instr[v];
-                                          agx_index tmp =
-                                             agx_temp(ctx, def->dest[0].size);
-                                          agx_builder b = agx_init_builder(
-                                             ctx,
-                                             agx_after_block_logical(block));
-                                          agx_mov_imm_to(&b, tmp, def->imm);
-                                          cur_clone[v] = tmp;
-                                          touched_cnt++;
-                                       }
-                                       phi->src[pred_idx] =
-                                          agx_replace_index(op, cur_clone[v]);
-                                    }
-                                 }
-                                 pred_idx++;
-                              }
-                           }
-
-                           if (touched_cnt)
-                              memset(cur_clone, 0,
-                                     orig_alloc * sizeof(*cur_clone));
-                        }
-                        free(cur_clone);
-
-                        for (unsigned v = 0; v < orig_alloc; ++v) {
-                           if (!multi_elig[v])
-                              continue;
-                           agx_instr *I = def_instr[v];
-                           agx_remove_instruction(I);
-                           if (used_in_def_block[v]) {
-                              agx_cursor cursor =
-                                 def_block_first_use[v]
-                                    ? agx_before_instr(def_block_first_use[v])
-                                    : agx_after_block_logical(def_block[v]);
-                              agx_builder_insert(&cursor, I);
-                           }
-                           progress = true;
-                        }
-                     }
-                  }
-                  free(crosses_pressure);
-               }
-            }
+      const unsigned pressure_floor =
+         ctx->occupancy_remat_cap
+            ? MIN2(64u, ctx->occupancy_remat_cap / 2)
+            : 64u;
+      uint64_t max_possible_live_in = 0;
+      for (unsigned v = 0; v < orig_alloc; ++v) {
+         if (use_block[v]) {
+            max_possible_live_in += ssa_size16[v] ? ssa_size16[v] : 2;
+            if (max_possible_live_in >= pressure_floor)
+               break;
          }
       }
 
-      free(def_block_first_use);
-      free(used_in_def_block);
-      free(multi_use_blocks);
-      free(multi_elig);
-      free(block_live_in);
-      free(ssa_size16);
+      if (max_possible_live_in >= pressure_floor) {
+         if (!have_liveness || progress) {
+            agx_compute_liveness(ctx);
+            have_liveness = true;
+         }
+
+         unsigned stack_block_live_in[128];
+         unsigned *block_live_in =
+            nr_blocks <= ARRAY_SIZE(stack_block_live_in)
+               ? stack_block_live_in
+               : calloc(nr_blocks, sizeof(*block_live_in));
+         if (block_live_in == stack_block_live_in)
+            memset(stack_block_live_in, 0, nr_blocks * sizeof(*block_live_in));
+
+         if (block_live_in) {
+            unsigned max_live_in = 0;
+            agx_foreach_block(ctx, block) {
+               unsigned halves = 0;
+               U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+                  halves += (v < orig_alloc && ssa_size16[v]) ? ssa_size16[v] : 2;
+               }
+               block_live_in[block->index] = halves;
+               max_live_in = MAX2(max_live_in, halves);
+            }
+
+            if (max_live_in >= pressure_floor) {
+               bool *multi_elig = calloc(orig_alloc, sizeof(*multi_elig));
+               unsigned *multi_use_blocks =
+                  calloc(orig_alloc, sizeof(*multi_use_blocks));
+               bool *used_in_def_block =
+                  calloc(orig_alloc, sizeof(*used_in_def_block));
+               agx_instr **def_block_first_use =
+                  calloc(orig_alloc, sizeof(*def_block_first_use));
+               agx_block **last_seen_blk =
+                  calloc(orig_alloc, sizeof(*last_seen_blk));
+               if (multi_elig && multi_use_blocks && used_in_def_block &&
+                   def_block_first_use && last_seen_blk) {
+                  for (unsigned v = 0; v < orig_alloc; ++v) {
+                     if (def_instr[v] && use_block[v] == MULTI_USE)
+                        multi_elig[v] = true;
+                  }
+
+                  /* Check every use: disallow past-CF or deeper-loop uses.
+                   * PHI operands are evaluated in their respective predecessor. */
+                  agx_foreach_block(ctx, block) {
+                     bool past_cf = false;
+                     bool changed_exec = false;
+                     const unsigned blk_d =
+                        loop_depth ? loop_depth[block->index] : 0;
+                     agx_foreach_instr_in_block(block, I) {
+                        const bool is_if_br =
+                           !changed_exec && instr_is_remat_if_branch(I);
+                        if (instr_changes_exec_mask(I) ||
+                            instr_is_remat_if_branch(I))
+                           changed_exec = true;
+                        if (instr_after_logical_end(I))
+                           past_cf = true;
+                        if (I->op == AGX_OPCODE_PHI)
+                           continue;
+                        agx_foreach_ssa_src(I, s) {
+                           unsigned v = I->src[s].value;
+                           if (v >= orig_alloc || !multi_elig[v])
+                              continue;
+                           const bool allowed_cf =
+                              !past_cf ||
+                              (is_if_br && def_instr[v]->op != AGX_OPCODE_MOV_IMM);
+                           const unsigned def_d =
+                              loop_depth ? loop_depth[def_block[v]->index] : 0;
+                           if (!allowed_cf || blk_d > def_d) {
+                              multi_elig[v] = false;
+                              continue;
+                           }
+                           if (block == def_block[v]) {
+                              used_in_def_block[v] = true;
+                              if (!def_block_first_use[v] && !past_cf)
+                                 def_block_first_use[v] = I;
+                           } else if (last_seen_blk[v] != block) {
+                              last_seen_blk[v] = block;
+                              multi_use_blocks[v]++;
+                           }
+                        }
+                     }
+
+                     unsigned pred_idx = 0;
+                     agx_foreach_predecessor(block, pred_ptr) {
+                        agx_block *pred = *pred_ptr;
+                        const unsigned pred_d =
+                           loop_depth ? loop_depth[pred->index] : 0;
+                        agx_foreach_phi_in_block(block, phi) {
+                           agx_index op = phi->src[pred_idx];
+                           if (op.type != AGX_INDEX_NORMAL)
+                              continue;
+                           unsigned v = op.value;
+                           if (v >= orig_alloc || !multi_elig[v])
+                              continue;
+                           const unsigned def_d =
+                              loop_depth ? loop_depth[def_block[v]->index] : 0;
+                           if (pred_d > def_d) {
+                              multi_elig[v] = false;
+                              continue;
+                           }
+                           if (pred == def_block[v]) {
+                              used_in_def_block[v] = true;
+                           } else if (last_seen_blk[v] != pred) {
+                              last_seen_blk[v] = pred;
+                              multi_use_blocks[v]++;
+                           }
+                        }
+                        pred_idx++;
+                     }
+                  }
+
+                  /* Only rematerialize constants/sysvals that actually cross at
+                   * least one high-pressure block live-in boundary. For non-imm
+                   * sysvals defined at loop depth 0, block indices follow RPO
+                   * program order (same assumption as loop header..latch ranges
+                   * above), so keeping depth-0 uses before first_high_blk[v] on
+                   * the original def avoids redundant early clones without
+                   * extending liveness into any high-pressure block. */
+                  bool *crosses_pressure =
+                     calloc(orig_alloc, sizeof(*crosses_pressure));
+                  unsigned *first_high_blk =
+                     malloc(orig_alloc * sizeof(*first_high_blk));
+                  if (crosses_pressure && first_high_blk) {
+                     for (unsigned v = 0; v < orig_alloc; ++v)
+                        first_high_blk[v] = UINT_MAX;
+
+                     agx_foreach_block(ctx, block) {
+                        if (block_live_in[block->index] < pressure_floor)
+                           continue;
+                        U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+                           if (v < orig_alloc && multi_elig[v]) {
+                              crosses_pressure[v] = true;
+                              if (block->index < first_high_blk[v])
+                                 first_high_blk[v] = block->index;
+                           }
+                        }
+                     }
+
+                     bool any_remat = false;
+                     for (unsigned v = 0; v < orig_alloc; ++v) {
+                        if (!multi_elig[v])
+                           continue;
+                        const unsigned max_blocks =
+                           def_instr[v]->op == AGX_OPCODE_MOV_IMM ? 128u : 8u;
+                        if (!crosses_pressure[v] || multi_use_blocks[v] == 0 ||
+                            multi_use_blocks[v] > max_blocks) {
+                           multi_elig[v] = false;
+                        } else {
+                           any_remat = true;
+                        }
+                     }
+
+                     if (any_remat) {
+                        agx_index *cur_clone =
+                           calloc(orig_alloc, sizeof(*cur_clone));
+                        bool *kept_orig =
+                           calloc(orig_alloc, sizeof(*kept_orig));
+                        uint32_t *touched_clones =
+                           malloc(orig_alloc * sizeof(*touched_clones));
+                        if (cur_clone && kept_orig && touched_clones) {
+                           agx_foreach_block(ctx, block) {
+                              unsigned touched_cnt = 0;
+                              agx_foreach_instr_in_block(block, I) {
+                                 if (I->op == AGX_OPCODE_PHI)
+                                    continue;
+                                 agx_foreach_ssa_src(I, s) {
+                                    unsigned v = I->src[s].value;
+                                    if (v >= orig_alloc || !multi_elig[v] ||
+                                        block == def_block[v])
+                                       continue;
+                                    const unsigned def_d =
+                                       loop_depth
+                                          ? loop_depth[def_block[v]->index]
+                                          : 0;
+                                    if (def_instr[v]->op != AGX_OPCODE_MOV_IMM &&
+                                        def_d == 0 &&
+                                        block->index < first_high_blk[v]) {
+                                       kept_orig[v] = true;
+                                       continue;
+                                    }
+                                    if (agx_is_null(cur_clone[v])) {
+                                       agx_cursor c = instr_after_logical_end(I)
+                                          ? agx_after_block_logical(block)
+                                          : agx_before_instr(I);
+                                       agx_builder b = agx_init_builder(ctx, c);
+                                       cur_clone[v] = emit_remat_clone(
+                                          ctx, &b, def_instr[v],
+                                          remat_sr_def ? remat_sr_def[v] : NULL,
+                                          remat_sr_idx ? remat_sr_idx[v] : 0);
+                                       touched_clones[touched_cnt++] = v;
+                                    }
+                                    I->src[s] = agx_replace_index(I->src[s],
+                                                                  cur_clone[v]);
+                                 }
+                              }
+
+                              agx_foreach_successor(block, succ) {
+                                 unsigned pred_idx = 0;
+                                 agx_foreach_predecessor(succ, pred_ptr) {
+                                    if (*pred_ptr == block) {
+                                       agx_foreach_phi_in_block(succ, phi) {
+                                          agx_index op = phi->src[pred_idx];
+                                          if (op.type != AGX_INDEX_NORMAL)
+                                             continue;
+                                          unsigned v = op.value;
+                                          if (v >= orig_alloc ||
+                                              !multi_elig[v] ||
+                                              block == def_block[v])
+                                             continue;
+                                          const unsigned def_d =
+                                             loop_depth
+                                                ? loop_depth[def_block[v]->index]
+                                                : 0;
+                                          if (def_instr[v]->op !=
+                                                 AGX_OPCODE_MOV_IMM &&
+                                              def_d == 0 &&
+                                              block->index <
+                                                 first_high_blk[v]) {
+                                             kept_orig[v] = true;
+                                             continue;
+                                          }
+                                          if (agx_is_null(cur_clone[v])) {
+                                             agx_builder b = agx_init_builder(
+                                                ctx,
+                                                agx_after_block_logical(block));
+                                             cur_clone[v] = emit_remat_clone(
+                                                ctx, &b, def_instr[v],
+                                                remat_sr_def ? remat_sr_def[v]
+                                                             : NULL,
+                                                remat_sr_idx ? remat_sr_idx[v]
+                                                             : 0);
+                                             touched_clones[touched_cnt++] = v;
+                                          }
+                                          phi->src[pred_idx] =
+                                             agx_replace_index(op,
+                                                               cur_clone[v]);
+                                       }
+                                    }
+                                    pred_idx++;
+                                 }
+                              }
+
+                              if (touched_cnt) {
+                                 progress = true;
+                                 for (unsigned ti = 0; ti < touched_cnt; ++ti)
+                                    cur_clone[touched_clones[ti]] = agx_null();
+                              }
+                           }
+
+                           for (unsigned v = 0; v < orig_alloc; ++v) {
+                              if (!multi_elig[v])
+                                 continue;
+                              agx_instr *I = def_instr[v];
+                              if (I->op == AGX_OPCODE_MOV_IMM) {
+                                 agx_remove_instruction(I);
+                                 if (used_in_def_block[v]) {
+                                    agx_cursor cursor =
+                                       def_block_first_use[v]
+                                          ? agx_before_instr(
+                                               def_block_first_use[v])
+                                          : agx_after_block_logical(
+                                               def_block[v]);
+                                    agx_builder_insert(&cursor, I);
+                                 }
+                                 progress = true;
+                              } else if (!used_in_def_block[v] &&
+                                         !kept_orig[v]) {
+                                 agx_remove_instruction(I);
+                                 progress = true;
+                              }
+                           }
+                        }
+                        free(touched_clones);
+                        free(kept_orig);
+                        free(cur_clone);
+                     }
+                  }
+                  free(first_high_blk);
+                  free(crosses_pressure);
+               }
+               free(last_seen_blk);
+               free(def_block_first_use);
+               free(used_in_def_block);
+               free(multi_use_blocks);
+               free(multi_elig);
+            }
+         }
+
+         if (block_live_in != stack_block_live_in)
+            free(block_live_in);
+      }
    }
 
-   free(first_use);
-   free(use_block);
-   free(def_block);
-   free(def_instr);
-   free(loop_depth);
-   free(loops);
-   free(blocks);
+   progress |= agx_opt_sink_loop_dead_dags(ctx, blocks, nr_blocks, loops,
+                                           nr_loops, loop_depth,
+                                           uniforms_written);
+
+out_sink:
+   if (ssa_size16 != stack_ssa_size16)
+      free(ssa_size16);
+   if (first_use != stack_first_use)
+      free(first_use);
+   if (use_block != stack_use_block)
+      free(use_block);
+   if (def_block != stack_def_block)
+      free(def_block);
+   if (remat_sr_idx != stack_remat_sr_idx)
+      free(remat_sr_idx);
+   if (remat_sr_def != stack_remat_sr_def)
+      free(remat_sr_def);
+   if (sr_defs != stack_sr_defs)
+      free(sr_defs);
+   if (def_instr != stack_def_instr)
+      free(def_instr);
+   if (loop_depth != stack_loop_depth)
+      free(loop_depth);
+   if (loops != stack_loops)
+      free(loops);
+   if (blocks != stack_blocks)
+      free(blocks);
    return progress;
 }

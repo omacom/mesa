@@ -747,3 +747,100 @@ TEST(LicmCutset, RejectsConditionalZeroSfuWithPositiveNetHalves)
    EXPECT_EQ(count_loop_alu(find_first_loop(b.shader), nir_op_ffma), ffma_before);
    ralloc_free(b.shader);
 }
+
+/* AGX3B does not reserve AGX3C's 16-half low CEM scratch bank at the bottom
+ * of the register file (it accounts for cube scratch via the register budget
+ * ceiling instead). Verify a cubemap shader whose loop sits at the 104-half
+ * 1024-thread ceiling hoists on AGX3B while AGX3C still charges
+ * AGX3C_CEM_LOW_SCRATCH_END and rejects the hoist. */
+TEST(LicmCutset, Agx3BCubeDoesNotChargeAgx3CLowCemScratchReserve)
+{
+   auto run_cube_case = [](enum agx_isa_encoding enc) -> bool {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cube_cem_reserve");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *rough = nir_u2f32(&b, nir_channel(&b, lid, 0));
+      nir_def *cond_src = nir_channel(&b, lid, 1);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 3;
+      tex->texture_index = 0;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord, nir_vec3(&b, rough, rough, rough));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *cube_bias = nir_channel(&b, &tex->def, 0);
+
+      /* 40 pads + cube_bias puts base_peak at 96h, post_peak at 98h:
+       * - AGX3B (reserve=1): base 97->104, post 99->104 <= 104 -> hoists.
+       * - AGX3C (reserve=16): base 112->112, post 114->120 > 112 -> rejects. */
+      const unsigned nr_pads = 40;
+      nir_def *pads[48];
+      build_pressure_pads(&b, rough, nr_pads, pads);
+
+      nir_def *zero_i = nir_imm_int(&b, 0);
+      nir_def *zero_f = nir_imm_float(&b, 0.0f);
+      nir_def *trip = nir_imm_int(&b, 3);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr_add_src(i_phi, pre, zero_i);
+      nir_def *idx = &i_phi->def;
+
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+      nir_phi_instr_add_src(acc_phi, pre, zero_f);
+      nir_def *acc = &acc_phi->def;
+
+      nir_push_if(&b, nir_uge(&b, idx, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_iadd(&b, cond_src, idx), 0));
+      nir_def *v = nir_frcp(&b, rough);
+      v = nir_fsqrt(&b, nir_fmax(&b, v, nir_imm_float(&b, 1e-4f)));
+      for (unsigned k = 0; k < 12; ++k)
+         v = nir_fadd_imm(&b, v, 1.0f);
+      nir_def *then_acc = nir_fadd(&b, acc, v);
+      nir_push_else(&b, NULL);
+      nir_def *e0 = nir_fadd(&b, acc, nir_u2f32(&b, idx));
+      nir_def *e1 = nir_fmul(&b, e0, nir_u2f32(&b, nir_iadd(&b, cond_src, idx)));
+      nir_def *else_acc = nir_ffma(&b, e0, e1, acc);
+      nir_pop_if(&b, NULL);
+      nir_def *merged_acc = nir_if_phi(&b, then_acc, else_acc);
+
+      merged_acc = nir_fadd(&b, merged_acc, rough);
+      merged_acc = consume_pressure_pads(&b, merged_acc, pads, nr_pads);
+      nir_def *i_next = nir_iadd_imm(&b, idx, 1);
+
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_phi_instr_add_src(i_phi, latch, i_next);
+      nir_phi_instr_add_src(acc_phi, latch, merged_acc);
+      nir_instr_insert(nir_before_block(header), &i_phi->instr);
+      nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_fadd(&b, acc, cube_bias), ptr, .align_mul = 4);
+      nir_validate_shader(b.shader, "cube_cem_reserve pre");
+
+      (void)agx_nir_opt_licm_for_encoding(b.shader, enc, 160, false);
+      nir_validate_shader(b.shader, "cube_cem_reserve post");
+
+      nir_loop *post_loop = find_first_loop(b.shader);
+      bool hoisted = post_loop && count_loop_alu(post_loop, nir_op_frcp) == 0u &&
+                     count_loop_alu(post_loop, nir_op_fsqrt) == 0u;
+      ralloc_free(b.shader);
+      return hoisted;
+   };
+
+   EXPECT_TRUE(run_cube_case(AGX_ISA_ENCODING_AGX3B));
+   EXPECT_FALSE(run_cube_case(AGX_ISA_ENCODING_AGX3C));
+}

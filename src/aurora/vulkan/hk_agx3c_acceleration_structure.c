@@ -17,7 +17,6 @@
 #include "hk_acceleration_structure.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
-#include "util/u_debug.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/cache_ops.h"
 #include "util/u_atomic.h"
@@ -64,6 +63,10 @@ static const uint32_t agx3_node_pairs_spv[] = {
 
 static const uint32_t agx3_envelope_spv[] = {
 #include "bvh/hk_agx3c_legacy_envelope.spv.h"
+};
+
+static const uint32_t agx3_static_envelopes_spv[] = {
+#include "bvh/hk_agx3c_static_envelopes.spv.h"
 };
 
 static const uint32_t agx3_plan_spv[] = {
@@ -382,7 +385,8 @@ hk_m5_upload_as_table_count(struct hk_cmd_buffer *cmd, unsigned *table_count)
 static_assert(sizeof(struct hk_bvh_triangle_node) == 48, "node format");
 static_assert(sizeof(struct hk_bvh_aabb_node) == 32, "node format");
 static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
-static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
+static_assert(sizeof(struct hk_bvh_header) == 64, "header format");
+static_assert(sizeof(struct hk_bvh_box_node) == 64, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
 /* The M5 node encoder uses counts to bound its last workgroup. */
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
@@ -541,6 +545,116 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
    return result;
 }
 
+static_assert(sizeof(struct hk_m5_static_envelope_task) == 16 &&
+              offsetof(struct hk_m5_static_envelope_task, status) == 8,
+              "static envelope task ABI");
+static_assert(HK_M5_STATIC_ENVELOPES * sizeof(struct hk_m5_static_envelope_task)
+                 <= HK_MAX_PUSH_SIZE, "static envelope push ABI");
+
+struct hk_m5_as_range {
+   uint64_t start, end;
+};
+
+static int
+compare_as_ranges(const void *a, const void *b)
+{
+   const struct hk_m5_as_range *x = a, *y = b;
+   return (x->start > y->start) - (x->start < y->start);
+}
+
+static bool
+hk_m5_static_ranges(const struct vk_acceleration_structure_build_state *state,
+                    struct hk_m5_as_range *ranges)
+{
+   const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
+   const VkBuildAccelerationStructureFlagsKHR allowed =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+      VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR;
+   if (info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR ||
+       info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR ||
+       info->pNext || (info->flags & ~allowed) || !info->geometryCount ||
+       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+       state->config.updateable || state->indirect_addr || state->indirect_stride)
+      return false;
+
+   uint64_t leaves = 0;
+   for (uint32_t g = 0; g < info->geometryCount; ++g) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
+      const uint32_t count = state->build_range_infos[g].primitiveCount;
+      if (!count || geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+          geom->pNext || geom->geometry.triangles.pNext)
+         return false;
+      leaves += count;
+   }
+
+   struct hk_agx3_as_layout layout;
+   if (leaves != state->leaf_node_count ||
+       !hk_agx3_as_layout_init(state->leaf_node_count, &layout))
+      return false;
+
+   /* Recheck the common builder's 32-bit scratch offsets in 64 bits before
+    * using its size as the end of the interval. */
+   const struct vk_scratch_layout *s = &state->scratch;
+   const uint64_t encode = (uint64_t)s->header_offset + sizeof(struct vk_ir_header);
+   const uint64_t internal = s->ir_offset + leaves *
+      vk_ir_node_size(VK_GEOMETRY_TYPE_TRIANGLES_KHR, state->config.build_flags);
+   if ((encode & 3) || encode + layout.encode_bytes > s->ir_offset ||
+       internal != s->internal_node_offset ||
+       internal + (uint64_t)state->internal_node_count *
+                     sizeof(struct vk_ir_box_node) > s->size)
+      return false;
+
+   VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
+   const uint64_t base = vk_acceleration_structure_get_va(dst);
+   const uint64_t scratch = info->scratchData.deviceAddress;
+   const uint64_t limit = UINT64_C(1) << 48;
+   if (!base || base >= limit || dst->size > limit - base ||
+       dst->size < layout.as_bytes || !scratch || (scratch & 127) ||
+       scratch >= limit || s->size > limit - scratch)
+      return false;
+
+   ranges[0] = (struct hk_m5_as_range){base, base + dst->size};
+   ranges[1] = (struct hk_m5_as_range){scratch, scratch + s->size};
+   return true;
+}
+
+bool
+hk_m5_can_batch_static_envelopes(
+   const struct vk_acceleration_structure_build_state *states, uint32_t count)
+{
+   if (count < 2)
+      return false;
+
+   /* Vulkan requires independent builds. Check address intervals across the
+    * whole call, including cross-chunk scratch/destination aliases, without
+    * reordering any jobs. Allocation failure just selects single dispatches. */
+   struct hk_m5_as_range local[64];
+   struct hk_m5_as_range *ranges = count <= ARRAY_SIZE(local) / 2
+      ? local : calloc(count, 2 * sizeof(*ranges));
+   if (!ranges)
+      return false;
+
+   bool ok = false;
+   for (size_t i = 0; i < count; ++i) {
+      if (!hk_m5_static_ranges(&states[i], &ranges[2 * i]))
+         goto done;
+   }
+
+   qsort(ranges, (size_t)count * 2, sizeof(*ranges), compare_as_ranges);
+   for (size_t i = 1; i < (size_t)count * 2; ++i) {
+      if (ranges[i].start < ranges[i - 1].end)
+         goto done;
+   }
+   ok = true;
+
+done:
+   if (ranges != local)
+      free(ranges);
+   return ok;
+}
+
 struct hk_m5_build_item {
    struct hk_agx3_plan_args plan;
    VkDeviceAddress node_status;
@@ -553,7 +667,9 @@ struct hk_m5_build_item {
 };
 
 static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
-              "agx3_m5_legacy_plan.comp tests build_flags bit 0 for allow_update");
+              "agx3c_legacy_plan.comp tests build_flags bit 0 for allow_update");
+static_assert(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR == 8u,
+              "agx3c_legacy_plan.comp tests build_flags bit 3 for prefer_fast_build");
 
 /* Plans and encodes a batch of non-update M5 structures phase by phase so
  * independent builds share each CDM barrier. Small unpaired builds
@@ -565,7 +681,7 @@ static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
 static VkResult
 hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                 struct hk_m5_build_item *items,
-                                uint32_t count)
+                                uint32_t count, bool static_batch)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, command_buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -579,6 +695,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       STAGE_NODE,
       STAGE_NODE_PAIRS,
       STAGE_ENVELOPE,
+      STAGE_STATIC_ENVELOPES,
       STAGE_COUNT,
    };
    static const struct {
@@ -603,23 +720,39 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       [STAGE_ENVELOPE] = {"hk-agx3-as-envelope", agx3_envelope_spv,
                           sizeof(agx3_envelope_spv),
                           sizeof(struct hk_m5_envelope_args)},
+      [STAGE_STATIC_ENVELOPES] = {
+         "hk-agx3c-static-envelopes", agx3_static_envelopes_spv,
+         sizeof(agx3_static_envelopes_spv),
+         HK_M5_STATIC_ENVELOPES * sizeof(struct hk_m5_static_envelope_task),
+      },
    };
 
-   uint32_t needed_mask = 1u << STAGE_ENVELOPE;
+   uint32_t needed_mask = 0;
    unsigned rounds = 0;
    for (uint32_t i = 0; i < count; ++i) {
-      const bool fused = !items[i].pairs &&
-                         items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+      assert(!static_batch || (!items[i].save && !items[i].retained_offset &&
+                               !items[i].retained_bytes));
+      const bool fused = hk_m5_plan_is_fused(
+         items[i].plan.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, items[i].pairs);
       const unsigned plan_stage = items[i].pairs ? STAGE_PLAN_PAIRS :
                                   (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
-      assert(!items[i].pairs || (!fused && !items[i].save));
+      const bool use_binary_collapse =
+         hk_m5_plan_use_binary_collapse(items[i].plan.build_flags);
+      assert(!items[i].save ||
+             (items[i].plan.build_flags &
+              VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR));
+      assert(!items[i].pairs ||
+             (!fused && !items[i].save && !use_binary_collapse));
       items[i].schedule = hk_m5_schedule_plan(items[i].plan.leaf_bound, fused,
-                                              items[i].save != NULL);
+                                              use_binary_collapse);
       rounds = MAX2(rounds, items[i].schedule.count);
       needed_mask |= (1u << plan_stage) | (1u << node_stage);
    }
 
+   const unsigned envelope_stage =
+      static_batch ? STAGE_STATIC_ENVELOPES : STAGE_ENVELOPE;
+   needed_mask |= 1u << envelope_stage;
    VkPipeline pipeline[STAGE_COUNT] = {0};
    VkPipelineLayout layout[STAGE_COUNT] = {0};
    u_foreach_bit(st, needed_mask) {
@@ -721,7 +854,28 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    }
 
    vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                             pipeline[STAGE_ENVELOPE]);
+                             pipeline[envelope_stage]);
+   if (static_batch) {
+      /* The final plan barrier already published these independent jobs.
+       * Each lane writes the same header, descriptor and status as a single
+       * envelope dispatch. Never merge work across build calls. */
+      for (uint32_t first = 0; first < count;) {
+         struct hk_m5_static_envelope_task tasks[HK_M5_STATIC_ENVELOPES] = {0};
+         const uint32_t n = MIN2(count - first, HK_M5_STATIC_ENVELOPES);
+         for (uint32_t j = 0; j < n; ++j) {
+            const struct hk_m5_build_item *item = &items[first + j];
+            tasks[j].job = item->plan.envelope;
+            tasks[j].status = item->envelope_status;
+         }
+         vk_common_CmdPushConstants(command_buffer, layout[envelope_stage],
+                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(tasks), tasks);
+         hk_cmd_dispatch_unaligned(command_buffer, n, 1, 1);
+         first += n;
+      }
+      return VK_SUCCESS;
+   }
+
    for (uint32_t i = 0; i < count; ++i) {
       const struct hk_agx3_plan_args *args = &items[i].plan;
       const struct hk_m5_envelope_args finish = {
@@ -752,7 +906,7 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
       .envelope_status = envelope_status,
       .save = NULL,
    };
-   return hk_cmd_build_agx3_batch_from_ir(command_buffer, &item, 1);
+   return hk_cmd_build_agx3_batch_from_ir(command_buffer, &item, 1, false);
 }
 
 /* ---------------------------------------------------------------- */
@@ -1806,6 +1960,8 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
+      const bool static_batch =
+         hk_m5_can_batch_static_envelopes(states, build_count);
       uint32_t item_count = 0;
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
@@ -1824,25 +1980,31 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          const VkGeometryTypeKHR geometry_type =
             vk_get_as_geometry_type(state->build_info);
          const bool updatable = flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-         /* Pair static fast builds only when they already require the
-          * multi-dispatch planner. Refit must keep one record per triangle:
-          * shared coordinates at build time can diverge on update. */
-         const bool pairs = state->leaf_node_count >= 16u &&
-            geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-            !updatable &&
-            (!(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) ||
-             layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
+         /* Small static builds stay on the single-workgroup fused planner;
+          * fast builds and updatable structures use binary collapse without
+          * pairing. Refit must keep one record per triangle because shared
+          * coordinates at build time can diverge on update. */
+         const bool pairs = hk_m5_plan_use_pairs(
+            geometry_type, layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES,
+            flags);
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = scratch + state->scratch.header_offset +
                                  sizeof(struct vk_ir_header);
+         /* The IR header is word-aligned. Borrow the unused word after the
+          * indirect dispatch to align the jobs, keeping both status arrays
+          * and the following IR at their original offsets. */
+         static_assert(HK_AGX3_M5_PLAN_TAIL_B >= HK_AGX3_PLAN_ENCODE_DISPATCH +
+                          sizeof(VkDispatchIndirectCommand) + 4,
+                       "static job alignment must fit before node status");
+         const uint64_t plan = static_batch ? ALIGN_POT(encode, UINT64_C(8)) : encode;
          items[item_count++] = (struct hk_m5_build_item){
             .plan = {
                .intermediate_bvh = scratch + state->scratch.ir_offset,
                .header = scratch + state->scratch.header_offset,
-               .nodes = encode + layout.nodes,
-               .jobs = encode + layout.jobs,
-               .envelope = encode + layout.envelope,
-               .state = encode + layout.state,
+               .nodes = plan + layout.nodes,
+               .jobs = plan + layout.jobs,
+               .envelope = plan + layout.envelope,
+               .state = plan + layout.state,
                .output_bvh = hk_as_native_va(dst),
                .root_offset = state->leaf_node_count *
                   hk_agx3_ir_leaf_size(geometry_type),
@@ -1867,8 +2029,8 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          }
       }
       if (item_count) {
-         VkResult result =
-            hk_cmd_build_agx3_batch_from_ir(commandBuffer, items, item_count);
+         VkResult result = hk_cmd_build_agx3_batch_from_ir(
+            commandBuffer, items, item_count, static_batch);
          if (result != VK_SUCCESS)
             vk_command_buffer_set_error(&cmd->vk, result);
       }

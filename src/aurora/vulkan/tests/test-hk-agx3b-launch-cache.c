@@ -29,6 +29,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_agx3b_patch.h"
+#include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -92,11 +93,11 @@ fixture_fini(struct fixture *f)
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
 }
 
-/* 1. Verify HK_G17P_LAUNCH_SLOTS == 32 and VS-mixed FS slot distribution. */
+/* 1. Verify HK_G17P_LAUNCH_SLOTS == 64 and VS-mixed FS slot distribution. */
 static void
 test_launch_slot_hash_distribution(void)
 {
-   static_assert(HK_G17P_LAUNCH_SLOTS == 32, "expected 32 launch slots");
+   static_assert(HK_G17P_LAUNCH_SLOTS == 64, "expected 64 launch slots");
 
    /* One shared linked FS paired with 16 distinct hardware VS variants across
     * common allocation strides must spread across distinct slots instead of
@@ -111,30 +112,30 @@ test_launch_slot_hash_distribution(void)
       4096,
    };
    for (unsigned s = 0; s < ARRAY_SIZE(strides); ++s) {
-      uint32_t seen = 0;
+      uint64_t seen = 0;
       for (unsigned i = 0; i < 16; ++i) {
          const struct hk_shader *vs =
             (const struct hk_shader *)(uintptr_t)(0x7f5500000000ULL +
                                                   i * strides[s]);
          const unsigned slot = hk_g17p_launch_slot_index(shared_fs, vs);
          assert(slot < HK_G17P_LAUNCH_SLOTS);
-         seen |= BITFIELD_BIT(slot);
+         seen |= BITFIELD64_BIT(slot);
       }
       /* At least 10 distinct slots out of 16 draws with the same FS! */
-      assert(util_bitcount(seen) >= 10);
+      assert(util_bitcount64(seen) >= 10);
    }
 
    /* VS stage (hw_vs == NULL): 16 distinct linked_vs pointers also spread well. */
-   uint32_t vs_seen = 0;
+   uint64_t vs_seen = 0;
    for (unsigned i = 0; i < 16; ++i) {
       const struct hk_linked_shader *lvs =
          (const struct hk_linked_shader *)(uintptr_t)(0x7f8800000000ULL +
                                                       i * 192ULL);
       const unsigned slot = hk_g17p_launch_slot_index(lvs, NULL);
       assert(slot < HK_G17P_LAUNCH_SLOTS);
-      vs_seen |= BITFIELD_BIT(slot);
+      vs_seen |= BITFIELD64_BIT(slot);
    }
-   assert(util_bitcount(vs_seen) >= 10);
+   assert(util_bitcount64(vs_seen) >= 10);
 
    printf("PASS test_launch_slot_hash_distribution\n");
 }
@@ -733,10 +734,314 @@ test_g17p_fast_direct_dispatch(void)
    printf("PASS test_g17p_fast_direct_dispatch\n");
 }
 
+/* The texture state a published combined-sampler pointer pair points at. */
+static const uint8_t *
+published_texture(struct hk_cmd_buffer *cmd, uint64_t pointers_va)
+{
+   const uint8_t *map = cmd->uploader.main.map;
+   const uint64_t base = cmd->uploader.main.base;
+   uint64_t texture;
+   memcpy(&texture, map + (pointers_va - base), sizeof(texture));
+   assert(!(texture & (HK_G17P_TEXTURE_STATE_ALIGN - 1)));
+   return map + (texture - base);
+}
+
+/* An identical program alone does not prove a hit. The slow path can reuse
+ * that program too, but it would have to repopulate the admission memo. */
+static void
+check_fragment_replay(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                      struct hk_linked_shader *linked,
+                      enum hk_g17p_range_source source)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[1];
+   const uint64_t program = hk_upload_usc_words(cmd, fs, linked);
+   assert(program && hk_g17p_launch_slot_valid(gfx, 1, slot));
+   assert(gfx->g17p_launch[1][slot].source[0] == source);
+   const unsigned programs = cmd->ioto.programs;
+   const unsigned offset = cmd->uploader.main.offset;
+   cached->admit.s = NULL;
+   assert(hk_upload_usc_words(cmd, fs, linked) == program);
+   assert(!cached->admit.s && cmd->ioto.programs == programs);
+   assert(cmd->uploader.main.offset == offset);
+}
+
+static void
+test_fragment_range_replay(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[1];
+   const uint64_t base = UINT64_C(0x1000000000);
+   f.dev.dev.shader_base = base;
+   f.dev.dev.params.num_clusters_total = 1;
+   struct agx_va code = {.addr = base + 0x40000, .size_B = 4096};
+   struct agx_va arena = {.addr = base + 0x20000, .size_B = 16384};
+   struct agx_bo shader_bo = {
+      .dev = &f.dev.dev, .va = &code, .size = code.size_B, .refcnt = 1,
+   };
+   struct agx_bo arena_bo = {
+      .dev = &f.dev.dev, .va = &arena, .size = arena.size_B, .refcnt = 1,
+   };
+   util_dynarray_init(&cmd->large_bos, NULL);
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo, .map = calloc(1, arena.size_B),
+      .base = arena.addr, .capacity = arena.size_B,
+   };
+   cmd->uploader.main.map = calloc(1, 16384);
+   cmd->uploader.main.base = 0x100000;
+   cmd->uploader.main.capacity = 16384;
+   gfx->shaders[MESA_SHADER_VERTEX] =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, false));
+   assert(cmd->ioto.map && cmd->uploader.main.map &&
+          gfx->shaders[MESA_SHADER_VERTEX]);
+   gfx->shaders[MESA_SHADER_VERTEX]->vk.stage = MESA_SHADER_VERTEX;
+   gfx->root = 0x800000;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32, .sample_size_B = 8, .nr_samples = 1,
+   };
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = &shader_bo;
+   linked.b.entry_offset = 0x280;
+   linked.b.size = 256;
+   linked.b.nr_gprs = 16;
+   linked.b.g17p_compiler_d_valid = true;
+   linked.b.g17p_compiler_d = 16;
+   linked.b.g17p_colour_classes = 1;
+   const unsigned slot = hk_g17p_launch_slot_index(&linked, hk_bound_hw_vs(gfx));
+   struct hk_shader fs = {0};
+   fs.info.stage = fs.b.info.stage = MESA_SHADER_FRAGMENT;
+   fs.info.agx3_root_uniform = 12;
+   fs.info.agx3_combined_sampler_valid = true;
+   fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
+   struct hk_descriptor_set_layout layout = {.native_sampler_indices = true};
+   uint8_t data[64] = {0};
+   struct hk_descriptor_set set = {
+      .layout = &layout, .mapped_ptr = data, .addr = 0x300008, .size = sizeof(data),
+   };
+   desc->sets[0] = &set;
+   desc->root.sets[0] = set.addr;
+   f.dev.samplers.table.bo = &shader_bo;
+   f.dev.samplers.table.alloc = 16;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+
+   /* Misaligned texture state is a copy. Same addresses, different bytes. */
+   const uint64_t old = cached->loader_ranges[0].address;
+   data[0] = 42;
+   set.update_seq++;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+   const uint64_t updated = cached->loader_ranges[0].address;
+   assert(updated != old);
+   const uint8_t *map = cmd->uploader.main.map;
+   uint64_t texture;
+   memcpy(&texture, map + (updated - cmd->uploader.main.base), sizeof(texture));
+   assert(map[texture - cmd->uploader.main.base] == 42);
+
+   /* Another set at the same address re-records the launch, but its bytes
+    * are the ones copied, so the copy is reused. */
+   struct hk_descriptor_set other = set;
+   desc->sets[0] = &other;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+   assert(gfx->g17p_launch[1][slot].sampler_set == &other);
+   assert(cached->loader_ranges[0].address == updated);
+   desc->root.sets[0] = other.addr = 0x400000;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+   assert(gfx->g17p_launch[1][slot].sampler_set_addr == other.addr);
+   desc->uab_sets_mask = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+   desc->uab_sets_mask = 0;
+   desc->sets[0] = NULL;
+   struct hk_push_descriptor_set push = {0};
+   desc->push[0] = &push;
+   desc->push_active = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+   desc->push_active = 0;
+   desc->push[0] = NULL;
+
+   /* Two sampled descriptors; the shader samples the second, whose texture
+    * word at byte 72 is misaligned. Its copy is reused while the 72 bytes it
+    * was made from are unchanged: after a write to the first descriptor,
+    * and from collection to collection with set 0 pushed. A changed texture
+    * word or software field makes a new copy. */
+   {
+      const unsigned tex_B = sizeof(struct hk_sampled_image_descriptor);
+      const uint16_t sampler_index = 1;
+      uint8_t pair[2 * sizeof(struct hk_sampled_image_descriptor)];
+      for (unsigned i = 0; i < sizeof(pair); ++i)
+         pair[i] = i;
+      memcpy(pair + tex_B + 40, &sampler_index, sizeof(sampler_index));
+      struct hk_descriptor_set two = {
+         .layout = &layout, .mapped_ptr = pair, .addr = 0x380000,
+         .size = sizeof(pair),
+      };
+      desc->sets[0] = &two;
+      desc->root.sets[0] = two.addr;
+      fs.info.agx3_combined_sampler.texture_offset_B = tex_B;
+      fs.info.agx3_combined_sampler.sampler_index_offset_B = tex_B + 40;
+
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      const uint64_t first = cached->loader_ranges[0].address;
+      assert(!memcmp(published_texture(cmd, first), pair + tex_B, tex_B));
+
+      unsigned programs = cmd->ioto.programs;
+      unsigned offset = cmd->uploader.main.offset;
+      pair[4] ^= 0xff;
+      two.update_seq++;
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      assert(gfx->g17p_launch[1][slot].sampler_update_seq == two.update_seq);
+      assert(cached->loader_ranges[0].address == first);
+      assert(cmd->ioto.programs == programs);
+      assert(cmd->uploader.main.offset == offset);
+
+      /* A software field past the texture word, read by descriptor crawls. */
+      pair[tex_B + 60] ^= 0xff;
+      two.update_seq++;
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      const uint64_t field = cached->loader_ranges[0].address;
+      assert(field != first);
+      assert(!memcmp(published_texture(cmd, field), pair + tex_B, tex_B));
+
+      pair[tex_B + 4] ^= 0xff;
+      two.update_seq++;
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      const uint64_t word = cached->loader_ranges[0].address;
+      assert(word != field && word != first);
+      assert(!memcmp(published_texture(cmd, word), pair + tex_B, tex_B));
+
+      struct hk_push_descriptor_set *pushed = calloc(1, sizeof(*pushed));
+      assert(pushed && sizeof(pushed->data) >= sizeof(pair));
+      memcpy(pushed->data, pair, sizeof(pair));
+      desc->sets[0] = NULL;
+      desc->push[0] = pushed;
+      desc->push_active = 1;
+      desc->root.sets[0] = 0x390000;
+      assert(hk_upload_usc_words(cmd, &fs, &linked));
+      assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+      const uint64_t push_first = cached->loader_ranges[0].address;
+      assert(!memcmp(published_texture(cmd, push_first), pair + tex_B, tex_B));
+      programs = cmd->ioto.programs;
+      offset = cmd->uploader.main.offset;
+      for (unsigned i = 0; i < 4; ++i) {
+         pushed->data[i] ^= 0xff;
+         assert(hk_upload_usc_words(cmd, &fs, &linked));
+         assert(cached->loader_ranges[0].address == push_first);
+      }
+      assert(cmd->ioto.programs == programs);
+      assert(cmd->uploader.main.offset == offset);
+      pushed->data[tex_B + 60] ^= 0xff;
+      assert(hk_upload_usc_words(cmd, &fs, &linked));
+      const uint64_t push_field = cached->loader_ranges[0].address;
+      assert(push_field != push_first);
+      assert(!memcmp(published_texture(cmd, push_field),
+                     pushed->data + tex_B, tex_B));
+
+      desc->push_active = 0;
+      desc->push[0] = NULL;
+      free(pushed);
+      desc->sets[0] = NULL;
+      desc->root.sets[0] = other.addr;
+      fs.info.agx3_combined_sampler.texture_offset_B = 0;
+      fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
+      hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   }
+
+   /* Preserve the tile layout and spill flag but change attachment data. */
+   fs.info.agx3_combined_sampler_valid = false;
+   linked.g17p_emrt_heap_base = 8;
+   f.dev.sampled_images.base_va = 0x500000;
+   f.dev.rodata.indexed_heap_pointers = 0x600000;
+   struct hk_image_view view = {0};
+   view.planes[0].emrt_pbe_valid = true;
+   view.planes[0].emrt_read_heap_index = 1;
+   gfx->render.color_att_count = 1;
+   gfx->render.color_att[0].iview = &view;
+   gfx->render.tilebuffer.spilled[0] = true;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_SPILLED_RTS);
+   const uint64_t spill = cached->loader_ranges[0].address;
+   view.planes[0].emrt_read_heap_index++;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_SPILLED_RTS);
+   assert(cached->loader_ranges[0].address != spill);
+   assert(cached->loader_ranges[0].address == gfx->g17p_spilled_rt_descs.pointer);
+
+   /* Rounded end at byte 12, then a new dynamic offset, a moved split,
+    * fully out of bounds, and finally a full span. */
+   gfx->render.tilebuffer.spilled[0] = false;
+   linked.g17p_emrt_heap_base = 0;
+   fs.b.info.agx3_uniform_dma_count = 1;
+   fs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER, .pointer = fs.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 4, .dest = 32, .halfs = 8,
+   };
+   struct hk_buffer_address *buf = &desc->root.dynamic_buffers[0];
+   *buf = (struct hk_buffer_address){.base_addr = 0x700000, .size = 9};
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(gfx->g17p_launch[1][slot].reads_dynbuf);
+   assert(cached->loader_ranges[0].size_halfs == 4);
+   assert(cached->loader_ranges[1].start_halfs == 36);
+   assert(cached->loader_ranges[1].address == AGX_ZERO_PAGE_ADDRESS);
+   buf->base_addr += 256;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(cached->loader_ranges[0].address == buf->base_addr + 4);
+   desc->uab_sets_mask = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+   desc->uab_sets_mask = 0;
+   buf->size = 13;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(cached->loader_ranges[0].size_halfs == 6);
+   assert(cached->loader_ranges[1].start_halfs == 38);
+   buf->size = 4;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_ZERO);
+   assert(cached->loader_ranges[0].address == AGX_ZERO_PAGE_ADDRESS);
+   assert(cached->loader_ranges[0].size_halfs == 8);
+   buf->size = 20;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER);
+   assert(cached->loader_ranges[0].address == buf->base_addr + 4);
+
+   /* A static set DMA is re-read on replay, including in-place updates. */
+   hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   fs.b.info.agx3_uniform_dma[0].pointer += 4;
+   fs.b.info.agx3_uniform_dma[0].descriptor_B = 0;
+   desc->sets[0] = &other;
+   buf->size = 8;
+   memcpy(data, buf, sizeof(*buf));
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(gfx->g17p_launch[1][slot].set_mask == 1);
+   buf->base_addr += 256;
+   memcpy(data, buf, sizeof(*buf));
+   other.update_seq++;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(cached->loader_ranges[0].address == buf->base_addr + 4);
+   desc->uab_sets_mask = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked);
+   util_dynarray_fini(&cmd->large_bos);
+   free(cmd->retained_set);
+   free(gfx->shaders[MESA_SHADER_VERTEX]);
+   free(cmd->ioto.map);
+   free(cmd->uploader.main.map);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
    test_launch_slot_hash_distribution();
+   test_fragment_range_replay();
    test_secondary_cb_invalidation_preservation();
    test_xfer_draw_early_exit();
    test_g17p_fast_direct_dispatch();

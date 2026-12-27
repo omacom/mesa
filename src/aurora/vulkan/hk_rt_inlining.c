@@ -2,11 +2,14 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_rt_inlining.h"
+#include "hk_nir_lower_softfloat64.h"
 #include "compiler/nir/nir.h"
 #include "util/hash_table.h"
 
+/* With `float64`, count only the instructions lowered to soft-float64. */
 static uint64_t
-expanded_size(nir_function *function, struct hash_table *sizes, uint32_t limit)
+expanded_size(nir_function *function, struct hash_table *sizes, uint32_t limit,
+              bool float64)
 {
    struct hash_entry *entry = _mesa_hash_table_search(sizes, function);
    if (entry)
@@ -19,9 +22,10 @@ expanded_size(nir_function *function, struct hash_table *sizes, uint32_t limit)
    uint64_t size = 0;
    nir_foreach_block(block, function->impl) {
       nir_foreach_instr(instr, block) {
-         ++size;
+         size += float64 ? hk_nir_instr_uses_float64(instr) : 1;
          if (instr->type == nir_instr_type_call)
-            size += expanded_size(nir_instr_as_call(instr)->callee, sizes, limit);
+            size += expanded_size(nir_instr_as_call(instr)->callee, sizes,
+                                  limit, float64);
          if (size > limit)
             return (uint64_t)limit + 1;
       }
@@ -31,14 +35,33 @@ expanded_size(nir_function *function, struct hash_table *sizes, uint32_t limit)
    return size;
 }
 
-bool
-hk_rt_inlining_fits(nir_shader *shader, uint32_t limit)
+static bool
+expansion_fits(nir_shader *shader, uint32_t limit, bool float64)
 {
    struct hash_table *sizes = _mesa_pointer_hash_table_create(NULL);
    if (!sizes)
       return false;
    uint64_t size = expanded_size(nir_shader_get_entrypoint(shader)->function,
-                                 sizes, limit);
+                                 sizes, limit, float64);
    _mesa_hash_table_destroy(sizes, NULL);
    return size <= limit;
+}
+
+bool
+hk_rt_inlining_fits(nir_shader *shader, uint32_t limit)
+{
+   return expansion_fits(shader, limit, false);
+}
+
+bool
+hk_rt_inlining_copies_float64(nir_shader *shader)
+{
+   uint32_t once = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            once += hk_nir_instr_uses_float64(instr);
+      }
+   }
+   return once && !expansion_fits(shader, once, true);
 }

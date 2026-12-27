@@ -45,25 +45,6 @@ struct agx3_g17p_native_compute_program_desc {
    bool ordering_memory_scope;
 };
 
-struct agx3_g17s_minimal_compute_program_desc {
-   uint64_t program_va;
-   uint64_t shader_va;
-
-   /* Exact ProgramVariantESLState UniformData/loadFromUserBuffer inputs for
-    * the witnessed root-uniform pointer.  These names preserve the Apple
-    * call ABI: destination/count are the values at UniformData +0x30/+0x38,
-    * and temporary_base is loadFromUserBuffer's final argument. */
-   struct {
-      uint32_t user_buffer_binding;
-      uint32_t byte_offset;
-      uint32_t uniform_data_destination;
-      uint32_t uniform_data_count;
-      uint32_t temporary_base;
-   } root_uniform;
-
-   struct agx3_cdm_direct_template_sources launch_sources;
-};
-
 /* Flat, pointer-free state needed after the Ioto bytes have been uploaded. */
 struct agx3_compute_program {
    enum agx_chip chip;
@@ -83,11 +64,6 @@ struct agx3_compute_program {
     * HAL200 layout, which carries template word 1 (thread-invariant spill),
     * instead of the legacy G15 layout. The device sets it per dispatch. */
    bool g15_hal200_launch;
-
-   /* Only the live G17S minimal-resource preparation path sets this.  Keep
-    * research composers and the zero-relocation witness out of a command
-    * stream even when their launch metadata is otherwise encodable. */
-   bool g17s_minimal_live_admitted;
 };
 
 /* Caller-owned CPU mapping of one GPU allocation.  Apple writes the dynamic
@@ -100,9 +76,6 @@ struct agx3_compute_program_upload {
    size_t capacity;
    uint64_t gpu_va;
 };
-
-#define AGX3_G17S_MINIMAL_COMPUTE_DISPATCH_SIZE \
-   (AGX3_CDM_DIRECT_LAUNCH_SIZE + 4u)
 #define AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE \
    (AGX3_CDM_DIRECT_LAUNCH_SIZE + 4u)
 #define AGX3_G17G_NATIVE_COMPUTE_DISPATCH_SIZE \
@@ -171,6 +144,10 @@ bool agx3_compute_program_prepare(const struct agx3_compute_program_desc *desc,
 bool agx3_g17g_native_compute_program_bind(
    const struct agx3_g17p_native_compute_program_desc *desc,
    struct agx3_compute_program *program);
+bool agx3_g17g_native_compute_dispatch_append_ex(
+   const struct agx3_compute_program *program,
+   const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   bool flush_memory, struct agx3_compute_dispatch_sink *sink);
 bool agx3_g17g_native_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
@@ -252,52 +229,6 @@ bool agx3_g17p_native_indirect_compute_launch_append_bare(
 bool agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
-   struct agx3_compute_dispatch_sink *sink);
-
-/* Join the exact 194-byte G17S minimal Ioto witness to its native direct-launch
- * template.  The root-uniform source must match Apple's independently traced
- * buffer(1), offset-zero load into temporary base zero.  Its result is loaded
- * at half24 and copied to CProg half8.  This template form intentionally
- * retains Apple's zero runtime relocations and does not admit a live frontend
- * path. */
-bool agx3_g17s_minimal_compute_program_prepare(
-   const struct agx3_g17s_minimal_compute_program_desc *desc, void *output,
-   size_t capacity, size_t *written, struct agx3_compute_program *program);
-
-/* Exact mapped-allocation handoff for the G17S witness.  Both cpu and gpu_va
- * must identify the beginning of the same 64-byte-aligned allocation, and
- * gpu_va must equal desc->program_va.  No sibling target is admitted.  The
- * mapped bytes, *written and *program are unchanged on every failure.  This
- * does not patch the live gather or root-uniform addresses. */
-bool agx3_g17s_minimal_compute_program_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program);
-
-/* G17S-only live-resource handoff.  This is the exact direct-enqueue contract
- * recovered for the minimal witness: the mapped program allocation is joined
- * to the secondary gather allocation VA and UserComputeArgumentTable GPU VA
- * entry 1 and the constructor-owned absolute UniformData source VA.
- * loadImmediateUserBuffer passes the same kind-3 Register zero to the pointer
- * load and the leading COPY pair, so no separate hardware entry seed is
- * required.  The mapping, *written and *program are unchanged on failure. */
-bool agx3_g17s_minimal_compute_program_live_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program);
-
-bool agx3_g17s_minimal_compute_dispatch_ready(enum agx_chip chip);
-
-/* Append the live-admitted program's canonical 40-byte direct launch and the
- * exact four-byte strong post-dispatch barrier.  sink and sink->length are
- * unchanged on every failure; sibling chips and non-live program provenance
- * are rejected. */
-bool agx3_g17s_minimal_compute_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
    struct agx3_compute_dispatch_sink *sink);
 
 /*

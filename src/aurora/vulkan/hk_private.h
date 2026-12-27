@@ -23,6 +23,9 @@
 #define HK_MIN_SSBO_ALIGNMENT            4
 #define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
 #define HK_MIN_UBO_ALIGNMENT             64
+/* A uniform buffer may start at any vec4. Keep allocation, descriptor
+ * placement and robust range rounding at their existing 64-byte granule. */
+#define HK_MIN_UBO_OFFSET_ALIGNMENT      16
 
 static inline uint32_t
 hk_min_ssbo_alignment(const struct agx_device *dev)
@@ -236,8 +239,8 @@ hk_gen1_as_enabled(const struct agx_device *dev)
  * device. Every feature here is advertised only with the ray-tracing
  * extensions. G16S also admits an AS-only device without traversal state.
  *
- * Shaders compiled for the two kinds of device differ, so this is part of
- * every shader cache key (HK_FEAT_RAY_TRACING). */
+ * HK_FEAT_RAY_TRACING distinguishes shader cache keys when the device's
+ * traversal state can affect lowering. */
 static inline bool
 hk_rt_features_enabled(const struct vk_features *f)
 {

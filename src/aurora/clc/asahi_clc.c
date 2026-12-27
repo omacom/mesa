@@ -18,6 +18,7 @@
 #include "nir_precompiled.h"
 #include "shader_enums.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -25,7 +26,13 @@
 #include <unistd.h>
 #include "util/macros.h"
 #include "util/set.h"
+#include "util/u_atomic.h"
+#include "util/u_cpu_detect.h"
+#include "util/u_dynarray.h"
 #include <sys/mman.h>
+#include <sys/wait.h>
+
+#define MAX_WORKERS 64
 
 const char *targets[] = {"g13g", "g13x", "g17p", "g15s", "g15g", "g16g",
                          "g17g", "g18g"};
@@ -83,13 +90,6 @@ static bool
 target_is_native_agx3(const char *target)
 {
    return agx_chip_native_agx3(target_chip(target));
-}
-
-/* Whether a target runs the native AGX3 path with the HAL200 command stream. */
-static bool
-target_is_native_hal200(const char *target)
-{
-   return agx_chip_native_hal200(target_chip(target));
 }
 
 /* Whether a target executes AGX3 code. */
@@ -349,6 +349,8 @@ target_supports_program(const char *target, const nir_function *func)
 {
    if (!strcmp(func->name, "libagx_ax03_decode_y") ||
        !strcmp(func->name, "libagx_ax03_decode_uv") ||
+       !strcmp(func->name, "libagx_ax12_decode_y") ||
+       !strcmp(func->name, "libagx_ax12_decode_uv") ||
        !strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
        !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
@@ -385,9 +387,10 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_fill_uint4") ||
           !strcmp(func->name, "libagx_gen1_as_property") ||
           !strcmp(func->name, "libagx_gen1_as_copy") ||
-          /* Native HAL200 Gen1 AS copies relocate child slots and then
-           * restore the instance-record slots which can resemble node markers. */
-          (target_is_native_hal200(target) &&
+          /* Native AGX3 Gen1 AS copies/compactions/serializations relocate
+           * child slots and then restore the instance-record slots which can
+           * resemble node markers. */
+          (target_is_native_agx3(target) &&
            (!strcmp(func->name, "libagx_gen1_as_rebase") ||
             !strcmp(func->name, "libagx_gen1_as_restore_records"))) ||
           !strcmp(func->name, "libagx_gen1_as_serialize") ||
@@ -437,11 +440,16 @@ target_supports_program(const char *target, const nir_function *func)
            * into the mesh dispatch record and the draw's execute word. */
           (!strcmp(target, "g17g") &&
            !strcmp(func->name, "libagx_m5_task_dispatch")) ||
-          /* GEN1 native AGX3 software task draws: one invocation of constant
-           * loads, a heap allocation and global stores into the task record. */
+          /* Software task setup (GEN1 native AGX3 task draws and M5/GEN1
+           * conservative mesh+task draws): one invocation of constant loads,
+           * a heap allocation and global stores into the task record. */
+          !strcmp(func->name, "libagx_task_setup") ||
+          !strcmp(func->name, "libagx_mesh_conservative_prep") ||
+          !strcmp(func->name, "libagx_mesh_conservative_prep_batch") ||
+          !strcmp(func->name, "libagx_mesh_conservative_finish") ||
+          !strcmp(func->name, "libagx_mesh_conservative_finish_batch") ||
           (target_is_native_agx3(target) &&
-           (!strcmp(func->name, "libagx_task_setup") ||
-            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
+           !strcmp(func->name, "libagx_g17p_patch_mesh_skip")) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||
@@ -598,6 +606,321 @@ load_kernel_input(nir_builder *b, unsigned num_components, unsigned bit_size,
    return nir_load_preamble(b, num_components, bit_size, .base = offset_B / 2);
 }
 
+/* What compiling one variant of a kernel for every target produced. */
+struct variant_result {
+   /* Where its binaries are in the output of the worker that compiled it */
+   long offset, size;
+   unsigned worker;
+
+   /* Bit t: target_omits_refused_program() let targets[t] go without. */
+   uint32_t omitted;
+   unsigned nr_g18g;
+   bool has_atomic;
+};
+
+struct variant_job {
+   nir_function *func;
+   struct nir_precomp_layout layout;
+   unsigned variant;
+};
+
+/* State the workers share with the parent */
+struct shared_state {
+   uint32_t next_job;
+   uint32_t failed;
+   struct variant_result results[];
+};
+
+static bool
+compile_variant(FILE *fp_c, const nir_shader *nir_lib,
+                const struct nir_precomp_opts *opt,
+                const struct variant_job *job, struct variant_result *res)
+{
+   nir_function *libfunc = job->func;
+   const struct nir_precomp_layout layout = job->layout;
+   const unsigned v = job->variant;
+
+   nir_shader *s = nir_precompiled_build_variant(
+      libfunc, MESA_SHADER_COMPUTE, v, &agx_nir_options, opt,
+      load_kernel_input);
+
+   nir_link_shader_functions(s, nir_lib);
+   NIR_PASS(_, s, nir_inline_functions);
+   nir_remove_non_entrypoints(s);
+   NIR_PASS(_, s, nir_opt_deref);
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   NIR_PASS(_, s, nir_remove_dead_derefs);
+   NIR_PASS(_, s, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+   NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
+            nir_var_shader_temp | nir_var_function_temp,
+            glsl_get_cl_type_size_align);
+
+   NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+            glsl_get_cl_type_size_align);
+
+   NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
+            nir_address_format_62bit_generic);
+
+   agx_preprocess_nir(s);
+
+   NIR_PASS(_, s, nir_opt_deref);
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   NIR_PASS(_, s, nir_lower_explicit_io,
+            nir_var_shader_temp | nir_var_function_temp |
+               nir_var_mem_shared | nir_var_mem_global,
+            nir_address_format_62bit_generic);
+
+   bool has_atomic = false;
+   nir_shader_intrinsics_pass(s, gather_atomic_info, nir_metadata_all,
+                              &has_atomic);
+   res->has_atomic = has_atomic;
+   if (has_atomic) {
+      libfunc->pass_flags |= BITFIELD_BIT(v);
+   }
+
+   foreach_target(target)
+   {
+      if (!target_supports_program(*target, libfunc))
+         continue;
+
+      /* Skip unused variants */
+      if (strcmp(*target, remap_variant(libfunc, v, *target)))
+         continue;
+
+      struct agx_shader_part compiled;
+      bool is_helper = !strcmp(libfunc->name, "libagx_helper");
+      struct agx_shader_key key = {
+         .promote_constants = !is_helper,
+
+         /* Most of the internal programs don't use textures at all, but
+          * the few that do are exclusively bindless, so we want to
+          * promote their access.
+          */
+         .promote_textures = true,
+
+         .reserved_preamble = layout.size_B / 2,
+         .is_helper = is_helper,
+         .no_preamble = target_is_agx3(*target),
+
+         /* AGX3 has a smaller register file than AGX2, so the largest
+          * kernels spill to thread-private storage like API shaders.
+          * G18G's profile cannot launch a spilling kernel, but letting
+          * the allocator spill turns "does not fit" into a scratch size
+          * checked below rather than an unspillable-shader assert.
+          */
+         .has_scratch = target_is_agx3(*target),
+      };
+
+      agx_device_key_set_target(&key.dev, target_chip(*target));
+
+      if (has_atomic) {
+         key.dev.needs_g13x_coherency =
+            u_tristate_make(!strcmp(*target, "g13x"));
+      }
+
+      nir_shader *clone = nir_shader_clone(NULL, s);
+
+      if (key.dev.encoding != AGX_ISA_ENCODING_AGX2) {
+         NIR_PASS(_, clone, nir_shader_intrinsics_pass,
+                  rebase_preamble_for_agx3, nir_metadata_all, NULL);
+         NIR_PASS(_, clone, nir_shader_alu_pass,
+                  lower_g17p_interleave, nir_metadata_control_flow,
+                  NULL);
+         key.reserved_preamble += AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
+      }
+
+      if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
+          !strcmp(libfunc->name, "libagx_agx3_decompress")) {
+         key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
+         NIR_PASS(_, clone, nir_shader_intrinsics_pass,
+                  lower_m5_decompress_load, nir_metadata_none, NULL);
+      }
+
+      uint16_t printf_uniform = 0;
+      if (target_is_agx3(*target)) {
+         /* Both frontends publish the allocator-owned printf buffer.
+          * Keep that runtime ABI instead of dropping kernel assertions
+          * as upstream did before this branch supplied the address. */
+         bool uses_printf = false;
+         nir_shader_intrinsics_pass(clone, uses_printf_address,
+                                    nir_metadata_all, &uses_printf);
+
+         if (uses_printf) {
+            /* A 64-bit uniform address must start on a whole dword
+             * of halves.
+             */
+            unsigned base_halfs = AGX_ABI_AGX3_PRECOMP_ARG_HALFS +
+               ALIGN_POT(layout.size_B, 8) / 2;
+            printf_uniform = base_halfs;
+            key.reserved_preamble = base_halfs + 4;
+
+            NIR_PASS(_, clone, nir_shader_intrinsics_pass,
+                     lower_printf_address_to_uniform,
+                     nir_metadata_control_flow, &base_halfs);
+         }
+      }
+      extern const char *agx_last_compile_refusal(void);
+      bool compiled_ok = agx_compile_shader_nir(clone, &key, &compiled);
+      const char *refusal =
+         compiled_ok ? NULL : agx_last_compile_refusal();
+      if (compiled_ok && !strcmp(*target, "g18g") &&
+          compiled.info.scratch_size) {
+         refusal = ralloc_asprintf(clone, "needs %u B of scratch",
+                                   compiled.info.scratch_size);
+         free(compiled.binary);
+         compiled_ok = false;
+      }
+      if (!compiled_ok) {
+         if (!target_omits_refused_program(*target, libfunc->name)) {
+            fprintf(stderr, "Failed to compile %s for %s: %s\n",
+                    libfunc->name, *target, refusal);
+            ralloc_free(clone);
+            ralloc_free(s);
+         return false;
+         }
+         fprintf(stderr, "asahi_clc: %s variant %u left NULL for %s: %s\n",
+                 libfunc->name, v, *target,
+                 refusal ? refusal : "refused");
+         res->omitted |= BITFIELD_BIT(target - targets);
+         ralloc_free(clone);
+         continue;
+      }
+      if (!strcmp(*target, "g18g"))
+         res->nr_g18g++;
+      if (!print_shader(fp_c, libfunc->name, *target, v, &compiled,
+                        printf_uniform)) {
+         free(compiled.binary);
+         ralloc_free(clone);
+         ralloc_free(s);
+         return false;
+      }
+      free(compiled.binary);
+      ralloc_free(clone);
+
+      assert((compiled.info.scratch_size == 0 ||
+              target_is_agx3(*target)) &&
+             "only AGX3 internal shaders spill");
+
+      assert(compiled.info.preamble_scratch_size == 0 &&
+             "internal shader preambles do not spill");
+   }
+
+   ralloc_free(s);
+   return true;
+}
+
+static bool
+run_worker(FILE *fp, unsigned worker, const nir_shader *nir,
+           const struct nir_precomp_opts *opt, const struct variant_job *jobs,
+           unsigned nr_jobs, struct shared_state *shared)
+{
+   while (!p_atomic_read(&shared->failed)) {
+      unsigned i = p_atomic_inc_return(&shared->next_job) - 1;
+      if (i >= nr_jobs)
+         break;
+
+      struct variant_result *res = &shared->results[i];
+      res->worker = worker;
+      res->offset = ftell(fp);
+      if (res->offset < 0 || !compile_variant(fp, nir, opt, &jobs[i], res))
+         return false;
+      res->size = ftell(fp) - res->offset;
+   }
+
+   return fflush(fp) == 0 && !ferror(fp);
+}
+
+static bool
+copy_range(FILE *dst, FILE *src, long offset, long size)
+{
+   char buf[65536];
+
+   if (fseek(src, offset, SEEK_SET))
+      return false;
+
+   while (size > 0) {
+      size_t n = fread(buf, 1, MIN2(size, (long)sizeof(buf)), src);
+      if (!n || fwrite(buf, 1, n, dst) != n)
+         return false;
+      size -= n;
+   }
+   return true;
+}
+
+/* Compile every job on all available CPUs and write the binaries to fp_c in
+ * job order, so the output does not depend on the number of CPUs.
+ *
+ * The workers are processes because the compiler and ralloc trees hanging off
+ * the library shader are not safe to share between threads. */
+static bool
+compile_variants(FILE *fp_c, const nir_shader *nir,
+                 const struct nir_precomp_opts *opt,
+                 const struct variant_job *jobs, unsigned nr_jobs,
+                 struct shared_state *shared)
+{
+   unsigned nr_workers = CLAMP(util_get_cpu_caps()->nr_cpus, 1, MAX_WORKERS);
+   nr_workers = MIN2(nr_workers, MAX2(nr_jobs, 1));
+
+   FILE *out[MAX_WORKERS] = {NULL};
+   pid_t pids[MAX_WORKERS];
+   unsigned nr_started = 0;
+   bool ok = true;
+
+   /* Or each worker would write the parent's buffered output again. */
+   fflush(NULL);
+
+   for (unsigned w = 0; w < nr_workers; ++w) {
+      out[w] = tmpfile();
+      pids[w] = out[w] ? fork() : -1;
+      if (pids[w] < 0) {
+         perror("asahi_clc: failed to start a worker");
+         p_atomic_set(&shared->failed, 1);
+         if (out[w])
+            fclose(out[w]);
+         ok = false;
+         break;
+      }
+      if (pids[w] == 0) {
+         bool worker_ok =
+            run_worker(out[w], w, nir, opt, jobs, nr_jobs, shared);
+         if (!worker_ok)
+            p_atomic_set(&shared->failed, 1);
+         fflush(stderr);
+         _exit(worker_ok ? 0 : 1);
+      }
+      nr_started++;
+   }
+
+   for (unsigned w = 0; w < nr_started; ++w) {
+      int status;
+      pid_t pid;
+      do {
+         pid = waitpid(pids[w], &status, 0);
+      } while (pid < 0 && errno == EINTR);
+
+      if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+         if (pid >= 0 && WIFSIGNALED(status))
+            fprintf(stderr, "asahi_clc: a worker died with signal %d\n",
+                    WTERMSIG(status));
+         p_atomic_set(&shared->failed, 1);
+         ok = false;
+      }
+   }
+
+   for (unsigned i = 0; ok && i < nr_jobs; ++i) {
+      const struct variant_result *res = &shared->results[i];
+      ok = copy_range(fp_c, out[res->worker], res->offset, res->size);
+      if (!ok)
+         fprintf(stderr, "asahi_clc: failed to collect the binaries\n");
+   }
+
+   for (unsigned w = 0; w < nr_started; ++w)
+      fclose(out[w]);
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -656,183 +979,57 @@ main(int argc, char **argv)
       _mesa_set_create(mem_ctx, _mesa_hash_string, _mesa_key_string_equal);
    unsigned nr_compiled = 0;
 
+   struct util_dynarray jobs;
+   util_dynarray_init(&jobs, mem_ctx);
+
    nir_foreach_entrypoint(libfunc, nir) {
       libfunc->pass_flags = 0;
       struct nir_precomp_layout layout =
          nir_precomp_derive_layout(&opt, libfunc);
-      unsigned nr_vars = nir_precomp_nr_variants(libfunc);
 
       nir_precomp_print_layout_struct(fp_h, &opt, libfunc);
 
-      for (unsigned v = 0; v < nr_vars; ++v) {
-         nir_shader *s = nir_precompiled_build_variant(
-            libfunc, MESA_SHADER_COMPUTE, v, &agx_nir_options, &opt,
-            load_kernel_input);
-
-         nir_link_shader_functions(s, nir);
-         NIR_PASS(_, s, nir_inline_functions);
-         nir_remove_non_entrypoints(s);
-         NIR_PASS(_, s, nir_opt_deref);
-         NIR_PASS(_, s, nir_lower_vars_to_ssa);
-         NIR_PASS(_, s, nir_remove_dead_derefs);
-         NIR_PASS(_, s, nir_remove_dead_variables,
-                  nir_var_function_temp | nir_var_shader_temp, NULL);
-         NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
-                  nir_var_shader_temp | nir_var_function_temp,
-                  glsl_get_cl_type_size_align);
-
-         NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
-                  glsl_get_cl_type_size_align);
-
-         NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
-                  nir_address_format_62bit_generic);
-
-         agx_preprocess_nir(s);
-
-         NIR_PASS(_, s, nir_opt_deref);
-         NIR_PASS(_, s, nir_lower_vars_to_ssa);
-         NIR_PASS(_, s, nir_lower_explicit_io,
-                  nir_var_shader_temp | nir_var_function_temp |
-                     nir_var_mem_shared | nir_var_mem_global,
-                  nir_address_format_62bit_generic);
-
-         bool has_atomic = false;
-         nir_shader_intrinsics_pass(s, gather_atomic_info, nir_metadata_all,
-                                    &has_atomic);
-         if (has_atomic) {
-            libfunc->pass_flags |= BITFIELD_BIT(v);
-         }
-
-         foreach_target(target)
-         {
-            if (!target_supports_program(*target, libfunc))
-               continue;
-
-            /* Skip unused variants */
-            if (strcmp(*target, remap_variant(libfunc, v, *target)))
-               continue;
-
-            struct agx_shader_part compiled;
-            bool is_helper = !strcmp(libfunc->name, "libagx_helper");
-            struct agx_shader_key key = {
-               .promote_constants = !is_helper,
-
-               /* Most of the internal programs don't use textures at all, but
-                * the few that do are exclusively bindless, so we want to
-                * promote their access.
-                */
-               .promote_textures = true,
-
-               .reserved_preamble = layout.size_B / 2,
-               .is_helper = is_helper,
-               .no_preamble = target_is_agx3(*target),
-
-               /* AGX3 has a smaller register file than AGX2, so the largest
-                * kernels spill to thread-private storage like API shaders.
-                * G18G's profile cannot launch a spilling kernel, but letting
-                * the allocator spill turns "does not fit" into a scratch size
-                * checked below rather than an unspillable-shader assert.
-                */
-               .has_scratch = target_is_agx3(*target),
-            };
-
-            agx_device_key_set_target(&key.dev, target_chip(*target));
-
-            if (has_atomic) {
-               key.dev.needs_g13x_coherency =
-                  u_tristate_make(!strcmp(*target, "g13x"));
-            }
-
-            nir_shader *clone = nir_shader_clone(NULL, s);
-
-            if (key.dev.encoding != AGX_ISA_ENCODING_AGX2) {
-               NIR_PASS(_, clone, nir_shader_intrinsics_pass,
-                        rebase_preamble_for_agx3, nir_metadata_all, NULL);
-               NIR_PASS(_, clone, nir_shader_alu_pass,
-                        lower_g17p_interleave, nir_metadata_control_flow,
-                        NULL);
-               key.reserved_preamble += AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
-            }
-
-            if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
-                !strcmp(libfunc->name, "libagx_agx3_decompress")) {
-               key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
-               NIR_PASS(_, clone, nir_shader_intrinsics_pass,
-                        lower_m5_decompress_load, nir_metadata_none, NULL);
-            }
-
-            uint16_t printf_uniform = 0;
-            if (target_is_agx3(*target)) {
-               /* Both frontends publish the allocator-owned printf buffer.
-                * Keep that runtime ABI instead of dropping kernel assertions
-                * as upstream did before this branch supplied the address. */
-               bool uses_printf = false;
-               nir_shader_intrinsics_pass(clone, uses_printf_address,
-                                          nir_metadata_all, &uses_printf);
-
-               if (uses_printf) {
-                  /* A 64-bit uniform address must start on a whole dword
-                   * of halves.
-                   */
-                  unsigned base_halfs = AGX_ABI_AGX3_PRECOMP_ARG_HALFS +
-                     ALIGN_POT(layout.size_B, 8) / 2;
-                  printf_uniform = base_halfs;
-                  key.reserved_preamble = base_halfs + 4;
-
-                  NIR_PASS(_, clone, nir_shader_intrinsics_pass,
-                           lower_printf_address_to_uniform,
-                           nir_metadata_control_flow, &base_halfs);
-               }
-            }
-            extern const char *agx_last_compile_refusal(void);
-            bool compiled_ok = agx_compile_shader_nir(clone, &key, &compiled);
-            const char *refusal =
-               compiled_ok ? NULL : agx_last_compile_refusal();
-            if (compiled_ok && !strcmp(*target, "g18g") &&
-                compiled.info.scratch_size) {
-               refusal = ralloc_asprintf(mem_ctx, "needs %u B of scratch",
-                                         compiled.info.scratch_size);
-               free(compiled.binary);
-               compiled_ok = false;
-            }
-            if (!compiled_ok) {
-               if (!target_omits_refused_program(*target, libfunc->name)) {
-                  fprintf(stderr, "Failed to compile %s for %s: %s\n",
-                          libfunc->name, *target, refusal);
-                  ralloc_free(clone);
-                  return 1;
-               }
-               fprintf(stderr, "asahi_clc: %s variant %u left NULL for %s: %s\n",
-                       libfunc->name, v, *target,
-                       refusal ? refusal : "refused");
-               _mesa_set_add(omitted,
-                             ralloc_asprintf(mem_ctx, "%s_%u_%s",
-                                             libfunc->name, v, *target));
-               ralloc_free(clone);
-               continue;
-            }
-            if (!strcmp(*target, "g18g"))
-               nr_compiled++;
-            if (!print_shader(fp_c, libfunc->name, *target, v, &compiled,
-                              printf_uniform)) {
-               free(compiled.binary);
-               ralloc_free(clone);
-               return 1;
-            }
-            free(compiled.binary);
-            ralloc_free(clone);
-
-            assert((compiled.info.scratch_size == 0 ||
-                    target_is_agx3(*target)) &&
-                   "only AGX3 internal shaders spill");
-
-            assert(compiled.info.preamble_scratch_size == 0 &&
-                   "internal shader preambles do not spill");
-         }
-
-         ralloc_free(s);
+      for (unsigned v = 0; v < nir_precomp_nr_variants(libfunc); ++v) {
+         struct variant_job job = {
+            .func = libfunc,
+            .layout = layout,
+            .variant = v,
+         };
+         util_dynarray_append(&jobs, job);
       }
    }
+
+   const struct variant_job *job_list = util_dynarray_begin(&jobs);
+   unsigned nr_jobs = util_dynarray_num_elements(&jobs, struct variant_job);
+   size_t shared_size = sizeof(struct shared_state) +
+                        nr_jobs * sizeof(struct variant_result);
+   struct shared_state *shared =
+      mmap(NULL, shared_size, PROT_READ | PROT_WRITE,
+           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+   if (shared == MAP_FAILED) {
+      perror("asahi_clc: mmap");
+      return 1;
+   }
+
+   if (!compile_variants(fp_c, nir, &opt, job_list, nr_jobs, shared))
+      return 1;
+
+   /* The workers saw their own copies of the library: merge their results. */
+   for (unsigned i = 0; i < nr_jobs; ++i) {
+      const struct variant_job *job = &job_list[i];
+      const struct variant_result *res = &shared->results[i];
+
+      if (res->has_atomic)
+         job->func->pass_flags |= BITFIELD_BIT(job->variant);
+
+      nr_compiled += res->nr_g18g;
+      u_foreach_bit(t, res->omitted) {
+         _mesa_set_add(omitted, ralloc_asprintf(mem_ctx, "%s_%u_%s",
+                                                job->func->name, job->variant,
+                                                targets[t]));
+      }
+   }
+   munmap(shared, shared_size);
 
    nir_precomp_print_program_enum(fp_h, nir, "libagx");
    nir_precomp_print_dispatch_macros(fp_h, &opt, nir);

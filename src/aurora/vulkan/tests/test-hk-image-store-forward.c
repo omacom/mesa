@@ -780,6 +780,123 @@ check_r64_forward(void)
    return ok;
 }
 
+/* Distinct nir_variables sharing the same (descriptor_set, binding) alias the
+ * same descriptor without needing a barrier: a write/atomic through a sibling
+ * variable must disable forwarding, while a read-only alias preserves it.
+ * Variable-level ACCESS_COHERENT / ACCESS_VOLATILE must also block forwarding
+ * even when the load intrinsic itself has access=0. */
+static bool
+check_same_binding_alias_and_var_access(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   bool ok = true;
+
+   /* 1. Same (set, binding) store through a second variable with different format. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "same-binding-alias");
+      const struct glsl_type *type_i =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT);
+      const struct glsl_type *type_u =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT);
+      nir_variable *a = nir_variable_create(b.shader, nir_var_image, type_i, "a");
+      nir_variable *alias = nir_variable_create(b.shader, nir_var_image, type_u, "b");
+      a->data.descriptor_set = 1;
+      a->data.binding = 3;
+      alias->data.descriptor_set = 1;
+      alias->data.binding = 3;
+      nir_def *da = &nir_build_deref_var(&b, a)->def;
+      nir_def *db = &nir_build_deref_var(&b, alias)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 0, 0, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_image_deref_store(&b, da, coord, zero,
+                            nir_imm_ivec4(&b, 456, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      if (mode == 0) {
+         nir_image_deref_store(&b, db, coord, zero,
+                               nir_imm_ivec4(&b, 7, 0, 0, 0), zero,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+      } else if (mode == 1) {
+         nir_image_deref_atomic(&b, 32, db, coord, zero, nir_imm_int(&b, 7),
+                                .image_dim = GLSL_SAMPLER_DIM_2D,
+                                .format = PIPE_FORMAT_R32_UINT,
+                                .atomic_op = nir_atomic_op_iadd);
+      } else {
+         nir_def *ro = nir_image_deref_load(&b, 4, 32, db, coord, zero, zero,
+                                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                                            .format = PIPE_FORMAT_R32_UINT,
+                                            .dest_type = nir_type_uint32);
+         nir_store_ssbo(&b, ro, zero, nir_imm_int(&b, 16),
+                        .align_mul = 4, .write_mask = 0xf);
+      }
+      nir_def *val = nir_image_deref_load(&b, 4, 32, da, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before same-binding-alias");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after same-binding-alias");
+
+      bool forwarded =
+         nir_src_is_const(out->src[0]) && nir_src_comp_as_int(out->src[0], 0) == 456;
+      bool expect = (mode == 2);
+      bool case_ok = (progress == expect) && (forwarded == expect);
+      printf("%s same_binding_alias(mode=%u) progress=%u forwarded=%u expected=%u\n",
+             case_ok ? "PASS" : "FAIL", mode, progress, forwarded, expect);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Variable-level ACCESS_COHERENT / ACCESS_VOLATILE with intrinsic access=0. */
+   const enum gl_access_qualifier var_flags[2] = {ACCESS_COHERENT, ACCESS_VOLATILE};
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "var-access");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT);
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      img->data.access = var_flags[i];
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 0, 0, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 456, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before var-access");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after var-access");
+
+      bool forwarded =
+         nir_src_is_const(out->src[0]) && nir_src_comp_as_int(out->src[0], 0) == 456;
+      bool case_ok = !progress && !forwarded;
+      printf("%s var_access(%u) progress=%u forwarded=%u\n",
+             case_ok ? "PASS" : "FAIL", i, progress, forwarded);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -803,6 +920,8 @@ main(int argc, char **argv)
          failed += !check_store_block_agx();
       else if (!strcmp(argv[1], "--check-r64-forward"))
          failed += !check_r64_forward();
+      else if (!strcmp(argv[1], "--check-same-binding-alias"))
+         failed += !check_same_binding_alias_and_var_access();
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          failed = 1;
@@ -831,6 +950,7 @@ main(int argc, char **argv)
    failed += !check_format_type_mismatch();
    failed += !check_store_block_agx();
    failed += !check_r64_forward();
+   failed += !check_same_binding_alias_and_var_access();
    glsl_type_singleton_decref();
    printf("image-store forwarding: %u failures\n", failed);
    return failed != 0;

@@ -636,6 +636,13 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G18G;
    T("G18G: non-M5 HAL300 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   T("G18G without visible completion: hk_cdm_visible_completion is false",
+     !hk_cdm_visible_completion(dev));
+   dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   T("G18G with visible completion: visible completion boundary",
+     hk_cdm_visible_completion(dev) &&
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION);
+   dev->dev.params.features = 0;
 
    uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t g18_term_size =
@@ -793,32 +800,6 @@ test_boundary(void)
    T("G17P: a strong-flush tail, and the trace says so",
      hk_pack_run_member(dev_with(AGX_CHIP_G17P, 0), p, terminate, false) &&
         hk_pack_admits_strong_tail(HK_PACK_BOUNDARY_STRONG_FLUSH));
-}
-
-/* HK_PACK_ATOMICS: on by default where the kernel runs a VM's compute
- * commands one after another (G16G), opt-in elsewhere with one kernel queue;
- * an unparsable value keeps the default. */
-static void
-test_atomics_choice(void)
-{
-   T("G16G: atomics packed by default", hk_pack_atomics_choice(true, NULL, 1));
-   T("G16G: HK_PACK_ATOMICS=0 keeps them apart",
-     !hk_pack_atomics_choice(true, "0", 1));
-   T("G16G: HK_PACK_ATOMICS=1", hk_pack_atomics_choice(true, "1", 1));
-   T("G16G: an unparsable value keeps the default",
-     hk_pack_atomics_choice(true, "maybe", 1));
-   T("G16G: HK_PACK_ATOMICS=off keeps them apart",
-     !hk_pack_atomics_choice(true, "off", 1) &&
-        !hk_pack_atomics_choice(true, "OFF", 1));
-   T("M5: atomics apart by default", !hk_pack_atomics_choice(false, NULL, 1));
-   T("M5: HK_PACK_ATOMICS=1 with one kernel queue",
-     hk_pack_atomics_choice(false, "1", 1));
-   T("M5: HK_PACK_ATOMICS=1 with two kernel queues",
-     !hk_pack_atomics_choice(false, "1", 2));
-   T("M5: an unparsable value keeps the default",
-     !hk_pack_atomics_choice(false, "maybe", 1));
-   T("M5: HK_PACK_ATOMICS=on with one kernel queue",
-     hk_pack_atomics_choice(false, "on", 1));
 }
 
 /* hk_sync_forget_stream() leaves a command buffer's latest render of a kind
@@ -1425,6 +1406,13 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* The depth value tracking counts here; nothing reads the counters. */
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
 bool hk_zclear_stats_enabled;
@@ -1592,6 +1580,15 @@ test_packet_reuse(bool negctl)
         cs->root_size == 128 && cs->sync.seq == 1 && cs->visible_completion &&
         list_is_singular(&cmd->control_streams) &&
         first_cs(cmd) == cs && cmd->vk.base.device == &dev->vk);
+   T("packet without a flush for host writes",
+     !cs->host_write_flush && *(uint32_t *)buf2 == 0);
+   dev->cdm_host_write_flush = 0x600215fe;
+   hk_pack_init_packet(cmd, cs, dev, buf2, 0x20000, 128, true);
+   T("packet stands behind the flush for host writes",
+     cs->host_write_flush && *(uint32_t *)buf2 == 0x600215fe &&
+        cs->start == buf2 + 4 && cs->current == buf2 + 4 &&
+        cs->addr == 0x20004 && cs->end == buf2 + 128 && cs->root_size == 124);
+   dev->cdm_host_write_flush = 0;
    T("packet reuse clears command sync state",
      cmd->sync.req[0][HK_SYNC_CDM].prior == 0 &&
         cmd->sync.req[0][HK_SYNC_CDM].cut == NULL &&
@@ -1964,6 +1961,90 @@ test_fused_packet_reuse(bool negctl)
    T("fused packet reuse clears resource profiles",
      cs->compute_resources.size == 0);
    T("reused packet holds no compute-pair record", cs->compute_pair == NULL);
+}
+
+static void
+test_compute_pair_arena(void)
+{
+   struct hk_cmd_buffer *cmd = test_alloc(sizeof(*cmd));
+   struct hk_cs *cs = test_alloc(sizeof(*cs));
+   cs->cmd = cmd;
+
+   T("compute-pair arena starts empty (lazy allocation)",
+     cmd->compute_pair_arena.head == NULL &&
+     cmd->compute_pair_arena.current == NULL);
+
+   /* Multi-chunk allocation must keep earlier pointers stable and preserve
+    * written payloads across chunk boundaries. */
+   enum { COUNT = HK_COMPUTE_PAIR_ARENA_CHUNK_SLOTS * 3u + 5u };
+   struct hk_compute_pair_dispatch *ptrs[COUNT];
+   for (unsigned i = 0; i < COUNT; ++i) {
+      ptrs[i] = hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+      T("compute-pair arena alloc returns non-null", ptrs[i] != NULL);
+      memset(ptrs[i], 0, sizeof(*ptrs[i]));
+      ptrs[i]->groups[0] = 0x1000u + i;
+      ptrs[i]->root_va = UINT64_C(0xabc0000) + i * 64u;
+   }
+
+   struct hk_compute_pair_arena_chunk *first_chunk = cmd->compute_pair_arena.head;
+   unsigned chunk_count = 0;
+   for (struct hk_compute_pair_arena_chunk *c = first_chunk; c; c = c->next)
+      chunk_count++;
+   T("compute-pair arena grew to 4 chunks", chunk_count == 4u);
+
+   bool stable = true;
+   for (unsigned i = 0; i < COUNT; ++i) {
+      if (ptrs[i]->groups[0] != 0x1000u + i ||
+          ptrs[i]->root_va != UINT64_C(0xabc0000) + i * 64u) {
+         stable = false;
+         break;
+      }
+   }
+   T("compute-pair arena pointers and payloads stay stable across chunk growth",
+     stable);
+
+   /* Tail-slot invalidation reclaims the last slot in place without growing. */
+   cs->compute_pair = ptrs[COUNT - 1];
+   const uint32_t used_before = cmd->compute_pair_arena.current->used;
+   hk_cs_invalidate_compute_pair(cs);
+   T("tail invalidation clears cs->compute_pair and decrements chunk used",
+     cs->compute_pair == NULL &&
+     cmd->compute_pair_arena.current->used == used_before - 1u);
+   struct hk_compute_pair_dispatch *reused =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("next allocation reuses reclaimed tail slot", reused == ptrs[COUNT - 1]);
+
+   /* Non-tail invalidation leaves current->used intact and clears cs->compute_pair. */
+   cs->compute_pair = ptrs[0];
+   hk_cs_invalidate_compute_pair(cs);
+   T("non-tail invalidation leaves arena tail untouched",
+     cs->compute_pair == NULL &&
+     cmd->compute_pair_arena.current->used == used_before);
+
+   /* Normal reset retains chunk 0 warm and releases overflow chunks. */
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
+   T("normal reset retains first chunk warm and frees overflow chunks",
+     cmd->compute_pair_arena.head == first_chunk &&
+     cmd->compute_pair_arena.current == first_chunk &&
+     first_chunk->next == NULL && first_chunk->used == 0);
+
+   struct hk_compute_pair_dispatch *warm =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("post-reset alloc reuses warm slot 0 without malloc",
+     warm == &first_chunk->entries[0]);
+
+   /* Full release (RELEASE_RESOURCES_BIT / destroy) frees all chunks. */
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
+   T("full reset frees all chunks",
+     cmd->compute_pair_arena.head == NULL &&
+     cmd->compute_pair_arena.current == NULL);
+
+   /* Fresh allocation after full release succeeds cleanly. */
+   struct hk_compute_pair_dispatch *fresh =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("alloc after full release allocates a fresh chunk",
+     fresh != NULL && cmd->compute_pair_arena.head != NULL);
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
 }
 
 /* The buffers a packed submission pins: each once, none for NULL. */
@@ -3028,7 +3109,6 @@ main(int argc, char **argv)
       return failures ? EXIT_FAILURE : EXIT_SUCCESS;
    }
    test_boundary();
-   test_atomics_choice();
    test_alias_stream_copy();
    test_rejections();
    test_m5_tails();
@@ -3422,6 +3502,7 @@ main(int argc, char **argv)
    test_run_member_invalid_stream_ptrs();
    test_pack_null_guards();
    test_empty_cb_bridging();
+   test_compute_pair_arena();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

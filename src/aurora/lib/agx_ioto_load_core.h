@@ -99,6 +99,7 @@ struct agx_ioto_load_relocation {
    size_t offset;
    uint64_t address;
    uint16_t dest_half;
+   uint16_t range_index;
    uint8_t low_length;
    uint8_t high_length;
 };
@@ -182,6 +183,8 @@ struct agx_ioto_load_core {
     * record boundary; consumers must not decode the finished body to recover
     * information already established transactionally here. */
    size_t copy_suffix_offset;
+   /* First COPY in any completed round (SIZE_MAX while none emitted yet). */
+   size_t first_copy_offset;
 
    struct agx_ioto_inflight_load *loads;
    size_t load_count;

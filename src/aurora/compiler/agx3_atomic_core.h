@@ -9,10 +9,11 @@
  * AGX3c device atomics split value and return registers.  Threadgroup atomics
  * split them on both encodings.  G17P additionally grounds no-result
  * threadgroup atomics with immediate and register byte addresses.  The float
- * add selector was established on A18 Pro hardware for device memory.  The
- * one witnessed 64-bit form (Apple's G17P atomic_max on atomic_ulong, the
- * f90=3 min/max family) returns a changed flag rather than the old value on
- * hardware and is not encoded here, so the interface has no width selector.
+ * add selector was established on A18 Pro and M5 Pro (G17S B1) hardware for
+ * device memory.  The 64-bit f90=3 min/max family (UMIN/IMIN/UMAX/IMAX)
+ * returns a changed flag rather than the old 64-bit value on hardware, so it
+ * is encoded only for non-returning AGX3 device atomics (`is_64bit = true`,
+ * `returns_value = false`, with f74=3 on AGX3c/AGX3d).
  * G17G/G18G ground returned and no-result threadgroup atomics with immediate
  * and register byte addresses; G18G (agx3d) additionally kills the register
  * address of a returning form (agx3_atomic_encode_local_g18g).
@@ -58,6 +59,7 @@ enum agx3_atomic_index_kind {
 
 struct agx3_device_atomic_desc {
    enum agx3_atomic_op op;
+   bool is_64bit;  /* AGX3 non-returning 64-bit UMIN/IMIN/UMAX/IMAX (f90=3) */
    uint16_t value; /* GPR half index */
    bool value_kill;
    bool exec_masked; /* instruction is inside partial/elected execution */

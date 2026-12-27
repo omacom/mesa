@@ -10,6 +10,7 @@
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
+#include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_pipeline_cache.h"
 #include "vk_shader.h"
@@ -31,16 +32,18 @@
 struct test_shader {
    struct vk_shader vk;
    uint8_t payload[PAYLOAD_SIZE];
+   uint32_t extra;
    struct vk_pipeline_cache *insert_on_size;
 };
 
 static int compiles, live_shaders;
+static bool variable_binary_size;
 static int entered;               /* threads that called vkCreate */
 static int wait_for_entered;      /* gated compiles wait for this many */
 static int in_gated_compile;
 static int release_gate;
-static const char *gate_name;     /* fragment shader name of gated compiles */
-static const char *fail_name;     /* fragment shader name of failing compiles */
+static const char *gate_name;     /* last shader name of gated compiles */
+static const char *fail_name;     /* last shader name of failing compiles */
 
 static nir_shader_compiler_options nir_options;
 
@@ -69,6 +72,8 @@ test_shader_serialize(struct vk_device *device, const struct vk_shader *shader,
       vk_pipeline_cache_object_unref(device, other);
    }
    blob_write_bytes(blob, s->payload, sizeof(s->payload));
+   if (s->extra)
+      blob_write_uint32(blob, s->extra);
    return !blob->out_of_memory;
 }
 
@@ -107,6 +112,7 @@ create_shader(struct vk_device *device, mesa_shader_stage stage,
    struct test_shader *s =
       vk_shader_zalloc(device, &test_shader_ops, stage, alloc, sizeof(*s));
    assert(s != NULL);
+   s->vk.variable_binary_size = variable_binary_size;
    memset(s->payload, stage, sizeof(s->payload));
    p_atomic_inc(&live_shaders);
    return &s->vk;
@@ -311,6 +317,37 @@ create_pipeline(VkPipelineCache cache, const char *fs_name,
    ralloc_free(nir_infos[1].nir);
 }
 
+static void
+create_compute_pipeline(VkPipelineCache cache, const char *name,
+                        VkPipelineCreateFlags flags, struct create_result *out)
+{
+   VkPipelineShaderStageNirCreateInfoMESA nir = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = make_nir(MESA_SHADER_COMPUTE, name),
+   };
+   VkPipelineCreationFeedbackCreateInfo feedback_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+      .pPipelineCreationFeedback = &out->feedback,
+      .pipelineStageCreationFeedbackCount = 1,
+      .pPipelineStageCreationFeedbacks = out->stage_feedback,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .pNext = &feedback_info,
+      .flags = flags,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+   };
+   p_atomic_inc(&entered);
+   out->result = vk_common_CreateComputePipelines(dev_h, cache, 1, &info,
+                                                  NULL, &out->pipeline);
+   ralloc_free(nir.nir);
+}
+
 static bool
 cache_hit(const struct create_result *r)
 {
@@ -321,6 +358,7 @@ cache_hit(const struct create_result *r)
 }
 
 struct thread_arg {
+   bool compute;
    VkPipelineCache cache;
    const char *fs_name;
    VkPipelineCreateFlags flags;
@@ -331,7 +369,10 @@ static int
 create_thread(void *data)
 {
    struct thread_arg *arg = data;
-   create_pipeline(arg->cache, arg->fs_name, arg->flags, &arg->r);
+   if (arg->compute)
+      create_compute_pipeline(arg->cache, arg->fs_name, arg->flags, &arg->r);
+   else
+      create_pipeline(arg->cache, arg->fs_name, arg->flags, &arg->r);
    return 0;
 }
 
@@ -348,10 +389,10 @@ reset_counters(void)
 }
 
 /* Threads with their own empty caches need the same pipeline at once: one
- * compile, and every cache returns both shaders in vkGetPipelineCacheData.
+ * compile, and every cache returns all shaders in vkGetPipelineCacheData.
  */
 static void
-test_single_flight(void)
+test_single_flight(bool compute)
 {
    enum { N = 8 };
    struct thread_arg args[N];
@@ -362,7 +403,9 @@ test_single_flight(void)
    wait_for_entered = N;
 
    for (int i = 0; i < N; i++) {
-      args[i] = (struct thread_arg) { .cache = create_cache(), .fs_name = "single" };
+      args[i] = (struct thread_arg) {
+         .compute = compute, .cache = create_cache(), .fs_name = "single",
+      };
       thrd_create(&threads[i], create_thread, &args[i]);
    }
    for (int i = 0; i < N; i++)
@@ -372,7 +415,7 @@ test_single_flight(void)
    for (int i = 0; i < N; i++) {
       assert(args[i].r.result == VK_SUCCESS);
       assert(!cache_hit(&args[i].r));
-      assert(cache_data_count(args[i].cache) == 2);
+      assert(cache_data_count(args[i].cache) == (compute ? 1 : 2));
       vk_common_DestroyPipeline(dev_h, args[i].r.pipeline, NULL);
       vk_common_DestroyPipelineCache(dev_h, args[i].cache, NULL);
    }
@@ -467,24 +510,10 @@ test_retry_feedback(void)
 static VkPipeline
 create_compute(VkPipelineCache cache)
 {
-   VkPipelineShaderStageNirCreateInfoMESA nir = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = make_nir(MESA_SHADER_COMPUTE, "compute"),
-   };
-   const VkComputePipelineCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .pNext = &nir,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .pName = "main",
-      },
-   };
-   VkPipeline pipeline;
-   assert(vk_common_CreateComputePipelines(dev_h, cache, 1, &info, NULL,
-                                           &pipeline) == VK_SUCCESS);
-   ralloc_free(nir.nir);
-   return pipeline;
+   struct create_result r;
+   create_compute_pipeline(cache, "compute", 0, &r);
+   assert(r.result == VK_SUCCESS);
+   return r.pipeline;
 }
 
 static struct vk_pipeline_cache_object *
@@ -493,6 +522,58 @@ only_object(VkPipelineCache cache)
    struct set *set = vk_pipeline_cache_from_handle(cache)->object_cache;
    assert(set->entries == 1);
    return (void *)_mesa_set_next_entry(set, NULL)->key;
+}
+
+/* The LRU or disk-cache insertion may have measured the first binary
+ * before a larger replacement became available.
+ */
+static void
+test_variable_binary_size(void)
+{
+   reset_counters();
+   VkPipelineCache cache = create_cache();
+   variable_binary_size = true;
+   VkPipeline pipeline = create_compute(cache);
+   variable_binary_size = false;
+   struct vk_pipeline_cache_object *obj = only_object(cache);
+   struct test_shader *s =
+      container_of(obj, struct test_shader, vk.pipeline.cache_obj);
+
+   size_t before, after;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &before, NULL) == VK_SUCCESS);
+   assert(obj->data_size == PAYLOAD_SIZE);
+   s->extra = 42;
+
+   void *data = malloc(before);
+   assert(data);
+   size_t size = before;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &size, data) == VK_INCOMPLETE);
+   free(data);
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &after, NULL) == VK_SUCCESS);
+   assert(after == before + sizeof(s->extra));
+   assert(cache_data_count(cache) == 1);
+
+   VkShaderEXT shader = vk_shader_to_handle(&s->vk);
+   assert(vk_common_GetShaderBinaryDataEXT(dev_h, shader, &size, NULL) == VK_SUCCESS);
+   uint8_t *binary = malloc(size);
+   assert(binary);
+   memset(binary, 0xcd, size);
+   size_t short_size = size - 1;
+   assert(vk_common_GetShaderBinaryDataEXT(dev_h, shader, &short_size, binary) ==
+          VK_INCOMPLETE);
+   assert(short_size == 0);
+   for (size_t i = 0; i < size; i++)
+      assert(binary[i] == 0xcd);
+   assert(vk_common_GetShaderBinaryDataEXT(dev_h, shader, &size, binary) == VK_SUCCESS);
+   assert(memcmp(binary + size - sizeof(s->extra), &s->extra, sizeof(s->extra)) == 0);
+   free(binary);
+
+   s->extra = 0;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &size, NULL) == VK_SUCCESS);
+   assert(size == before);
+   vk_common_DestroyPipeline(dev_h, pipeline, NULL);
+   vk_common_DestroyPipelineCache(dev_h, cache, NULL);
+   vk_pipeline_cache_trim(dev.mem_cache);
 }
 
 static int
@@ -576,35 +657,40 @@ test_lru_collision(void)
  * thread's compile of the same shaders, and hits once that is done.
  */
 static void
-test_fail_on_compile_required(void)
+test_fail_on_compile_required(bool compute)
 {
    const VkPipelineCreateFlags fail_on =
       VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-   struct create_result r;
+   struct create_result r = {0};
+   void (*create)(VkPipelineCache, const char *, VkPipelineCreateFlags,
+                  struct create_result *) =
+      compute ? create_compute_pipeline : create_pipeline;
 
    reset_counters();
    VkPipelineCache cache = create_cache();
-   create_pipeline(cache, "fail-on", fail_on, &r);
+   create(cache, "fail-on", fail_on, &r);
    assert(r.result == VK_PIPELINE_COMPILE_REQUIRED);
    assert(r.pipeline == VK_NULL_HANDLE && compiles == 0);
 
    gate_name = "fail-on";
    release_gate = 0;
-   struct thread_arg arg = { .cache = create_cache(), .fs_name = "fail-on" };
+   struct thread_arg arg = {
+      .compute = compute, .cache = create_cache(), .fs_name = "fail-on",
+   };
    thrd_t thread;
    thrd_create(&thread, create_thread, &arg);
    while (!p_atomic_read(&in_gated_compile))
       os_time_sleep(1000);
 
    /* Would never return if it waited for the gated compile */
-   create_pipeline(cache, "fail-on", fail_on, &r);
+   create(cache, "fail-on", fail_on, &r);
    assert(r.result == VK_PIPELINE_COMPILE_REQUIRED && compiles == 1);
 
    p_atomic_set(&release_gate, 1);
    thrd_join(thread, NULL);
    assert(arg.r.result == VK_SUCCESS);
 
-   create_pipeline(cache, "fail-on", fail_on, &r);
+   create(cache, "fail-on", fail_on, &r);
    assert(r.result == VK_SUCCESS && compiles == 1 && !cache_hit(&r));
 
    vk_common_DestroyPipeline(dev_h, r.pipeline, NULL);
@@ -615,7 +701,7 @@ test_fail_on_compile_required(void)
 
 /* A failed compile wakes the waiting threads, which get the error too. */
 static void
-test_compile_failure(void)
+test_compile_failure(bool compute)
 {
    enum { N = 4 };
    struct thread_arg args[N];
@@ -627,7 +713,9 @@ test_compile_failure(void)
    wait_for_entered = N;
 
    for (int i = 0; i < N; i++) {
-      args[i] = (struct thread_arg) { .cache = create_cache(), .fs_name = "failure" };
+      args[i] = (struct thread_arg) {
+         .compute = compute, .cache = create_cache(), .fs_name = "failure",
+      };
       thrd_create(&threads[i], create_thread, &args[i]);
    }
    for (int i = 0; i < N; i++)
@@ -683,7 +771,15 @@ test_bounded_lru(void)
 int
 main(void)
 {
-   vk_object_base_instance_init(NULL, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   /* An undersized pipeline cache export logs through the instance. */
+   static struct vk_instance instance;
+   vk_object_base_instance_init(&instance, &instance.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.base.client_visible = true;
+   list_inithead(&instance.debug_utils.instance_callbacks);
+   list_inithead(&instance.debug_utils.callbacks);
+   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_instance_init(&instance, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev.instance = &instance;
    pdev.dispatch_table.GetPhysicalDeviceProperties =
       get_physical_device_properties;
 
@@ -700,18 +796,23 @@ main(void)
    dev.mem_cache = vk_pipeline_cache_create(&dev, &mem_cache_info, NULL);
    assert(dev.mem_cache != NULL);
 
-   test_single_flight();
+   test_single_flight(false);
+   test_single_flight(true);
    test_feedback();
    test_retry_feedback();
+   test_variable_binary_size();
    test_loaded_compute();
    test_lru_collision();
-   test_fail_on_compile_required();
-   test_compile_failure();
+   test_fail_on_compile_required(false);
+   test_fail_on_compile_required(true);
+   test_compile_failure(false);
+   test_compile_failure(true);
    test_bounded_lru();
 
    vk_pipeline_cache_destroy(dev.mem_cache, NULL);
    vk_object_base_finish(&dev.base);
    vk_object_base_finish(&pdev.base);
+   vk_object_base_finish(&instance.base);
    printf("vk_pipeline_cache_dedup: ok\n");
    return 0;
 }

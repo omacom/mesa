@@ -1423,6 +1423,62 @@ check_vdm_decode_one_aliasing(void)
    return 0;
 }
 
+static int
+check_mesh_ti_template(void)
+{
+   static const struct {
+      uint32_t ti_bytes;
+      uint32_t expected_template;
+   } cases[] = {
+      {0, 0},
+      {1, 0x20},
+      {16, 0x20},
+      {20, 0x40},
+      {32, 0x40},
+      {64, 0x80},
+      {80, 0xa0},
+      {96, 0xc0},
+      {224, 0x1c0},
+      {4096, 0x2000},
+      {5168, 0x2860},
+      {UINT32_C(0x3fffc) * 4u, UINT32_C(0x3fffc) << 3},
+   };
+
+   uint32_t tmpl = 0xdeadbeefu;
+   CHECK(!agx_vdm_mesh_ti_template(32, NULL));
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      CHECK(agx_vdm_mesh_ti_template(cases[i].ti_bytes, &tmpl));
+      CHECK(tmpl == cases[i].expected_template);
+      CHECK((tmpl & 0x7u) == 0);
+      CHECK((tmpl & ~UINT32_C(0x1ffff8)) == 0);
+
+      struct agx_vdm_mesh_state_info st = {
+         .raw_prefix = {UINT32_C(0x504), UINT32_C(0x30), 0, 0},
+         .object_pipeline = UINT64_C(0x0000123456780040),
+         .mesh_pipeline = UINT64_C(0x0000123456780080),
+         .raw_object_template = 0,
+         .raw_mesh_template = tmpl,
+         .raw_tail = {0, 1, 32, 0, 9},
+      };
+      uint8_t packed[AGX_VDM_MESH_STATE_LENGTH];
+      struct agx_vdm_mesh_state_info unpacked = {0};
+      CHECK(agx_vdm_mesh_state_pack(AGX_CHIP_G17P, &st, packed));
+      CHECK(agx_vdm_mesh_state_unpack(AGX_CHIP_G17P, packed, sizeof(packed),
+                                      &unpacked));
+      CHECK(unpacked.raw_mesh_template == cases[i].expected_template);
+   }
+
+   /* Overflow past the 18-bit [20:3] dword count fails closed and clears out. */
+   tmpl = 0xdeadbeefu;
+   CHECK(!agx_vdm_mesh_ti_template(UINT32_C(0x3ffff) * 4u + 1u, &tmpl));
+   CHECK(tmpl == 0);
+   tmpl = 0xdeadbeefu;
+   CHECK(!agx_vdm_mesh_ti_template(UINT32_MAX, &tmpl));
+   CHECK(tmpl == 0);
+
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1455,6 +1511,7 @@ main(int argc, char **argv)
    CHECK(check_mesh_uvs_limit_overflow() == 0);
    CHECK(check_mesh_gen1_unpack_validation() == 0);
    CHECK(check_mesh_pack_unpack_aliasing() == 0);
+   CHECK(check_mesh_ti_template() == 0);
    CHECK(check_tessellation_state_partial_write_on_failure() == 0);
    CHECK(check_tessellate_pack_unpack_aliasing() == 0);
    CHECK(check_vdm_decode_one_aliasing() == 0);

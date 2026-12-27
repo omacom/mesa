@@ -115,9 +115,21 @@ data_sync_bar(void)
 void
 util_flush_range_no_fence(void *start, size_t size)
 {
+   if (!size)
+      return;
+
    uintptr_t l1_cacheline_size = get_dmin_line();
    char *p = (char *) (((uintptr_t) start) & ~(l1_cacheline_size - 1));
    char *end = ((char *) start) + size;
+   const uintptr_t step4 = l1_cacheline_size * 4;
+
+   while ((uintptr_t)(end - p) >= step4) {
+      flush_l1_cacheline(p);
+      flush_l1_cacheline(p + l1_cacheline_size);
+      flush_l1_cacheline(p + l1_cacheline_size * 2);
+      flush_l1_cacheline(p + l1_cacheline_size * 3);
+      p += step4;
+   }
 
    while (p < end) {
       flush_l1_cacheline(p);
@@ -128,9 +140,21 @@ util_flush_range_no_fence(void *start, size_t size)
 void
 util_flush_inval_range_no_fence(void *start, size_t size)
 {
+   if (!size)
+      return;
+
    uintptr_t l1_cacheline_size = get_dmin_line();
    char *p = (char *) (((uintptr_t) start) & ~(l1_cacheline_size - 1));
    char *end = ((char *) start) + size;
+   const uintptr_t step4 = l1_cacheline_size * 4;
+
+   while ((uintptr_t)(end - p) >= step4) {
+      flush_inval_l1_cacheline(p);
+      flush_inval_l1_cacheline(p + l1_cacheline_size);
+      flush_inval_l1_cacheline(p + l1_cacheline_size * 2);
+      flush_inval_l1_cacheline(p + l1_cacheline_size * 3);
+      p += step4;
+   }
 
    while (p < end) {
       flush_inval_l1_cacheline(p);

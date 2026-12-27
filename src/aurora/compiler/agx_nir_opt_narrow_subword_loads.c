@@ -4,6 +4,8 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
+#include "util/hash_table.h"
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_intrinsics.h"
@@ -116,74 +118,42 @@ match_scale_const(nir_scalar s, unsigned shift, nir_scalar *val_out)
 }
 
 /* Match index expressions that select the 32-bit word containing element `off`:
- *   - base == 0: ushr(off, 2) for byte, ushr(off, 1) for halfword
- *   - base == AGX_NIR_MEMORY_INDEX_BYTES: iand(off, ~3) or ishl(ushr(off, 2), 2)
+ *   - base == 0:
+ *       extract_bytes == 1: ushr(off, 2)
+ *       extract_bytes == 2: ushr(off, 1)
+ *   - base == AGX_NIR_MEMORY_INDEX_BYTES:
+ *       extract_bytes == 1: iand(off, ~3) or ishl(ushr(off, 2), 2)
+ *       extract_bytes == 2:
+ *         - iand(byte_off, ~3) (halfword at byte_off & ~1; if byte_off = off << 1,
+ *           and off <= INT32_MAX, simplifies to element-indexed off)
+ *         - ishl(ushr(off, 1), 2) (halfword at 2 * off; if off <= INT32_MAX,
+ *           simplifies to element-indexed off, else byte-indexed off << 1)
  */
 static bool
-match_packed_index(nir_scalar idx, unsigned base, nir_scalar *off_out,
-                   unsigned *elem_bytes_out)
+match_ushr_const(nir_scalar s, unsigned expected_shift, nir_scalar *src_out)
 {
-   idx = nir_scalar_chase_movs(idx);
-   if (idx.def->bit_size != 32 || !nir_scalar_is_alu(idx))
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ushr)
       return false;
 
-   if (base == 0) {
-      if (nir_scalar_alu_op(idx) != nir_op_ushr)
-         return false;
-      nir_scalar cnt = nir_scalar_chase_alu_src(idx, 1);
-      if (!nir_scalar_is_const(cnt))
-         return false;
-      const uint64_t shift = nir_scalar_as_uint(cnt) & 31u;
-      if (shift != 1 && shift != 2)
-         return false;
+   nir_scalar cnt = nir_scalar_chase_alu_src(s, 1);
+   nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+   if (!nir_scalar_is_const(cnt) ||
+       (nir_scalar_as_uint(cnt) & 31u) != expected_shift ||
+       src.def->bit_size != 32)
+      return false;
 
-      nir_scalar off = nir_scalar_chase_alu_src(idx, 0);
-      if (off.def->bit_size != 32)
-         return false;
-
-      *off_out = off;
-      *elem_bytes_out = shift == 2 ? 1u : 2u;
-      return true;
-   }
-
-   if (base == AGX_NIR_MEMORY_INDEX_BYTES) {
-      nir_scalar off;
-      uint64_t mask = 0;
-      if (match_iand_const(idx, &off, &mask) &&
-          (mask & 0xffffffffu) == 0xfffffffcu && off.def->bit_size == 32) {
-         *off_out = off;
-         *elem_bytes_out = 1u;
-         return true;
-      }
-
-      nir_scalar inner;
-      if (match_scale_const(idx, 2, &inner)) {
-         inner = nir_scalar_chase_movs(inner);
-         if (nir_scalar_is_alu(inner) &&
-             nir_scalar_alu_op(inner) == nir_op_ushr) {
-            nir_scalar cnt = nir_scalar_chase_alu_src(inner, 1);
-            nir_scalar src = nir_scalar_chase_alu_src(inner, 0);
-            if (nir_scalar_is_const(cnt) &&
-                (nir_scalar_as_uint(cnt) & 31u) == 2u &&
-                src.def->bit_size == 32) {
-               *off_out = src;
-               *elem_bytes_out = 1u;
-               return true;
-            }
-         }
-      }
-   }
-
-   return false;
+   *src_out = src;
+   return true;
 }
 
 /* Match a bit-shift expression equal to:
  *   - elem_bytes == 1: (off & 3) * 8   (values 0, 8, 16, 24)
  *   - elem_bytes == 2: (off & 1) * 16  (values 0, 16)
  *
- * When `modulo32_ok` is true (e.g. the shift count of a 32-bit ushr), bare
- * `off << 3` / `off * 8` (or `off << 4` / `off * 16`) also matches because
- * 32-bit shifts mask the shift count by 31.
+ * When `modulo32_ok` is true (e.g. the shift count of a 32-bit ushr/ishr),
+ * bare `off << 3` / `off * 8` (or `off << 4` / `off * 16`) also matches
+ * because 32-bit shifts mask the shift count by 31.
  */
 static bool
 match_subword_bit_shift(nir_scalar s, nir_scalar off, unsigned elem_bytes,
@@ -223,10 +193,203 @@ match_subword_bit_shift(nir_scalar s, nir_scalar off, unsigned elem_bytes,
    return false;
 }
 
+/* Match a bit-shift expression equal to (byte_off & 2) * 8 (values 0 or 16)
+ * for a byte-addressed 16-bit halfword load:
+ *   - (byte_off & 2) << 3 / * 8
+ *   - (byte_off << 3) & 16  (or & 31 / bare byte_off << 3 if byte_off is even)
+ *   - ((byte_off >> 1) & 1) << 4  (or bare (byte_off >> 1) << 4 if modulo32_ok)
+ *   - (elem_off & 1) << 4  when byte_off == elem_off << 1
+ */
 static bool
-opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load,
-                        UNUSED void *data)
+match_byte_halfword_bit_shift(nir_scalar s, nir_scalar byte_off,
+                              bool has_even_elem, nir_scalar elem_off,
+                              bool modulo32_ok)
 {
+   if (has_even_elem &&
+       match_subword_bit_shift(s, elem_off, 2u, modulo32_ok))
+      return true;
+
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+
+   /* Outer mask: ((byte_off << 3) & 16), or & 31 when byte_off is even, or
+    * (((byte_off >> 1) << 4) & 16/31). */
+   nir_scalar inner;
+   uint64_t outer_mask = 0;
+   if (match_iand_const(s, &inner, &outer_mask)) {
+      if (outer_mask == 16u || outer_mask == 31u) {
+         /* Try ((byte_off >> 1) << 4) & (16|31) first (valid for any byte_off). */
+         nir_scalar scaled4;
+         nir_scalar half_src;
+         if (match_scale_const(inner, 4u, &scaled4)) {
+            if (match_ushr_const(scaled4, 1u, &half_src) &&
+                same_scalar(half_src, byte_off))
+               return true;
+            nir_scalar masked4;
+            uint64_t mask4 = 0;
+            if (match_iand_const(scaled4, &masked4, &mask4) && mask4 == 1u &&
+                match_ushr_const(masked4, 1u, &half_src) &&
+                same_scalar(half_src, byte_off))
+               return true;
+         }
+         /* (byte_off << 3) & 16 is valid for any byte_off; & 31 requires even. */
+         if (outer_mask == 16u || has_even_elem) {
+            nir_scalar scaled3;
+            if (match_scale_const(inner, 3u, &scaled3)) {
+               if (same_scalar(scaled3, byte_off))
+                  return true;
+               nir_scalar masked3;
+               uint64_t mask3 = 0;
+               if (match_iand_const(scaled3, &masked3, &mask3) &&
+                   mask3 == 2u && same_scalar(masked3, byte_off))
+                  return true;
+            }
+         }
+      }
+      return false;
+   }
+
+   /* ((byte_off >> 1) & 1) << 4 or bare (byte_off >> 1) << 4 when modulo32_ok. */
+   nir_scalar scaled4;
+   if (match_scale_const(s, 4u, &scaled4)) {
+      nir_scalar half_src;
+      if (modulo32_ok && match_ushr_const(scaled4, 1u, &half_src) &&
+          same_scalar(half_src, byte_off))
+         return true;
+      nir_scalar masked4;
+      uint64_t mask4 = 0;
+      if (match_iand_const(scaled4, &masked4, &mask4) && mask4 == 1u &&
+          match_ushr_const(masked4, 1u, &half_src) &&
+          same_scalar(half_src, byte_off))
+         return true;
+   }
+
+   /* (byte_off & 2) << 3, or bare byte_off << 3 if even + modulo32_ok. */
+   nir_scalar scaled3;
+   if (match_scale_const(s, 3u, &scaled3)) {
+      if (modulo32_ok && has_even_elem && same_scalar(scaled3, byte_off))
+         return true;
+      nir_scalar masked3;
+      uint64_t mask3 = 0;
+      if (match_iand_const(scaled3, &masked3, &mask3) && mask3 == 2u &&
+          same_scalar(masked3, byte_off))
+         return true;
+   }
+
+   return false;
+}
+
+struct subword_consumer {
+   nir_alu_instr *consumer;
+   nir_scalar shift;
+   unsigned elem_bytes;
+   unsigned result_bits;
+   bool is_signed;
+   bool modulo32_ok;
+};
+
+static bool
+match_subword_consumer(nir_intrinsic_instr *load, struct subword_consumer *out)
+{
+   nir_alu_instr *use = single_scalar_alu_use(&load->def);
+   if (!use)
+      return false;
+
+   if (use->op == nir_op_ubitfield_extract ||
+       use->op == nir_op_ibitfield_extract) {
+      nir_scalar src0 = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 0);
+      nir_scalar bit_off = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 1);
+      nir_scalar bits = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 2);
+      if (use->def.bit_size != 32 || src0.def != &load->def ||
+          !nir_scalar_is_const(bits))
+         return false;
+
+      const uint64_t width = nir_scalar_as_uint(bits);
+      if (width != 8u && width != 16u)
+         return false;
+
+      out->consumer = use;
+      out->shift = bit_off;
+      out->elem_bytes = (unsigned)(width / 8u);
+      out->result_bits = 32;
+      out->is_signed = (use->op == nir_op_ibitfield_extract);
+      out->modulo32_ok = false;
+      return true;
+   }
+
+   if (use->op == nir_op_ushr || use->op == nir_op_ishr) {
+      nir_scalar src0 = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 0);
+      nir_scalar shift = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 1);
+      if (use->def.bit_size != 32 || src0.def != &load->def)
+         return false;
+
+      nir_alu_instr *mask_use = single_scalar_alu_use(&use->def);
+      if (!mask_use)
+         return false;
+
+      if (mask_use->op == nir_op_iand && mask_use->def.bit_size == 32) {
+         nir_scalar other;
+         uint64_t mask = 0;
+         if (!match_iand_const(nir_get_scalar(&mask_use->def, 0), &other, &mask) ||
+             !same_scalar(other, nir_get_scalar(&use->def, 0)))
+            return false;
+         if (mask != 0xffu && mask != 0xffffu)
+            return false;
+
+         out->consumer = mask_use;
+         out->shift = shift;
+         out->elem_bytes = mask == 0xffu ? 1u : 2u;
+         out->result_bits = 32;
+         out->is_signed = false;
+         out->modulo32_ok = true;
+         return true;
+      }
+
+      if (mask_use->op == nir_op_u2u8 || mask_use->op == nir_op_i2i8) {
+         out->consumer = mask_use;
+         out->shift = shift;
+         out->elem_bytes = 1u;
+         out->result_bits = 8;
+         out->is_signed = (mask_use->op == nir_op_i2i8);
+         out->modulo32_ok = true;
+         return true;
+      }
+
+      if (mask_use->op == nir_op_u2u16 || mask_use->op == nir_op_i2i16) {
+         out->consumer = mask_use;
+         out->shift = shift;
+         out->elem_bytes = 2u;
+         out->result_bits = 16;
+         out->is_signed = (mask_use->op == nir_op_i2i16);
+         out->modulo32_ok = true;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+enum narrow_addr_kind {
+   NARROW_ADDR_ELEM = 0,       /* base = 0, idx = off */
+   NARROW_ADDR_BYTE_DIRECT,    /* base = INDEX_BYTES, idx = off */
+   NARROW_ADDR_BYTE_ALIGN2,    /* base = INDEX_BYTES, idx = off & ~1 */
+   NARROW_ADDR_BYTE_SHL1,      /* base = INDEX_BYTES, idx = off << 1 */
+};
+
+static struct hash_table *
+get_range_ht(struct hash_table **range_ht_p)
+{
+   if (!*range_ht_p)
+      *range_ht_p = _mesa_pointer_hash_table_create(NULL);
+   return *range_ht_p;
+}
+
+static bool
+opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
+{
+   struct hash_table **range_ht_p = data;
+
    if (load->intrinsic != nir_intrinsic_load_agx &&
        load->intrinsic != nir_intrinsic_load_constant_agx)
       return false;
@@ -244,91 +407,145 @@ opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load,
    if (base != 0 && base != AGX_NIR_MEMORY_INDEX_BYTES)
       return false;
 
-   nir_scalar off;
-   unsigned elem_bytes = 0;
-   nir_scalar idx = nir_get_scalar(load->src[1].ssa, 0);
-   if (!match_packed_index(idx, base, &off, &elem_bytes))
+   struct subword_consumer cons;
+   if (!match_subword_consumer(load, &cons))
       return false;
 
-   nir_alu_instr *use = single_scalar_alu_use(&load->def);
-   if (!use)
+   nir_scalar idx = nir_scalar_chase_movs(nir_get_scalar(load->src[1].ssa, 0));
+   if (idx.def->bit_size != 32 || !nir_scalar_is_alu(idx))
       return false;
 
-   nir_alu_instr *consumer = NULL;
-   unsigned result_bits = 0;
+   nir_scalar off = {0};
+   enum narrow_addr_kind addr_kind = NARROW_ADDR_ELEM;
+   bool matched = false;
 
-   if (use->op == nir_op_ubitfield_extract) {
-      nir_scalar src0 = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 0);
-      nir_scalar bit_off = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 1);
-      nir_scalar bits = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 2);
-      if (use->def.bit_size == 32 && src0.def == &load->def &&
-          nir_scalar_is_const(bits) &&
-          nir_scalar_as_uint(bits) == elem_bytes * 8u &&
-          match_subword_bit_shift(bit_off, off, elem_bytes, false)) {
-         consumer = use;
-         result_bits = 32;
+   if (base == 0) {
+      const unsigned idx_shift = cons.elem_bytes == 1 ? 2u : 1u;
+      if (match_ushr_const(idx, idx_shift, &off) &&
+          match_subword_bit_shift(cons.shift, off, cons.elem_bytes,
+                                  cons.modulo32_ok)) {
+         addr_kind = NARROW_ADDR_ELEM;
+         matched = true;
       }
-   } else if (use->op == nir_op_ushr) {
-      nir_scalar src0 = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 0);
-      nir_scalar shift = nir_scalar_chase_alu_src(nir_get_scalar(&use->def, 0), 1);
-      if (use->def.bit_size == 32 && src0.def == &load->def &&
-          match_subword_bit_shift(shift, off, elem_bytes, true)) {
-         nir_alu_instr *mask_use = single_scalar_alu_use(&use->def);
-         if (mask_use) {
-            if (mask_use->op == nir_op_iand && mask_use->def.bit_size == 32) {
-               nir_scalar other;
-               uint64_t mask = 0;
-               if (match_iand_const(nir_get_scalar(&mask_use->def, 0), &other,
-                                    &mask) &&
-                   same_scalar(other, nir_get_scalar(&use->def, 0)) &&
-                   mask == (elem_bytes == 1 ? 0xffu : 0xffffu)) {
-                  consumer = mask_use;
-                  result_bits = 32;
-               }
-            } else if (elem_bytes == 1 && mask_use->op == nir_op_u2u8) {
-               consumer = mask_use;
-               result_bits = 8;
-            } else if (elem_bytes == 2 && mask_use->op == nir_op_u2u16) {
-               consumer = mask_use;
-               result_bits = 16;
+   } else if (cons.elem_bytes == 1) {
+      nir_scalar byte_off;
+      uint64_t mask = 0;
+      nir_scalar inner;
+      if (match_iand_const(idx, &byte_off, &mask) &&
+          (mask & 0xffffffffu) == 0xfffffffcu && byte_off.def->bit_size == 32 &&
+          match_subword_bit_shift(cons.shift, byte_off, 1u, cons.modulo32_ok)) {
+         off = byte_off;
+         addr_kind = NARROW_ADDR_ELEM;
+         matched = true;
+      } else if (match_scale_const(idx, 2u, &inner) &&
+                 match_ushr_const(inner, 2u, &byte_off) &&
+                 match_subword_bit_shift(cons.shift, byte_off, 1u,
+                                         cons.modulo32_ok)) {
+         off = byte_off;
+         addr_kind = NARROW_ADDR_ELEM;
+         matched = true;
+      }
+   } else {
+      /* base == AGX_NIR_MEMORY_INDEX_BYTES && cons.elem_bytes == 2 */
+      nir_scalar byte_off;
+      uint64_t mask = 0;
+      nir_scalar inner;
+      if (match_iand_const(idx, &byte_off, &mask) &&
+          (mask & 0xffffffffu) == 0xfffffffcu && byte_off.def->bit_size == 32) {
+         nir_scalar elem_off = {0};
+         const bool has_even_elem =
+            match_scale_const(byte_off, 1u, &elem_off) &&
+            elem_off.def->bit_size == 32;
+         if (match_byte_halfword_bit_shift(cons.shift, byte_off, has_even_elem,
+                                           elem_off, cons.modulo32_ok)) {
+            if (has_even_elem &&
+                nir_unsigned_upper_bound(b->shader, get_range_ht(range_ht_p),
+                                         elem_off) <= INT32_MAX) {
+               off = elem_off;
+               addr_kind = NARROW_ADDR_ELEM;
+            } else if (has_even_elem) {
+               off = byte_off;
+               addr_kind = NARROW_ADDR_BYTE_DIRECT;
+            } else {
+               off = byte_off;
+               addr_kind = NARROW_ADDR_BYTE_ALIGN2;
             }
+            matched = true;
          }
+      } else if (match_scale_const(idx, 2u, &inner) &&
+                 match_ushr_const(inner, 1u, &byte_off) &&
+                 match_subword_bit_shift(cons.shift, byte_off, 2u,
+                                         cons.modulo32_ok)) {
+         off = byte_off;
+         if (nir_unsigned_upper_bound(b->shader, get_range_ht(range_ht_p),
+                                      byte_off) <= INT32_MAX)
+            addr_kind = NARROW_ADDR_ELEM;
+         else
+            addr_kind = NARROW_ADDR_BYTE_SHL1;
+         matched = true;
       }
    }
 
-   if (!consumer)
+   if (!matched)
       return false;
 
    /* Emit the narrowed load at the exact program point of the original load. */
    b->cursor = nir_before_instr(&load->instr);
    nir_def *off_def = nir_mov_scalar(b, off);
+   unsigned new_base = 0;
+   switch (addr_kind) {
+   case NARROW_ADDR_ELEM:
+      new_base = 0;
+      break;
+   case NARROW_ADDR_BYTE_DIRECT:
+      new_base = AGX_NIR_MEMORY_INDEX_BYTES;
+      break;
+   case NARROW_ADDR_BYTE_ALIGN2:
+      new_base = AGX_NIR_MEMORY_INDEX_BYTES;
+      off_def = nir_iand_imm(b, off_def, 0xfffffffeu);
+      break;
+   case NARROW_ADDR_BYTE_SHL1:
+      new_base = AGX_NIR_MEMORY_INDEX_BYTES;
+      off_def = nir_ishl_imm(b, off_def, 1);
+      break;
+   }
+
    const enum pipe_format fmt =
-      elem_bytes == 1 ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_R16_UINT;
+      cons.elem_bytes == 1 ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_R16_UINT;
 
    nir_def *narrow =
       load->intrinsic == nir_intrinsic_load_constant_agx
          ? nir_load_constant_agx(b, 1, 16, load->src[0].ssa, off_def,
-                                 .access = access, .base = 0, .format = fmt,
-                                 .sign_extend = false)
+                                 .access = access, .base = new_base,
+                                 .format = fmt, .sign_extend = false)
          : nir_load_agx(b, 1, 16, load->src[0].ssa, off_def, .access = access,
-                        .base = 0, .format = fmt, .sign_extend = false);
+                        .base = new_base, .format = fmt, .sign_extend = false);
 
-   b->cursor = nir_before_instr(&consumer->instr);
+   b->cursor = nir_before_instr(&cons.consumer->instr);
    nir_def *replacement = narrow;
-   if (result_bits == 32)
-      replacement = nir_u2u32(b, narrow);
-   else if (result_bits == 8)
-      replacement = nir_u2u8(b, narrow);
+   if (cons.result_bits == 32) {
+      if (!cons.is_signed)
+         replacement = nir_u2u32(b, narrow);
+      else if (cons.elem_bytes == 1)
+         replacement = nir_i2i32(b, nir_i2i8(b, narrow));
+      else
+         replacement = nir_i2i32(b, narrow);
+   } else if (cons.result_bits == 8) {
+      replacement = cons.is_signed ? nir_i2i8(b, narrow) : nir_u2u8(b, narrow);
+   }
 
-   nir_def_rewrite_uses(&consumer->def, replacement);
+   nir_def_rewrite_uses(&cons.consumer->def, replacement);
    return true;
 }
 
 bool
 agx_nir_opt_narrow_subword_loads(nir_shader *shader)
 {
+   struct hash_table *range_ht = NULL;
    bool progress = nir_shader_intrinsics_pass(
-      shader, opt_narrow_subword_load, nir_metadata_control_flow, NULL);
+      shader, opt_narrow_subword_load, nir_metadata_control_flow, &range_ht);
+   if (range_ht)
+      _mesa_hash_table_destroy(range_ht, NULL);
    if (progress)
       nir_opt_dce(shader);
    return progress;

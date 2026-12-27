@@ -812,6 +812,11 @@ typedef struct nir_shader_compiler_options {
    unsigned max_unroll_iterations;
    unsigned max_unroll_iterations_aggressive;
    unsigned max_unroll_iterations_fp64;
+   /* Opt in to unrolling small exact outer loops with one terminator,
+    * even if a size heuristic or a loop hint would keep them rolled.
+    * Zero preserves the default policy.
+    */
+   unsigned max_unroll_iterations_nested;
 
    /* Optional target policies for control flow optimized before driver
     * lowering. keep_loop is called with valid loop analysis and no explicit

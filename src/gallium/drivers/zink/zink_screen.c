@@ -2424,12 +2424,13 @@ find_modifier_props(const struct zink_modifier_props *props, uint64_t modifier)
 }
 #endif
 
-/* P010 and P030 have no Vulkan format here, so DRI imports them as one R16
- * and one R16G16 image (dri2_yuv_dma_buf_supported()). Their modifier list
- * is empty, which leaves non-linear dma-bufs of them unimportable. List
- * DRM_FORMAT_MOD_APPLE_INTERCHANGE for them when both plane formats take it,
- * with LINEAR first for P010 when both take that too. Drivers without the
- * Interchange modifier keep the empty list.
+/* NV12, P010, and P030 have no Vulkan YCbCr import path here, so DRI imports
+ * them as lowered plane images (dri2_yuv_dma_buf_supported()): R8 + R8G8 for
+ * 8-bit NV12 (AX12) and R16 + R16G16 for 10-bit P010/P030 (AX03). Their
+ * modifier list is empty, which leaves non-linear dma-bufs of them
+ * unimportable. List DRM_FORMAT_MOD_APPLE_INTERCHANGE for them when both plane
+ * formats take it, with LINEAR first for NV12 and P010 when both take that
+ * too. Drivers without the Interchange modifier keep the empty list.
  *
  * Runs once at screen creation, before the screen is published, so the
  * tables are immutable afterwards and never replaced under a reader.
@@ -2441,15 +2442,19 @@ init_lowered_yuv_modifier_props(struct zink_screen *screen,
 #ifndef DRM_FORMAT_MOD_APPLE_INTERCHANGE
    return false;
 #else
-   assert(pformat == PIPE_FORMAT_P010 || pformat == PIPE_FORMAT_P030);
+   assert(pformat == PIPE_FORMAT_NV12 || pformat == PIPE_FORMAT_P010 ||
+          pformat == PIPE_FORMAT_P030);
    assert(!screen->format_props_init[pformat]);
    if (!screen->info.have_EXT_image_drm_format_modifier)
       return false;
 
+   const bool is_8bit = pformat == PIPE_FORMAT_NV12;
    const struct zink_modifier_props *y =
-      zink_get_modifier_props(screen, PIPE_FORMAT_R16_UNORM);
+      zink_get_modifier_props(screen, is_8bit ? PIPE_FORMAT_R8_UNORM
+                                              : PIPE_FORMAT_R16_UNORM);
    const struct zink_modifier_props *uv =
-      zink_get_modifier_props(screen, PIPE_FORMAT_R16G16_UNORM);
+      zink_get_modifier_props(screen, is_8bit ? PIPE_FORMAT_R8G8_UNORM
+                                              : PIPE_FORMAT_R16G16_UNORM);
    const uint64_t mods[] = {DRM_FORMAT_MOD_LINEAR,
                             DRM_FORMAT_MOD_APPLE_INTERCHANGE};
    VkDrmFormatModifierPropertiesEXT out[ARRAY_SIZE(mods)];
@@ -2457,11 +2462,11 @@ init_lowered_yuv_modifier_props(struct zink_screen *screen,
    bool interchange = false;
 
    for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
-      /* LINEAR only for P010: the R16/RG16 lowering reads a 16-bit
-       * container, which linear P030 (three 10-bit samples in 32 bits) is
-       * not. Interchange P030 is decoded to P010 samples by the driver.
+      /* LINEAR for NV12 and P010, not P030: the R16/RG16 lowering reads a
+       * 16-bit container, which linear P030 (three 10-bit samples in 32 bits)
+       * is not. Interchange P030 is decoded to P010 samples by the driver.
        */
-      if (mods[i] == DRM_FORMAT_MOD_LINEAR && pformat != PIPE_FORMAT_P010)
+      if (mods[i] == DRM_FORMAT_MOD_LINEAR && pformat == PIPE_FORMAT_P030)
          continue;
       const VkDrmFormatModifierPropertiesEXT *py = find_modifier_props(y, mods[i]);
       const VkDrmFormatModifierPropertiesEXT *puv = find_modifier_props(uv, mods[i]);
@@ -2665,6 +2670,7 @@ static void
 populate_format_props(struct zink_screen *screen)
 {
    zink_init_format_props(screen, PIPE_FORMAT_A8_UNORM);
+   init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_NV12);
    init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P010);
    init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P030);
    check_vertex_formats(screen);

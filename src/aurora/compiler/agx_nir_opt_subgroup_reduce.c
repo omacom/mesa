@@ -1903,6 +1903,45 @@ shader_has_any_shared_access(nir_function_impl *impl)
    return false;
 }
 
+struct shared_reduce_scan {
+   bool has_if;
+   bool has_barrier;
+   bool has_store;
+   bool has_load;
+};
+
+static bool
+scan_cf_list_for_shared_reduce(struct exec_list *cf_list,
+                               struct shared_reduce_scan *s)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_shared)
+               s->has_store = true;
+            else if (intr->intrinsic == nir_intrinsic_load_shared)
+               s->has_load = true;
+            else if (is_plain_shared_barrier(intr))
+               s->has_barrier = true;
+            if (s->has_if && s->has_barrier && s->has_store && s->has_load)
+               return true;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         s->has_if = true;
+         if (s->has_if && s->has_barrier && s->has_store && s->has_load)
+            return true;
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (scan_cf_list_for_shared_reduce(&nif->then_list, s) ||
+             scan_cf_list_for_shared_reduce(&nif->else_list, s))
+            return true;
+      }
+   }
+   return s->has_if && s->has_barrier && s->has_store && s->has_load;
+}
+
 bool
 agx_nir_opt_shared_tree_reduce(nir_shader *shader)
 {
@@ -1920,6 +1959,13 @@ agx_nir_opt_shared_tree_reduce(nir_shader *shader)
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    if (!impl)
       return false;
+
+   struct shared_reduce_scan scan = {0};
+   if (!scan_cf_list_for_shared_reduce(&impl->body, &scan)) {
+      nir_foreach_function_impl(other, shader)
+         nir_no_progress(other);
+      return false;
+   }
 
    nir_divergence_analysis(shader);
 
@@ -1979,16 +2025,66 @@ is_nontrivial_alu(const nir_instr *instr)
 }
 
 static bool
+block_is_in_loop(const nir_block *block)
+{
+   for (const nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+static bool
+match_single_lane_bcsel_cond(const struct tid_info *t, nir_def *cond,
+                             bool *sink_else_out)
+{
+   if (cond->num_components != 1)
+      return false;
+
+   uint32_t lane = 0;
+   if (cond_exact_tid_eq(t, nir_get_scalar(cond, 0), true, 6, &lane)) {
+      *sink_else_out = false;
+      return true;
+   }
+   if (cond_exact_tid_eq(t, nir_get_scalar(cond, 0), false, 6, &lane)) {
+      *sink_else_out = true;
+      return true;
+   }
+   return false;
+}
+
+static bool
+block_has_single_lane_select_candidate(nir_block *block,
+                                       const struct tid_info *t)
+{
+   if (block_is_in_loop(block))
+      return false;
+
+   unsigned count = 0;
+   bool found = false;
+   nir_foreach_instr(instr, block) {
+      count++;
+      if (!found && instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         bool sink_else = false;
+         if (alu->op == nir_op_bcsel && alu->def.num_components == 1 &&
+             match_single_lane_bcsel_cond(t, alu->src[0].src.ssa, &sink_else))
+            found = true;
+      }
+   }
+   return found && count >= SINGLE_LANE_SINK_MIN_ALU + 2;
+}
+
+static bool
 try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
 {
    if (block->divergent)
       return false;
 
-   /* Do not split blocks inside loops (could add a branch inside a hot loop). */
-   for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
-      if (n->type == nir_cf_node_loop)
-         return false;
-   }
+   /* Do not split blocks inside loops or allocate arrays for blocks without a
+    * candidate single-lane bcsel. */
+   if (!block_has_single_lane_select_candidate(block, t))
+      return false;
 
    /* Index instructions inside this block (0..N-1). */
    unsigned count = 0;
@@ -2019,13 +2115,15 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
          continue;
 
       nir_def *cond = first->src[0].src.ssa;
-      uint32_t lane = 0;
-      if (cond->num_components != 1 ||
-          !cond_exact_tid_eq(t, nir_get_scalar(cond, 0), true, 6, &lane))
+      bool sink_else = false;
+      if (!match_single_lane_bcsel_cond(t, cond, &sink_else))
          continue;
 
+      const unsigned sink_src = sink_else ? 2 : 1;
+      const unsigned keep_src = sink_else ? 1 : 2;
+
       /* Group contiguous bcsel instructions sharing the exact same cond whose
-       * fallback (src[2]) is already defined before `first`. */
+       * operands are already defined before `first`. */
       memset(is_root, 0, count * sizeof(*is_root));
       unsigned last_root = i;
       unsigned num_roots = 0;
@@ -2036,10 +2134,10 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
          if (cand->op != nir_op_bcsel || cand->def.num_components != 1 ||
              cand->src[0].src.ssa != cond)
             break;
-         nir_instr *else_parent = nir_def_instr(cand->src[2].src.ssa);
+         nir_instr *else_parent = nir_def_instr(cand->src[keep_src].src.ssa);
          if (else_parent->block == block && else_parent->index >= i)
             break;
-         nir_instr *then_parent = nir_def_instr(cand->src[1].src.ssa);
+         nir_instr *then_parent = nir_def_instr(cand->src[sink_src].src.ssa);
          if (then_parent->block == block && then_parent->index >= i)
             break;
          is_root[j] = true;
@@ -2050,7 +2148,8 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
          continue;
 
       /* Reverse-order closure in [0..i-1]: mark any pure instruction whose ALL
-       * uses are inside the cone or are src[1] (then_val) of a root bcsel. */
+       * uses are inside the cone or are the single-lane arm (sink_src) of a
+       * root bcsel. */
       memset(in_cone, 0, count * sizeof(*in_cone));
       unsigned alu_count = 0;
       for (int k = (int)i - 1; k >= 0; k--) {
@@ -2081,9 +2180,10 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
                continue;
             if (is_root[uidx]) {
                nir_alu_instr *ralu = nir_instr_as_alu(user);
-               /* Must feed ONLY then_val (src[1]), not cond or else_val. */
-               if (src == &ralu->src[1].src &&
-                   &ralu->src[0].src != src && &ralu->src[2].src != src)
+               /* Must feed ONLY the single-lane arm (sink_src), not cond or
+                * keep_src. */
+               if (src == &ralu->src[sink_src].src &&
+                   &ralu->src[0].src != src && &ralu->src[keep_src].src != src)
                   continue;
             }
             all_private = false;
@@ -2103,9 +2203,12 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
       }
 
       /* Split block right before `first`, move cone into then_block, replace
-       * each root bcsel with a scalar nir_if_phi. */
+       * each root bcsel with a scalar nir_if_phi. For inverted predicates
+       * (e.g. tid != c), negate cond so the cone stays in the non-empty then
+       * arm and empty else avoids extra control flow. */
       nir_builder b = nir_builder_at(nir_before_instr(&first->instr));
-      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *branch_cond = sink_else ? nir_inot(&b, cond) : cond;
+      nir_if *nif = nir_push_if(&b, branch_cond);
       nir_block *then_blk = nir_if_first_then_block(nif);
 
       for (unsigned k = 0; k < i; k++) {
@@ -2119,19 +2222,20 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
          nir_alu_instr *ralu = nir_instr_as_alu(instrs[j]);
          nir_def *then_val;
          nir_def *else_val;
-         if (ralu->src[1].src.ssa->num_components > 1) {
+         if (ralu->src[sink_src].src.ssa->num_components > 1) {
             nir_builder bt = nir_builder_at(nir_after_block(then_blk));
-            then_val = nir_channel(&bt, ralu->src[1].src.ssa,
-                                   ralu->src[1].swizzle[0]);
+            then_val = nir_channel(&bt, ralu->src[sink_src].src.ssa,
+                                   ralu->src[sink_src].swizzle[0]);
          } else {
-            then_val = ralu->src[1].src.ssa;
+            then_val = ralu->src[sink_src].src.ssa;
          }
-         if (ralu->src[2].src.ssa->num_components > 1) {
-            nir_builder be = nir_builder_at(nir_after_block(nir_if_first_else_block(nif)));
-            else_val = nir_channel(&be, ralu->src[2].src.ssa,
-                                   ralu->src[2].swizzle[0]);
+         if (ralu->src[keep_src].src.ssa->num_components > 1) {
+            nir_builder be =
+               nir_builder_at(nir_after_block(nir_if_first_else_block(nif)));
+            else_val = nir_channel(&be, ralu->src[keep_src].src.ssa,
+                                   ralu->src[keep_src].swizzle[0]);
          } else {
-            else_val = ralu->src[2].src.ssa;
+            else_val = ralu->src[keep_src].src.ssa;
          }
 
          nir_def *phi = nir_if_phi(&b, then_val, else_val);
@@ -2168,13 +2272,26 @@ agx_nir_opt_sink_single_lane_select(nir_shader *shader)
    if (!impl)
       return false;
 
-   nir_divergence_analysis(shader);
-
    const struct tid_info t = {
       .one_d = shader->info.workgroup_size[1] == 1 &&
                shader->info.workgroup_size[2] == 1,
       .invocations = invocations,
    };
+
+   bool any_candidate = false;
+   nir_foreach_block(block, impl) {
+      if (block_has_single_lane_select_candidate(block, &t)) {
+         any_candidate = true;
+         break;
+      }
+   }
+   if (!any_candidate) {
+      nir_foreach_function_impl(other, shader)
+         nir_no_progress(other);
+      return false;
+   }
+
+   nir_divergence_analysis(shader);
 
    bool progress = false;
    bool iter;

@@ -161,4 +161,85 @@ TEST(LowerAddressTwoOffsets, UnboundedOffsetsKeepTheirAddress)
    }
 }
 
+/* Reassociated (p + c) + u2u64(raw & ~7) loads (as in BVH traversal or struct
+ * array indexing) pull aligned small constants c into the hardware immediate
+ * offset so CSE shares a single 64-bit base add p + u2u64(raw & ~7). */
+TEST(LowerAddressTwoOffsets, ReassociatedConstOffsetFoldsIntoLoad)
+{
+   const uint64_t p_val = 0x0000123400000000ull;
+   const uint32_t raw_val = 0x00012349u;
+   const uint64_t offsets[4] = {0, 16, 32, 48};
+
+   for (struct options o : all_options) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "reassoc");
+      nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *raw = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *off = nir_u2u64(&b, nir_iand_imm(&b, raw, ~7u));
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+
+      nir_def *acc = nir_imm_zero(&b, 4, 32);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *base = offsets[i] ? nir_iadd_imm(&b, p, offsets[i]) : p;
+         nir_def *addr = nir_iadd(&b, base, off);
+         nir_def *v = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
+         acc = nir_iadd(&b, acc, v);
+      }
+      nir_store_global(&b, acc, out, .align_mul = 16);
+
+      agx_nir_lower_address(b.shader, o.byte_indices, o.byte_offsets,
+                            o.checked_offsets);
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+
+      unsigned iadd64_count = 0;
+      unsigned load_count = 0;
+      nir_intrinsic_instr *loads[4] = {NULL};
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_iadd && alu->def.bit_size == 64)
+                  iadd64_count++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_agx && load_count < 4)
+                  loads[load_count++] = intr;
+            }
+         }
+      }
+      ASSERT_EQ(load_count, 4u);
+      if (!o.byte_indices && !o.byte_offsets) {
+         EXPECT_EQ(iadd64_count, 1u);
+      }
+
+      b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+      nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
+      nir_def_rewrite_uses(raw, nir_imm_int(&b, raw_val));
+      nir_opt_constant_folding(b.shader);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         ASSERT_TRUE(nir_src_is_const(loads[i]->src[0]) &&
+                     nir_src_is_const(loads[i]->src[1]));
+         const unsigned mem_base = nir_intrinsic_base(loads[i]);
+         const unsigned format_shift = util_logbase2(
+            util_format_get_blocksize(nir_intrinsic_format(loads[i])));
+         const uint32_t index = nir_src_as_uint(loads[i]->src[1]);
+         const uint64_t ext = nir_intrinsic_sign_extend(loads[i])
+                                 ? (uint64_t)(int64_t)(int32_t)index
+                                 : (uint64_t)index;
+         const unsigned scale = (mem_base & AGX_NIR_MEMORY_INDEX_BYTES)
+                                   ? 0
+                                   : format_shift + (mem_base & 7);
+         const uint64_t actual =
+            nir_src_as_uint(loads[i]->src[0]) + (ext << scale) +
+            (uint64_t)(int64_t)(int16_t)(mem_base >>
+                                         AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         EXPECT_EQ(actual, p_val + (uint64_t)(raw_val & ~7u) + offsets[i]);
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

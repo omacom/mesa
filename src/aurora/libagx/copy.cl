@@ -13,13 +13,36 @@ libagx_fill(global uint32_t *address, uint32_t value)
    address[cl_global_id.x] = value;
 }
 
-KERNEL(32)
-libagx_copy_uint4(global uint4 *dest, global uint4 *src)
+KERNEL(256)
+libagx_copy_uint4(global uint4 *dest, global uint4 *src, uint count_uint4)
 {
    assert((((uintptr_t)dest) & 0xf) == 0);
    assert((((uintptr_t)src) & 0xf) == 0);
 
-   dest[cl_global_id.x] = src[cl_global_id.x];
+   if (count_uint4 == 0u || cl_global_id.x > ((count_uint4 - 1u) >> 2))
+      return;
+
+   uint base = cl_global_id.x * 4u;
+   uint rem = count_uint4 - base;
+   global uint4 *d = dest + base;
+   global uint4 *s = src + base;
+
+   if (rem >= 4u) {
+      uint4 v0 = s[0];
+      uint4 v1 = s[1];
+      uint4 v2 = s[2];
+      uint4 v3 = s[3];
+      d[0] = v0;
+      d[1] = v1;
+      d[2] = v2;
+      d[3] = v3;
+   } else {
+      d[0] = s[0];
+      if (rem >= 2u)
+         d[1] = s[1];
+      if (rem >= 3u)
+         d[2] = s[2];
+   }
 }
 
 KERNEL(32)

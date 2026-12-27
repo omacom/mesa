@@ -55,38 +55,25 @@ extern "C" {
  * decision, not a hardware limit. Keep the legacy limit unchanged.
  */
 #define HK_MAX_RAY_RECURSION_DEPTH 3
-/* Pipelines up to this depth keep the inlined megakernel. Deeper G17P
- * pipelines run their stages as continuations from one scheduler loop, which
- * holds one copy of every stage and of traversal at any depth. */
+/* Pipelines up to this depth keep the inlined megakernel unless inlining
+ * would copy 64-bit float code. Deeper G17P pipelines, and those, run their
+ * stages as continuations from one scheduler loop, which holds one copy of
+ * every stage and of traversal at any depth. */
 #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
 /* Matches D3D12's maximum declarable recursion depth and RADV; KHR requires at least 1. */
 #define HK_G17P_MAX_RAY_RECURSION_DEPTH 31
 /* Defensive ceiling for invalid requests from older stage-library clients. */
 #define HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH 31
 
-#define HK_RT_WORKGROUP_SIZE_X_32      32
-#define HK_RT_WORKGROUP_SIZE_X_32_LOG2 5
-#define HK_RT_TILE_2D_X_32             8
-#define HK_RT_TILE_2D_X_32_LOG2        3
-#define HK_RT_TILE_2D_Y_32             4
-#define HK_RT_TILE_2D_Y_32_LOG2        2
+#define HK_RT_WORKGROUP_SIZE_X      32
+#define HK_RT_WORKGROUP_SIZE_X_LOG2 5
+#define HK_RT_WORKGROUP_SIZE_Y      1
+#define HK_RT_WORKGROUP_SIZE_Z      1
 
-#define HK_RT_WORKGROUP_SIZE_X_64      64
-#define HK_RT_WORKGROUP_SIZE_X_64_LOG2 6
-#define HK_RT_TILE_2D_X_64             8
-#define HK_RT_TILE_2D_X_64_LOG2        3
-#define HK_RT_TILE_2D_Y_64             8
-#define HK_RT_TILE_2D_Y_64_LOG2        3
-
-#define HK_RT_WORKGROUP_SIZE_X      HK_RT_WORKGROUP_SIZE_X_64
-#define HK_RT_WORKGROUP_SIZE_X_LOG2 HK_RT_WORKGROUP_SIZE_X_64_LOG2
-#define HK_RT_WORKGROUP_SIZE_Y 1
-#define HK_RT_WORKGROUP_SIZE_Z 1
-
-#define HK_RT_TILE_2D_X      HK_RT_TILE_2D_X_64
-#define HK_RT_TILE_2D_X_LOG2 HK_RT_TILE_2D_X_64_LOG2
-#define HK_RT_TILE_2D_Y      HK_RT_TILE_2D_Y_64
-#define HK_RT_TILE_2D_Y_LOG2 HK_RT_TILE_2D_Y_64_LOG2
+#define HK_RT_TILE_2D_X      8
+#define HK_RT_TILE_2D_X_LOG2 3
+#define HK_RT_TILE_2D_Y      4
+#define HK_RT_TILE_2D_Y_LOG2 2
 
 struct hk_ray_tracing_group_handle {
    uint32_t index;
@@ -248,12 +235,6 @@ uint32_t hk_rt_group_stack_size(const struct hk_rt_stack_sizes *sizes,
  * rays, for the megakernel's fixed workgroup size.  The megakernel bounds-checks
  * its own launch id, so a partial trailing workgroup is safe.
  */
-bool hk_rt_wg_64_enabled(void);
-uint32_t hk_rt_workgroup_size_x_log2(void);
-uint32_t hk_rt_workgroup_size_x(void);
-void hk_rt_launch_group_count_for_wg(uint32_t width, uint32_t height,
-                                     uint32_t depth, uint32_t wg_size_x_log2,
-                                     uint32_t out[3]);
 void hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
                               uint32_t out[3]);
 

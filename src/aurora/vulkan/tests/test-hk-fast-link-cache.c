@@ -5,10 +5,17 @@
  * hk_shader::linked (hk_shader_fast_link_lookup_lockfree,
  * hk_shader_fast_link_publish_locked, and hk_get_fast_linked).
  */
+#include "aurora/compiler/agx_compile.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "hk_device.h"
+#include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "util/blob.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
+#include "vk_alloc.h"
 #undef NDEBUG
 #include <assert.h>
 #include <pthread.h>
@@ -636,6 +643,221 @@ test_stage_hash_collision(mesa_shader_stage stage)
    destroy_shader(&shader);
 }
 
+static void
+test_lazy_link_ht_init(void)
+{
+   static const mesa_shader_stage lazy_stages[] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_FRAGMENT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lazy_stages); ++i) {
+      struct hk_shader shader;
+      memset(&shader, 0, sizeof(shader));
+      shader.info.stage = lazy_stages[i];
+      CHECK(hk_init_link_ht(&shader, lazy_stages[i]) == VK_SUCCESS);
+      CHECK(shader.linked.ht == NULL);
+      CHECK(shader.linked.lazy_ht);
+      CHECK(hk_shader_has_link_ht(&shader));
+
+      simple_mtx_lock(&shader.linked.lock);
+      CHECK(hk_shader_ensure_link_ht_locked(&shader));
+      simple_mtx_unlock(&shader.linked.lock);
+      CHECK(shader.linked.ht != NULL);
+      CHECK(!shader.linked.lazy_ht);
+      CHECK(hk_shader_has_link_ht(&shader));
+
+      destroy_shader(&shader);
+   }
+
+   static const mesa_shader_stage single_stages[] = {
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_TASK,
+      MESA_SHADER_MESH,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(single_stages); ++i) {
+      struct hk_shader shader;
+      memset(&shader, 0, sizeof(shader));
+      shader.info.stage = single_stages[i];
+      CHECK(hk_init_link_ht(&shader, single_stages[i]) == VK_SUCCESS);
+      CHECK(shader.linked.ht == NULL);
+      CHECK(!shader.linked.lazy_ht);
+      CHECK(!hk_shader_has_link_ht(&shader));
+      destroy_shader(&shader);
+   }
+}
+
+static nir_shader *
+build_test_nested_nir(mesa_shader_stage stage, const char *name)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(stage, &agx_nir_options, "%s", name);
+   nir_def *acc = nir_imm_int(&b, 1);
+   for (unsigned i = 0; i < 48; ++i)
+      acc = nir_iadd(&b, acc, nir_imm_int(&b, (int)(i + 3)));
+   nir_def *addr = nir_imm_int64(&b, 0x1000);
+   nir_store_global(&b, acc, addr, .align_mul = 4);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+test_nested_nir_compression_roundtrip(void)
+{
+   static const mesa_shader_stage stages[] = {
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_FRAGMENT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      nir_shader *orig = build_test_nested_nir(
+         stages[i],
+         stages[i] == MESA_SHADER_COMPUTE ? "preamble_test" : "local_read_test");
+
+      struct blob raw_blob;
+      blob_init(&raw_blob);
+      nir_serialize(&raw_blob, orig, false);
+      CHECK(!raw_blob.out_of_memory);
+      CHECK(raw_blob.size > 256);
+
+      void *packed = NULL;
+      size_t packed_size = 0;
+      CHECK(hk_serialize_nested_nir(orig, &packed, &packed_size));
+      CHECK(packed != NULL && packed_size > 0);
+#ifdef HAVE_COMPRESSION
+      CHECK(packed_size < raw_blob.size);
+      uint32_t magic = 0;
+      memcpy(&magic, packed, sizeof(magic));
+      CHECK(magic == 0x5A4E4952u);
+#endif
+
+      nir_shader *rt_packed =
+         hk_deserialize_nested_nir(NULL, packed, packed_size, stages[i]);
+      CHECK(rt_packed != NULL);
+      CHECK(rt_packed->info.stage == stages[i]);
+
+      nir_shader *rt_raw =
+         hk_deserialize_nested_nir(NULL, raw_blob.data, raw_blob.size, stages[i]);
+      CHECK(rt_raw != NULL);
+      CHECK(rt_raw->info.stage == stages[i]);
+
+      ralloc_free(rt_raw);
+      ralloc_free(rt_packed);
+      free(packed);
+      blob_finish(&raw_blob);
+      ralloc_free(orig);
+   }
+}
+
+static struct hk_api_shader *
+make_fake_api_shader(struct hk_device *dev)
+{
+   struct vk_shader *vk = vk_shader_zalloc(
+      &dev->vk, &hk_shader_ops, MESA_SHADER_VERTEX, NULL,
+      hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   CHECK(vk != NULL);
+   struct hk_api_shader *obj = container_of(vk, struct hk_api_shader, vk);
+   hk_foreach_variant(obj, shader) {
+      simple_mtx_init(&shader->linked.lock, mtx_plain);
+   }
+   return obj;
+}
+
+static void
+test_shader_binary_cache_clock_eviction(void)
+{
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(pdev != NULL && dev != NULL);
+
+   pdev->dev.chip = AGX_CHIP_G17P;
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   u_rwlock_init(&dev->shader_binary_cache.lock);
+   dev->shader_binary_cache.count = 0;
+   dev->shader_binary_cache.clock_hand = 0;
+
+   const uint32_t ver = 1;
+   uint64_t payloads[HK_SHADER_BINARY_CACHE_MAX + 64][2];
+   uint64_t hashes[HK_SHADER_BINARY_CACHE_MAX + 64];
+   for (unsigned i = 0; i < HK_SHADER_BINARY_CACHE_MAX + 64; ++i) {
+      payloads[i][0] = 0x9e3779b97f4a7c15ull ^ (uint64_t)i;
+      payloads[i][1] = ((uint64_t)i << 32) | 0x484b5348u;
+      /* Mix both unique and deliberately colliding bucket indices to exercise
+       * head- and tail-of-chain unlinks during clock eviction. */
+      hashes[i] = ((uint64_t)(i + 1) << 16) | (uint64_t)(i & 0x3fu);
+   }
+
+   /* Fill the cache to capacity. */
+   for (unsigned i = 0; i < HK_SHADER_BINARY_CACHE_MAX; ++i) {
+      struct hk_api_shader *tmpl = make_fake_api_shader(dev);
+      struct hk_shader_binary_cache_entry *e = hk_shader_binary_cache_insert(
+         dev, payloads[i], sizeof(payloads[i]), hashes[i], ver, tmpl);
+      CHECK(e != NULL);
+      hk_shader_binary_cache_entry_unref(dev, e);
+   }
+   CHECK(dev->shader_binary_cache.count == HK_SHADER_BINARY_CACHE_MAX);
+
+   /* Mark entries 0..15 as hot via lookup (sets referenced=1). */
+   for (unsigned i = 0; i < 16; ++i) {
+      struct hk_shader_binary_cache_entry *e = hk_shader_binary_cache_lookup(
+         dev, payloads[i], sizeof(payloads[i]), hashes[i], ver);
+      CHECK(e != NULL);
+      hk_shader_binary_cache_entry_unref(dev, e);
+   }
+
+   /* Duplicate insert of a hot key must return the existing entry and keep count fixed. */
+   {
+      struct hk_shader_binary_cache_entry *orig = hk_shader_binary_cache_lookup(
+         dev, payloads[3], sizeof(payloads[3]), hashes[3], ver);
+      CHECK(orig != NULL);
+      struct hk_api_shader *dup_tmpl = make_fake_api_shader(dev);
+      struct hk_shader_binary_cache_entry *dup = hk_shader_binary_cache_insert(
+         dev, payloads[3], sizeof(payloads[3]), hashes[3], ver, dup_tmpl);
+      CHECK(dup == orig);
+      hk_shader_binary_cache_entry_unref(dev, dup);
+      hk_shader_binary_cache_entry_unref(dev, orig);
+      CHECK(dev->shader_binary_cache.count == HK_SHADER_BINARY_CACHE_MAX);
+   }
+
+   /* Insert 64 more entries: clock eviction must protect hot 0..15 and evict cold 16..79. */
+   for (unsigned i = HK_SHADER_BINARY_CACHE_MAX;
+        i < HK_SHADER_BINARY_CACHE_MAX + 64; ++i) {
+      struct hk_api_shader *tmpl = make_fake_api_shader(dev);
+      struct hk_shader_binary_cache_entry *e = hk_shader_binary_cache_insert(
+         dev, payloads[i], sizeof(payloads[i]), hashes[i], ver, tmpl);
+      CHECK(e != NULL);
+      hk_shader_binary_cache_entry_unref(dev, e);
+   }
+   CHECK(dev->shader_binary_cache.count == HK_SHADER_BINARY_CACHE_MAX);
+
+   for (unsigned i = 0; i < 16; ++i) {
+      struct hk_shader_binary_cache_entry *e = hk_shader_binary_cache_lookup(
+         dev, payloads[i], sizeof(payloads[i]), hashes[i], ver);
+      CHECK(e != NULL);
+      hk_shader_binary_cache_entry_unref(dev, e);
+   }
+   for (unsigned i = 16; i < 80; ++i) {
+      struct hk_shader_binary_cache_entry *e = hk_shader_binary_cache_lookup(
+         dev, payloads[i], sizeof(payloads[i]), hashes[i], ver);
+      CHECK(e == NULL);
+   }
+   for (unsigned i = HK_SHADER_BINARY_CACHE_MAX;
+        i < HK_SHADER_BINARY_CACHE_MAX + 64; ++i) {
+      struct hk_shader_binary_cache_entry *e = hk_shader_binary_cache_lookup(
+         dev, payloads[i], sizeof(payloads[i]), hashes[i], ver);
+      CHECK(e != NULL);
+      hk_shader_binary_cache_entry_unref(dev, e);
+   }
+
+   hk_shader_binary_cache_finish(dev);
+   CHECK(dev->shader_binary_cache.count == 0);
+   CHECK(dev->shader_binary_cache.clock_hand == 0);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -651,8 +873,11 @@ main(void)
    test_stage_prelink_promotion(dev, MESA_SHADER_FRAGMENT);
    test_stage_concurrent(dev, MESA_SHADER_VERTEX);
    test_stage_concurrent(dev, MESA_SHADER_FRAGMENT);
+   test_lazy_link_ht_init();
+   test_nested_nir_compression_roundtrip();
+   test_shader_binary_cache_clock_eviction();
 
    free(dev);
-   puts("PASS: lock-free fast-link cache (16-slot + hash pre-filter) VS/FS hit/miss, hash-collision, prelink promotion, overflow, and 8-thread stress verified");
+   puts("PASS: lock-free fast-link cache, lazy link_ht, nested NIR zstd compression, and O(1) clock shader binary cache verified");
    return 0;
 }

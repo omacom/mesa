@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include "gallium/include/pipe/p_defines.h"
 #include "poly/cl/libpoly.h"
 #include "poly/nir/poly_nir.h"
@@ -20,6 +21,193 @@
 #include "nir_builder_opcodes.h"
 #include "nir_lower_blend.h"
 #include "shader_enums.h"
+
+static bool
+d3d_float_rt_classify(enum pipe_format format, bool *is_f16)
+{
+   switch (format) {
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      *is_f16 = false;
+      return true;
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16X16_FLOAT:
+      *is_f16 = true;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+rt_blend_is_replace(const nir_lower_blend_rt *rt)
+{
+   return !rt->advanced_blend &&
+          rt->rgb.func == PIPE_BLEND_ADD &&
+          rt->rgb.src_factor == PIPE_BLENDFACTOR_ONE &&
+          rt->rgb.dst_factor == PIPE_BLENDFACTOR_ZERO &&
+          rt->alpha.func == PIPE_BLEND_ADD &&
+          rt->alpha.src_factor == PIPE_BLENDFACTOR_ONE &&
+          rt->alpha.dst_factor == PIPE_BLENDFACTOR_ZERO;
+}
+
+struct d3d_float_rt_widen_ctx {
+   const struct agx_fs_epilog_key *key;
+   const nir_lower_blend_options *opts;
+};
+
+/* Widen 16-bit fragment outputs targeting blended float RTs to fp32 before
+ * nir_lower_blend so finite blend sums cannot overflow to +-Inf in fp16
+ * RTNE arithmetic prior to RTZ narrowing/clamping. */
+static bool
+widen_d3d_float_rt_blend_input(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const struct d3d_float_rt_widen_ctx *ctx = data;
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < FRAG_RESULT_DATA0 || sem.location > FRAG_RESULT_DATA7)
+      return false;
+
+   const unsigned rt = sem.location - FRAG_RESULT_DATA0;
+   bool is_f16 = false;
+   if (!d3d_float_rt_classify(ctx->key->rt_formats[rt], &is_f16))
+      return false;
+
+   if (ctx->opts->logicop_enable || rt_blend_is_replace(&ctx->opts->rt[rt]))
+      return false;
+
+   nir_def *val = intr->src[0].ssa;
+   if (val->bit_size != 16)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0], nir_f2f32(b, val));
+   nir_intrinsic_set_src_type(intr, nir_type_float32);
+   return true;
+}
+
+bool
+agx_nir_widen_d3d_float_rt_blend_inputs(nir_shader *s,
+                                        const struct agx_fs_epilog_key *key,
+                                        const nir_lower_blend_options *opts)
+{
+   if (!key->d3d_clamp_float_rt)
+      return false;
+
+   struct d3d_float_rt_widen_ctx ctx = {
+      .key = key,
+      .opts = opts,
+   };
+   return nir_shader_intrinsics_pass(s, widen_d3d_float_rt_blend_input,
+                                     nir_metadata_control_flow, &ctx);
+}
+
+struct d3d_float_rt_clamp_ctx {
+   const struct agx_fs_epilog_key *key;
+   const struct agx_tilebuffer_layout *tib;
+   bool native_r11g11b10_rtz;
+};
+
+static bool
+clamp_d3d_float_rt_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct d3d_float_rt_clamp_ctx *ctx = data;
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < FRAG_RESULT_DATA0 || sem.location > FRAG_RESULT_DATA7)
+      return false;
+
+   const unsigned rt = sem.location - FRAG_RESULT_DATA0;
+   bool is_f16 = false;
+   if (!d3d_float_rt_classify(ctx->key->rt_formats[rt], &is_f16))
+      return false;
+
+   nir_def *val = intr->src[0].ssa;
+   const unsigned bs = val->bit_size;
+   if (is_f16) {
+      /* Finite fp16 values are already within [-65504, 65504]. Narrow fp32
+       * via f2f16_rtz: 1-instruction hardware RTZ on AGX3B/AGX3C (replacing
+       * the RTNE narrowing in agx_emit_local_store_pixel), lowered to exact
+       * software step-back RTZ on AGX2/G18G by agx_nir_lower_f2f16_rtz(). */
+      if (bs != 32)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      const uint32_t prev_fp_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+      nir_def *res = nir_f2f16_rtz(b, val);
+      b->fp_math_ctrl = prev_fp_ctrl;
+      nir_src_rewrite(&intr->src[0], res);
+      nir_intrinsic_set_src_type(intr, nir_type_float16);
+      return true;
+   }
+
+   /* R11G11B10_FLOAT: unspilled native epilogs already round toward zero
+    * (AGX3_PACKED_RG11B10 on AGX3B/AGX3C, and nir_format_pack_11f11f10f ->
+    * f2f16_rtz + bit truncation on G18G). Only AGX2 tile stores (rg11b10f
+    * RTNE) and spilled RTs (PBE image stores) need a software max-finite
+    * clamp. */
+   if (ctx->native_r11g11b10_rtz && !ctx->tib->spilled[rt])
+      return false;
+   if (bs != 16 && bs != 32)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const uint32_t prev_fp_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan;
+
+   const unsigned comps = val->num_components;
+   const unsigned comp_base = nir_intrinsic_component(intr);
+   nir_def *inf = nir_imm_floatN_t(b, INFINITY, bs);
+   nir_def *ninf = nir_imm_floatN_t(b, -INFINITY, bs);
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, bs);
+   nir_def *max_rg = nir_imm_floatN_t(b, 65024.0, bs);
+   nir_def *max_b = nir_imm_floatN_t(b, 64512.0, bs);
+   nir_def *ch[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < comps; ++c) {
+      const unsigned ch_idx = comp_base + c;
+      nir_def *x = nir_channel(b, val, c);
+      if (ch_idx < 3) {
+         nir_def *is_finite = nir_flt(b, nir_fabs(b, x), inf);
+         nir_def *is_ninf = nir_feq(b, x, ninf);
+         nir_def *hi = (ch_idx == 2) ? max_b : max_rg;
+         nir_def *clamped = nir_fclamp(b, x, zero, hi);
+         ch[c] = nir_bcsel(b, is_finite, clamped,
+                           nir_bcsel(b, is_ninf, zero, x));
+      } else {
+         ch[c] = x;
+      }
+   }
+
+   b->fp_math_ctrl = prev_fp_ctrl;
+   nir_src_rewrite(&intr->src[0], nir_vec(b, ch, comps));
+   return true;
+}
+
+bool
+agx_nir_clamp_d3d_float_rt_outputs(nir_shader *s,
+                                   const struct agx_fs_epilog_key *key,
+                                   const struct agx_tilebuffer_layout *tib,
+                                   bool native_r11g11b10_rtz)
+{
+   if (!key->d3d_clamp_float_rt)
+      return false;
+
+   struct d3d_float_rt_clamp_ctx ctx = {
+      .key = key,
+      .tib = tib,
+      .native_r11g11b10_rtz = native_r11g11b10_rtz,
+   };
+   return nir_shader_intrinsics_pass(s, clamp_d3d_float_rt_output,
+                                     nir_metadata_control_flow, &ctx);
+}
 
 static bool drop_unit_range_source_clamps(nir_shader *s);
 
@@ -696,13 +884,19 @@ pad_blended_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        key->scaled_formats[rt] == PIPE_FORMAT_NONE)
       return false;
 
+   unsigned old_comps = intr->num_components;
    unsigned comps = util_format_get_nr_components(key->rt_formats[rt]);
-   if (intr->num_components >= comps)
+   if (old_comps >= comps)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_src_rewrite(&intr->src[0], nir_pad_vector(b, intr->src[0].ssa, comps));
    intr->num_components = comps;
+   /* nir_lower_blend trims write_mask to the API component count; widen it
+    * back to the physical store width when all API channels are written so
+    * padded 3-channel RGB targets emit full 4-channel tile stores. */
+   if (nir_intrinsic_write_mask(intr) == BITFIELD_MASK(old_comps))
+      nir_intrinsic_set_write_mask(intr, BITFIELD_MASK(comps));
    return true;
 }
 
@@ -991,6 +1185,12 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       if (key->rt_formats[i] == PIPE_FORMAT_NONE)
          continue;
 
+      const enum pipe_format api_fmt =
+         key->blend_formats[i] != PIPE_FORMAT_NONE
+            ? key->blend_formats[i]
+            : key->scaled_formats[i] != PIPE_FORMAT_NONE
+                 ? key->scaled_formats[i]
+                 : key->rt_formats[i];
       if (agx_fs_epilog_clear_fill_for_rt(key, i) !=
           AGX_EPILOG_CLEAR_FILL_NONE) {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
@@ -1005,11 +1205,17 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          colormasks[i] = 0;
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else if ((!g18_ms ||
-                  util_format_colormask_full(
-                     util_format_description(key->rt_formats[i]),
-                     key->blend.rt[i].colormask)) &&
+                  util_format_colormask_full(util_format_description(api_fmt),
+                                             key->blend.rt[i].colormask)) &&
                  agx_tilebuffer_supports_mask(&tib, i)) {
          colormasks[i] = key->blend.rt[i].colormask;
+         unsigned api_comps = util_format_get_nr_components(api_fmt);
+         unsigned phys_comps = util_format_get_nr_components(key->rt_formats[i]);
+         if (phys_comps > api_comps &&
+             (colormasks[i] & BITFIELD_MASK(api_comps)) ==
+                BITFIELD_MASK(api_comps)) {
+            colormasks[i] |= BITFIELD_MASK(phys_comps);
+         }
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
@@ -1144,7 +1350,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       if (kills) {
          b->shader->info.fs.uses_discard = true;
          single_sample_coverage_applied =
-            key->m5_coverage && key->nr_samples == 1;
+            (key->m5_coverage || key->native_epilog) && key->nr_samples == 1;
       }
    }
 
@@ -1153,9 +1359,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     */
    if (key->link.write_z || key->link.write_s) {
       nir_def *zs_samples =
-         write_samples ? nir_iand(b, write_samples,
-                                  nir_load_active_samples_agx(b))
-                       : nir_imm_intN_t(b, 0xFF, 16);
+         write_samples && !single_sample_coverage_applied
+            ? nir_iand(b, write_samples, nir_load_active_samples_agx(b))
+            : nir_imm_intN_t(b, 0xFF, 16);
       if (zs_alpha_coverage)
          zs_samples = nir_iand(b, zs_samples, zs_alpha_coverage);
       nir_def *depth =
@@ -1177,6 +1383,10 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    if (key->blend.alpha_to_one)
       NIR_PASS(_, b->shader, nir_lower_alpha_to_one);
 
+   if (key->d3d_clamp_float_rt)
+      NIR_PASS(_, b->shader, agx_nir_widen_d3d_float_rt_blend_inputs, key,
+               &opts);
+
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
    if (key->colour_unit_range)
       NIR_PASS(_, b->shader, drop_unit_range_source_clamps);
@@ -1184,6 +1394,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                               nir_metadata_control_flow, (void *)key);
    nir_shader_intrinsics_pass(b->shader, pad_blended_output,
                               nir_metadata_control_flow, (void *)key);
+   if (key->d3d_clamp_float_rt)
+      NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
+               true);
 
    /* Native1130 (run 1139): Apple's fragments for a G18 mixed-format tile
     * neither load nor store a target whose write mask selects none of its
@@ -1982,6 +2195,13 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
    if (key->run_zs_tests && !b->shader->info.fs.uses_discard) {
       nir_def *all = nir_imm_intN_t(b, 0xff, 16);
       nir_sample_mask_agx(b, all, all);
+      /* Running Z/S tests with an all-live mask ahead of a later shader part
+       * discard commits punch-through visibility to ISP HSR before the discard
+       * executes, which drops prior tile color on discarded samples under
+       * AGX_PASS_TYPE_PUNCH_THROUGH. Mark the prolog as reading the tilebuffer
+       * so agx_fast_link() keeps the linked program TRANSLUCENT_PUNCH_THROUGH
+       * and prevents partial-MRT HSR promotion back to PUNCH_THROUGH. */
+      b->shader->info.fs.uses_fbfetch_output = true;
    }
 
    /* Then, lower the prolog */

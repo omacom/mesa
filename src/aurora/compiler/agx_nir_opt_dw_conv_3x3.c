@@ -877,6 +877,25 @@ scan_cf_list(struct exec_list *cf_list, struct hash_table *visited)
    return false;
 }
 
+static bool
+cf_list_has_nested_loop(struct exec_list *cf_list, bool inside_loop)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_nested_loop(&nif->then_list, inside_loop) ||
+             cf_list_has_nested_loop(&nif->else_list, inside_loop))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         if (inside_loop)
+            return true;
+         if (cf_list_has_nested_loop(&nir_cf_node_as_loop(node)->body, true))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_dw_conv_3x3(nir_shader *nir)
 {
@@ -885,7 +904,8 @@ agx_nir_opt_dw_conv_3x3(nir_shader *nir)
 
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
-      if (!impl->function->is_entrypoint) {
+      if (!impl->function->is_entrypoint ||
+          !cf_list_has_nested_loop(&impl->body, false)) {
          nir_no_progress(impl);
          continue;
       }

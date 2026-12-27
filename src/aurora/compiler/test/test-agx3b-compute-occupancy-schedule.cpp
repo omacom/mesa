@@ -558,12 +558,11 @@ block_instr_order(agx_block *block)
    return order;
 }
 
-TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryAppliesToAgx2AndAgx3)
 {
    /* Wide independent non-coherent device loads consumed in reverse order
-    * cannot be sunk while loads stay serialized in the DAG. The retry with
-    * independent load reordering is gated to AGX3B/AGX3C so AGX2 preserves
-    * its baseline schedule verbatim. */
+    * cannot be sunk while loads stay serialized in the DAG. Spilling blocks
+    * retry with independent load reordering on AGX2 as well as AGX3B/AGX3C. */
    struct target_case {
       enum agx_isa_encoding encoding;
       enum agx_chip chip;
@@ -571,8 +570,8 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
       bool expect_reorder;
    };
    const target_case cases[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT, true},
@@ -626,12 +625,12 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
    }
 }
 
-TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakGatedToAgx3)
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakAppliesToAgx2AndAgx3)
 {
    /* A block with an irreducible live-in peak above the register budget and
     * a separate grouped-def range hits the exact same peak under bottom-up
     * scheduling, but with lower integrated spill-budget excess. Equal-peak
-    * tie-breaking is gated to AGX3B/AGX3C so AGX2 keeps the original order. */
+    * tie-breaking applies to spilling AGX2 blocks as well as AGX3B/AGX3C. */
    struct target_case {
       enum agx_isa_encoding encoding;
       enum agx_chip chip;
@@ -639,8 +638,8 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakGatedToAg
       bool expect_tiebreak;
    };
    const target_case cases[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT, true},
@@ -2023,4 +2022,282 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3bFlatVertexOverlapsWithinOccupancyStep
    /* Negative control: near AGX3B's 184/192-half ceiling refuses batching. */
    int peak_hi = 0;
    EXPECT_EQ(run_vertex(90, &peak_hi), 1u);
+}
+
+/* AGX3B occupancy lifting steps beyond 2 tiers while each trial remains clean,
+ * and allows bounded scoreboard wait-carrier slack (1 per 512 native
+ * instructions, clamped to [2, 32]) only when spills, scratch, loop drains and
+ * control-flow drains do not regress. */
+TEST_F(Agx3bComputeOccupancySchedule, MultiStepOccupancyAndCarrierSlackGate)
+{
+   EXPECT_EQ(agx_occupancy_lift_max_steps(true), 6u);
+   EXPECT_EQ(agx_occupancy_lift_max_steps(false), 2u);
+
+   struct agx_shader_info base = {};
+   struct agx_shader_info cand = {};
+   base.stats.native = 256;
+   base.stats.cf_drains = 1;
+   cand.stats.cf_drains = 1;
+
+   /* Minimum floor of 2 carriers on small clean lifts. */
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                576, 704),
+             2u);
+
+   /* Proportional scaling (1 carrier per 512 native instructions). */
+   base.stats.native = 4096;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                576, 704),
+             8u);
+
+   /* Hard cap at 32 carriers on very large shaders. */
+   base.stats.native = 30000;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                576, 704),
+             32u);
+
+   /* Reject non-AGX3B, target == 0, spilling base, or non-increasing threads. */
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(false, 144, false, &base, &cand,
+                                                576, 704),
+             0u);
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 0, false, &base, &cand,
+                                                576, 704),
+             0u);
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, true, &base, &cand,
+                                                576, 704),
+             0u);
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                704, 704),
+             0u);
+
+   /* Reject candidate spills, scratch, loop drains, or extra cf_drains. */
+   struct agx_shader_info bad = cand;
+   bad.stats.spills = 1;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.stats.fills = 1;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.scratch_size = 16;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.stats.loop_cf_drains = 1;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.stats.cf_drains = 2;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, Agx2SpillingBlockRetriesLoadReordering)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   ctx->stage = MESA_SHADER_COMPUTE;
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.has_scratch = true;
+   ctx->key = &key;
+
+   agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_index base = agx_mov_imm(b, 64, 0x10000);
+   agx_index out_base = agx_mov_imm(b, 64, 0x20000);
+
+   /* 36 independent vec4 device loads = 36 * 8 = 288 halves (> AGX_NUM_REGS).
+    * Without load reordering they all stay live together before the consumer
+    * chain; with AGX2 spill-budget recovery, agx_pressure_schedule() reorders
+    * independent loads next to their consumers so peak pressure drops well
+    * below AGX_NUM_REGS. */
+   constexpr unsigned N = 36;
+   agx_index loads[N];
+   for (unsigned i = 0; i < N; ++i) {
+      agx_index dst = agx_temp(ctx, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_device_load_to(b, dst, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                         BITFIELD_MASK(4), 0, 0);
+      loads[i] = dst;
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < N; ++i) {
+      agx_index ch[4] = {
+         agx_temp(ctx, AGX_SIZE_32),
+         agx_temp(ctx, AGX_SIZE_32),
+         agx_temp(ctx, AGX_SIZE_32),
+         agx_temp(ctx, AGX_SIZE_32),
+      };
+      agx_instr *sp = agx_split(b, 4, loads[i]);
+      for (unsigned k = 0; k < 4; ++k)
+         sp->dest[k] = ch[k];
+      acc = agx_fadd(b, acc, ch[0]);
+      acc = agx_fadd(b, acc, ch[1]);
+      acc = agx_fadd(b, acc, ch[2]);
+      acc = agx_fadd(b, acc, ch[3]);
+   }
+   agx_device_store(b, acc, out_base, agx_immediate(0), AGX_FORMAT_I32,
+                    BITFIELD_MASK(1), 0, 0);
+   agx_stop(b);
+
+   agx_pressure_schedule(ctx);
+
+   /* Verify that loads were interleaved with their consumers rather than all
+    * 36 loads remaining hoisted at the top of the block. */
+   unsigned max_consecutive_loads = 0;
+   unsigned cur_loads = 0;
+   agx_foreach_instr_in_block(blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         cur_loads++;
+         if (cur_loads > max_consecutive_loads)
+            max_consecutive_loads = cur_loads;
+      } else if (I->op == AGX_OPCODE_FADD) {
+         cur_loads = 0;
+      }
+   }
+   EXPECT_LT(max_consecutive_loads, N / 2);
+
+   ralloc_free(memctx);
+}
+
+/* On AGX3B compute, a low-headroom block near the 1024-thread ceiling (~102
+ * halves) with pure threadgroup local_loads (device_loads == 0 && samples == 0)
+ * must stay inside the 104-half occupancy step instead of hoisting multiple
+ * vec4 local_loads past 128 halves (768 threads). A matching block with
+ * device_loads > 0 retains the existing low-headroom multi-load hoisting. */
+TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockStaysInOccupancyStep)
+{
+   for (unsigned use_device = 0; use_device < 2; ++use_device) {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G17P, 64);
+      agx_context *ctx = b->shader;
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *body = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      /* Hold live 32-bit values across the loop so baseline peak is ~102 halves
+       * (inside the 104-half 1024-thread tier with tight step headroom). */
+      const unsigned nr_held = use_device ? 44 : 46;
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < nr_held; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      b->cursor = agx_after_block(body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         if (use_device) {
+            agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                               0xf, 0, false);
+         } else {
+            agx_local_load_to(b, v, agx_immediate(i * 16), agx_immediate(0),
+                              AGX_FORMAT_I32, 0xf);
+         }
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = agx_fadd(b, acc, sp->dest[c]);
+      }
+      agx_unit_test(b, acc);
+      agx_jmp_exec_any(b, body);
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = acc;
+      for (unsigned i = 0; i < nr_held; ++i)
+         out = agx_fadd(b, out, held[i]);
+      agx_unit_test(b, out);
+      agx_stop(b);
+
+      agx_validate(ctx, "before agx3b local_load step clamp");
+      const int before = block_peak_halves(ctx, body);
+      ASSERT_GE(before, 98);
+      ASSERT_LE(before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after agx3b local_load step clamp");
+
+      const int after = block_peak_halves(ctx, body);
+      if (!use_device) {
+         EXPECT_LE(after, 104);
+      } else {
+         EXPECT_GT(after, 104);
+      }
+   }
+}
+
+/* A single tap plus a buffer read misses both multi-read thresholds.
+ * Keep them in flight together and fill their latency with independent ALU.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, FogOverlapsSingleTapAndBufferRead)
+{
+   static const uint8_t module[32] = {
+      0xfb, 0x7b, 0xc8, 0xe9, 0x96, 0xab, 0xc0, 0x8e,
+      0xb4, 0xc0, 0xf4, 0xa2, 0x5c, 0xad, 0xfb, 0x6b,
+      0xa0, 0xf6, 0xc8, 0x93, 0x01, 0xf7, 0x21, 0x07,
+      0xd7, 0xde, 0x04, 0xaf, 0x8f, 0x2d, 0x9c, 0x29,
+   };
+   for (bool fog : {false, true}) {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 64);
+      agx_context *ctx = b->shader;
+      if (fog)
+         memcpy(ctx->nir->info.source_blake3, module, sizeof(module));
+      agx_block *block = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(3, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+      agx_index tap = agx_temp(ctx, AGX_SIZE_32);
+      agx_texture_sample_to(b, tap, coord, agx_zero(), agx_zero(), agx_zero(),
+                            agx_zero(), agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 1, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_index a = agx_fmul(b, tap, x);
+      agx_index v = y;
+      for (unsigned i = 0; i < 16; ++i)
+         v = agx_ffma(b, v, x, y);
+      agx_index data = agx_temp(ctx, AGX_SIZE_32);
+      agx_device_load_to(b, data, base, agx_zero(), AGX_FORMAT_I32, 1, 0, false);
+      agx_unit_test(b, agx_ffma(b, data, a, v));
+
+      agx_validate(ctx, "before fog scheduling");
+      const int before = block_peak_halves(ctx, block);
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after fog scheduling");
+      agx_sample_overlap_stats stats = {};
+      agx_measure_sample_overlaps(ctx, &stats);
+      EXPECT_EQ(stats.nonloop_mem_overlaps, unsigned(fog));
+      if (fog)
+         EXPECT_GT(stats.nonloop_issue_dist, 8u);
+      else
+         EXPECT_EQ(stats.nonloop_issue_dist, 1u);
+      EXPECT_LE(block_peak_halves(ctx, block),
+                agx_occupancy_for_register_count(before).max_registers);
+   }
 }

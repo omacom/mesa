@@ -107,6 +107,7 @@ struct TailFixture {
       nir_index_blocks(nb.impl);
       ctx->indexed_nir_blocks =
          rzalloc_array(ctx, agx_block *, nb.impl->num_blocks);
+      ctx->num_indexed_nir_blocks = nb.impl->num_blocks;
       ctx->indexed_nir_blocks[nir_impl_last_block(nb.impl)->index] = tail;
       ctx->stage = MESA_SHADER_FRAGMENT;
       key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
@@ -124,6 +125,27 @@ struct TailFixture {
       agx_instr *i = agx_alloc_instr(b, opcode, 0, 0);
       agx_builder_insert(&b->cursor, i);
       return i;
+   }
+   agx_instr *tail_start(enum agx_opcode opcode)
+   {
+      b->cursor = agx_before_block(tail);
+      agx_instr *i = agx_alloc_instr(b, opcode, 0, 0);
+      agx_builder_insert(&b->cursor, i);
+      return i;
+   }
+   /* Inserted in order at the start of the tail, before its colour wait. */
+   void tail_depth(void)
+   {
+      b->cursor = agx_before_block(tail);
+      agx_instr *wait = agx_alloc_instr(b, AGX_OPCODE_WAIT_PIX, 0, 0);
+      wait->writeout = 1;
+      agx_builder_insert(&b->cursor, wait);
+      agx_instr *zs = agx_alloc_instr(b, AGX_OPCODE_ZS_EMIT_AGX3, 0, 0);
+      zs->zs = 1;
+      agx_builder_insert(&b->cursor, zs);
+      agx_instr *signal = agx_alloc_instr(b, AGX_OPCODE_SIGNAL_PIX, 0, 0);
+      signal->writeout = 1;
+      agx_builder_insert(&b->cursor, signal);
    }
    agx_instr *before_stop(enum agx_opcode opcode)
    {
@@ -304,18 +326,18 @@ TEST(MRTTerminalTail, EligibilityRejectsUnprovenPrefixOrExit)
    }
    for (enum agx_opcode op :
         {AGX_OPCODE_ST_TILE, AGX_OPCODE_LD_TILE, AGX_OPCODE_WAIT_PIX,
-         AGX_OPCODE_SIGNAL_PIX, AGX_OPCODE_STOP, AGX_OPCODE_DEVICE_STORE,
-         AGX_OPCODE_ATOMIC, AGX_OPCODE_LOCAL_ATOMIC, AGX_OPCODE_TRAP,
-         AGX_OPCODE_MEMORY_BARRIER, AGX_OPCODE_ZS_EMIT_AGX3}) {
+         AGX_OPCODE_SIGNAL_PIX, AGX_OPCODE_STOP, AGX_OPCODE_LOCAL_ATOMIC,
+         AGX_OPCODE_TRAP, AGX_OPCODE_MEMORY_BARRIER,
+         AGX_OPCODE_ZS_EMIT_AGX3}) {
       SCOPED_TRACE(op);
       TailFixture f;
       f.op(f.prefix, op);
       EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
    }
-   for (enum agx_opcode op : {AGX_OPCODE_ATOMIC, AGX_OPCODE_LOCAL_ATOMIC}) {
+   {
       TailFixture f;
       f.b->cursor = agx_after_block(f.prefix);
-      agx_instr *i = agx_alloc_instr(f.b, op, 1, 3);
+      agx_instr *i = agx_alloc_instr(f.b, AGX_OPCODE_LOCAL_ATOMIC, 1, 3);
       i->dest[0] = agx_register(0, AGX_SIZE_32);
       agx_builder_insert(&f.b->cursor, i);
       EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
@@ -378,7 +400,8 @@ TEST(MRTTerminalTail, MultisampleEpilogCoverageReconvergesBeforeColour)
       for (enum agx_opcode op :
            {AGX_OPCODE_ST_TILE, AGX_OPCODE_LD_TILE, AGX_OPCODE_WAIT_PIX,
             AGX_OPCODE_SIGNAL_PIX, AGX_OPCODE_ZS_EMIT_AGX3,
-            AGX_OPCODE_DEVICE_STORE}) {
+            AGX_OPCODE_DEVICE_STORE, AGX_OPCODE_IMAGE_WRITE,
+            AGX_OPCODE_SCOPED_BARRIER_AGX3}) {
          TailFixture f;
          f.key.secondary = true;
          f.key.fs.nr_samples = samples;
@@ -661,4 +684,91 @@ TEST(MRTTerminalTail, EarlyDepthTransactionInEntryBlock)
    EXPECT_TRUE(part.info.agx3_colour_link.entry_emitted);
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+/* A split program's main performs its memory writes, their fences and its
+ * late depth write before the linked epilog's colour transaction. The merged
+ * program keeps that order: memory writes and fences anywhere in the prefix,
+ * depth at the start of the tail. */
+TEST(MRTTerminalTail, PrefixMemoryWritesAndTailDepthMatchTheSplitProgram)
+{
+   for (enum agx_opcode op : {AGX_OPCODE_DEVICE_STORE, AGX_OPCODE_ATOMIC,
+                              AGX_OPCODE_IMAGE_WRITE,
+                              AGX_OPCODE_SCOPED_BARRIER_AGX3}) {
+      SCOPED_TRACE(op);
+      {
+         TailFixture f;
+         f.op(f.prefix, op);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+      }
+      {
+         TailFixture f;
+         f.op(f.prefix, op);
+         f.tail_depth();
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+      }
+      {
+         /* Not in the tail, where the colour transaction is. */
+         TailFixture f;
+         f.tail_start(op);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         /* Not inside an open class-1 transaction. */
+         TailFixture f;
+         f.op(f.prefix, AGX_OPCODE_WAIT_PIX)->writeout = 1;
+         f.op(f.prefix, AGX_OPCODE_ZS_EMIT_AGX3)->zs = 1;
+         f.op(f.prefix, op);
+         f.op(f.prefix, AGX_OPCODE_SIGNAL_PIX)->writeout = 1;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+   }
+   {
+      /* A returning atomic is still a prefix memory write. */
+      TailFixture f;
+      f.b->cursor = agx_after_block(f.prefix);
+      agx_instr *i = agx_alloc_instr(f.b, AGX_OPCODE_ATOMIC, 1, 3);
+      i->dest[0] = agx_register(0, AGX_SIZE_32);
+      agx_builder_insert(&f.b->cursor, i);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   {
+      TailFixture f;
+      f.tail_depth();
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   {
+      /* The transaction stays in one block. */
+      TailFixture f;
+      f.op(f.prefix, AGX_OPCODE_WAIT_PIX)->writeout = 1;
+      f.tail_start(AGX_OPCODE_SIGNAL_PIX)->writeout = 1;
+      f.tail_start(AGX_OPCODE_ZS_EMIT_AGX3)->zs = 1;
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* Unreleased before the colour wait. */
+      TailFixture f;
+      f.tail_start(AGX_OPCODE_ZS_EMIT_AGX3)->zs = 1;
+      f.tail_start(AGX_OPCODE_WAIT_PIX)->writeout = 1;
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* Depth only; stencil keeps its own proof. */
+      TailFixture f;
+      f.tail_depth();
+      agx_foreach_instr_in_block(f.tail, I) {
+         if (I->op == AGX_OPCODE_ZS_EMIT_AGX3)
+            I->zs = 3;
+      }
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* A second depth transaction is not one transaction. */
+      TailFixture f;
+      f.op(f.prefix, AGX_OPCODE_WAIT_PIX)->writeout = 1;
+      f.op(f.prefix, AGX_OPCODE_ZS_EMIT_AGX3)->zs = 1;
+      f.op(f.prefix, AGX_OPCODE_SIGNAL_PIX)->writeout = 1;
+      f.tail_depth();
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
 }

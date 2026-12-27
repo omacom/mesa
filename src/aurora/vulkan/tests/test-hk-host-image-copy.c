@@ -295,6 +295,7 @@ main(void)
    struct agx_va va = {.addr = 0x100000000, .size_B = SIZE};
    struct agx_bo bo = {.dev = &dev->dev, .size = SIZE, .va = &va};
    struct hk_device_memory mem = {0};
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
    mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
    mem.vk.size = SIZE;
    mem.bo = &bo;
@@ -316,6 +317,14 @@ main(void)
        .memoryOffset = SIZE / 2},
    };
    assert(hk_BindImageMemory2(device, 2, binds) == VK_SUCCESS);
+   /* The 48-byte slot immediately preceding the second plane is free.
+    * One byte of overlap with either plane must disqualify the input. */
+   assert(mem.cover_image_ranges);
+   assert(a.planes[0].layout.size_B <= SIZE / 2 - 48);
+   assert(!hk_cover_range_miss(&mem, SIZE / 2 - 48, 48));
+   assert(!strcmp(hk_cover_range_miss(&mem, SIZE / 2 - 47, 48), "image_alias"));
+   assert(!strcmp(hk_cover_range_miss(&mem, a.planes[0].layout.size_B - 1, 48),
+                  "image_alias"));
    /* Binding maps nothing. */
    assert(!mem.copy_map);
 
@@ -459,6 +468,8 @@ main(void)
    dev->dev.ops.bo_mmap_independent = true;
    pthread_barrier_destroy(&start);
 
+   util_dynarray_fini(&mem.cover_writes);
+   simple_mtx_destroy(&mem.shader_reach.lock);
    close(backing);
    simple_mtx_destroy(&dev->dev.bo_mmap_lock);
    vk_object_base_finish(&dev->vk.base);

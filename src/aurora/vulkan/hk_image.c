@@ -1530,33 +1530,11 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    }
 }
 
-static util_once_flag hk_3d_rt_compress_once = UTIL_ONCE_FLAG_INIT;
-static bool hk_3d_rt_compress_flag = true;
-
-static void
-hk_3d_rt_compress_init(void)
-{
-   hk_3d_rt_compress_flag =
-      hk_3d_rt_compress_parse_opt(getenv("HK_3D_RT_COMPRESS"));
-}
-
-static bool
-hk_3d_rt_compress_enabled(void)
-{
-   util_call_once(&hk_3d_rt_compress_once, hk_3d_rt_compress_init);
-   return hk_3d_rt_compress_flag;
-}
-
 static bool
 hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
-   if (info && info->imageType == VK_IMAGE_TYPE_3D &&
-       (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-       !hk_3d_rt_compress_enabled())
-      return false;
-
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
     * zero from its zeroed memory. M5's zeroed compression metadata already
     * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
@@ -1569,7 +1547,6 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
    const bool g17p_storage_rt =
-      hk_g17p_storage_rt_compress_enabled() &&
       hk_g17p_storage_rt_compression_eligible(dev->chip, plane, info);
    const bool g17p_shared =
       hk_g17p_shared_compression_eligible(dev->chip, plane, info);
@@ -1730,6 +1707,17 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* Choose both plane layouts from the application's usage. Adding SAMPLED
+    * for internal MSAA resolves below can otherwise qualify only stencil for
+    * transfer compression, which M5 cannot submit alongside plain depth.
+    */
+   const VkImageUsageFlags stencil_usage = image->vk.stencil_usage;
+   image->app_attachment =
+      ((pCreateInfo->usage | stencil_usage) &
+       (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
@@ -1883,7 +1871,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       VkImageCreateInfo plane_info = *pCreateInfo;
       if ((plane == 1 && hk_split_depth_stencil(image->vk.format)) ||
           image->vk.format == VK_FORMAT_S8_UINT)
-         plane_info.usage = image->vk.stencil_usage;
+         plane_info.usage = stencil_usage;
 
       bool compressed =
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
@@ -2266,10 +2254,7 @@ hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
        image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return false;
 
-   const VkImageUsageFlags attachment =
-      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-   return (image->vk.usage & attachment) || size_B >= HK_DEDICATED_IMAGE_MIN_B;
+   return image->app_attachment || size_B >= HK_DEDICATED_IMAGE_MIN_B;
 }
 
 static void
@@ -2282,7 +2267,8 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
    /* Host image copies map the image memory on the CPU, and external/WSI
     * scanout images must remain uncached. Exclude non-HOST_VISIBLE
     * (GPU-cached) memory types for both. */
-   if ((image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+   if (((image->vk.usage | image->vk.stencil_usage) &
+        VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
        (pdev->dev.aurora_v2 && image->vk.external_handle_types != 0)) {
       memory_types = 0;
       for (unsigned i = 0; i < pdev->mem_type_count; i++) {
@@ -2621,6 +2607,14 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      /* An allocator can put staging buffers beside images in the same
+       * slab. Retain every direct plane, including its metadata, for the
+       * lifetime of the allocation. Sparse binds still veto the whole BO. */
+      if (dev->dev.ops.bo_mmap_independent) {
+         hk_cover_note_range(mem, bo_offset_B, plane->layout.size_B,
+                             HK_COVER_WRITE_IMAGE);
+         p_atomic_set(&mem->cover_image_ranges, true);
+      }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
       if (!p_atomic_read(&mem->has_image_binding)) {

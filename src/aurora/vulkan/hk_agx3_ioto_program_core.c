@@ -341,7 +341,7 @@ hk_agx3_vertex_inline_imm_program_generate(
       return false;
    const struct agx3_g17p_graphics_program_desc shared_desc =
       hk_agx3_g17p_shared_graphics_desc(desc);
-   return agx_chip_g17_m5(chip)
+   return agx_chip_hal300_path(chip)
       ? agx3_g17g_vertex_inline_imm_program_generate(
            chip, &shared_desc, uniform_halfs, initial_values, dword_count,
            program)
@@ -592,4 +592,16 @@ hk_agx3_g18g_graphics_program_generate_tps(
    memcpy(program->bytes, shared.bytes, shared.length);
    program->length = shared.length;
    return true;
+}
+
+bool
+hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   if (!desc || !program)
+      return false;
+   const struct agx3_g17p_graphics_program_desc shared_desc =
+      hk_agx3_g17p_shared_graphics_desc(desc);
+   return agx3_g18g_graphics_program_template_generate(&shared_desc, program);
 }

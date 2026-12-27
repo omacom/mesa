@@ -2330,6 +2330,43 @@ TEST(NativeForms, LateCoverageStaysAfterImageSideEffects)
    }
 }
 
+/* get_coverage_1x_agx3 reads live hardware coverage (SR2), which
+ * sample_mask_agx3 mutates. CSE must not merge a post-kill read with a
+ * pre-kill read and feed stale coverage into a subsequent zs_emit_agx3. */
+TEST(NativeForms, GetCoverage1xNotCSEAcrossSampleMask)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   key.fs.nr_samples = 1;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index sr2_before = agx_get_coverage_1x_agx3(b, 16);
+   agx_index target = agx_mov_imm(b, 16, 1);
+   agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, word, agx_and(b, sr2_before, target));
+   agx_sample_mask_agx3(b, target, word, 0);
+
+   agx_index sr2_after = agx_get_coverage_1x_agx3(b, 16);
+   agx_index zs_word = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, zs_word, sr2_after);
+   agx_zs_emit_agx3(b, zs_word, 2);
+
+   agx_opt_cse(b->shader);
+
+   unsigned reads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_GET_COVERAGE_1X_AGX3)
+         reads++;
+   }
+   EXPECT_EQ(reads, 2u);
+   ralloc_free(mem);
+}
+
 TEST(NativeForms, VertexOutputsAllowTrailingMemoryFence)
 {
    for (unsigned count : {5u, 6u, 11u}) {
@@ -3261,6 +3298,60 @@ TEST(NativeForms, AGX3BComputeScalarTexturePublicationSharing)
       agx_unit_test(rb, rout);
       EXPECT_FALSE(agx3_lower_scalar_texture_publications(rb->shader));
       ralloc_free(rmem);
+   }
+}
+
+/* lod_mode shares a union with imm, so a texture fence barrier reads as a
+ * biased sample (scope 5 = AUTO_LOD_BIAS) and a texture fence wait as an
+ * explicit-level sample (scope 6 = LOD_MIN). The barrier has no sources:
+ * the scalar publication pass must not read its src[1] as a level operand.
+ * A null source array turns such a read into a fault, sanitizer or not. */
+TEST(NativeForms, AGX3BScalarTexturePublicationsSkipSourcelessBarriers)
+{
+   const mesa_shader_stage stages[] = {MESA_SHADER_COMPUTE,
+                                       MESA_SHADER_FRAGMENT};
+   const enum agx3_barrier_scope scopes[] = {
+      AGX3_BARRIER_SCOPE_TEXTURE_FENCE, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT};
+   for (mesa_shader_stage stage : stages) {
+      for (enum agx3_barrier_scope scope : scopes) {
+         SCOPED_TRACE(testing::Message() << "stage " << stage << " scope "
+                                         << scope);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = AGX_CHIP_G17P;
+         b->shader->key = &key;
+         b->shader->stage = stage;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = stage;
+
+         agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *collect = agx_collect_to(b, coord, 2);
+         collect->src[0] = u;
+         collect->src[1] = v;
+
+         agx_instr *barrier = agx_scoped_barrier_agx3(b, scope);
+         ASSERT_EQ(barrier->nr_srcs, 0u);
+         EXPECT_TRUE(barrier->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+                     barrier->lod_mode == AGX_LOD_MODE_LOD_MIN);
+         barrier->src = NULL;
+
+         agx_index out = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *sample = agx_texture_sample_to(
+            b, out, coord, agx_immediate(0), agx_zero(),
+            agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15, false, false,
+            false, AGX_GATHER_NONE, false);
+         agx_unit_test(b, out);
+
+         /* The sample after the barrier still publishes its coordinates. */
+         EXPECT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+         EXPECT_EQ(sample->src[0].type, AGX_INDEX_RESOURCE);
+         ralloc_free(mem);
+      }
    }
 }
 
@@ -6611,6 +6702,71 @@ TEST(NativeForms, Gen1MeshPointSizeKeepsFixedWordWithDynamicSelectors)
    ralloc_free(b.shader);
 }
 
+TEST(NativeForms, M5MeshPointSizeKeepsFixedWordWithDynamicSelectors)
+{
+   /* Mirror of Gen1MeshPointSizeKeepsFixedWordWithDynamicSelectors on the
+    * AGX3C (M5/G18G) mesh path: point size keeps its fixed word after user
+    * words and never queries draw.uvs_index[VARYING_SLOT_PSIZ] (which is 0
+    * and would overwrite gl_Position.x). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "m5 mesh point size");
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 1;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_POINTS;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_PSIZ |
+      VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1) | VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 1),
+                                    nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_per_vertex_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, zero,
+      .write_mask = 15, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_float(&b, 1), zero, zero,
+      .write_mask = 1, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_PSIZ, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_vec4(&b, 1, 2, 3, 4), zero, zero,
+      .write_mask = 15, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_vec2(&b, 5, 6), zero, zero,
+      .write_mask = 3, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+   nir_store_per_primitive_output(&b, zero, zero, zero, .write_mask = 1,
+      .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                       .num_slots = 1});
+   struct agx_m5_mesh_varyings v;
+   ASSERT_TRUE(agx_m5_mesh_gather_varyings(b.shader, &v));
+   ASSERT_TRUE(v.dynamic);
+   const unsigned psiz = v.first[VARYING_SLOT_PSIZ];
+   EXPECT_EQ(psiz, 10u);
+   ASSERT_TRUE(agx_nir_lower_m5_mesh(b.shader, &v));
+   nir_validate_shader(b.shader, "m5 mesh point size");
+   unsigned index_loads = 0, psiz_fixed = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(in, block) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+         if (i->intrinsic == nir_intrinsic_load_uvs_index_agx) {
+            index_loads++;
+            EXPECT_NE(nir_intrinsic_io_semantics(i).location,
+                      VARYING_SLOT_PSIZ);
+         }
+         if (i->intrinsic == nir_intrinsic_store_mesh_uvb_agx &&
+             !nir_intrinsic_flags(i) && nir_src_is_const(i->src[0]) &&
+             (nir_src_comp_as_uint(i->src[0], 0) & 0xffff) == psiz)
+            psiz_fixed++;
+      }
+   }
+   EXPECT_EQ(index_loads, 2u);
+   EXPECT_EQ(psiz_fixed, 1u);
+   ralloc_free(b.shader);
+}
+
 TEST(NativeForms, Gen1MeshLayerExportsFromThreadgroupMemory)
 {
    /* A per-primitive layer (hk's multiview lowering writes one) reaches the
@@ -9566,8 +9722,8 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
    }
 
    /* 2. agx_materialize_agx3_alu_constants preserves plain scalar GPR
-    * F32 FADD(f32, f16) on AGX3B while still widening AGX3C, G18G, and uniform
-    * operands. */
+    * F32 FADD(f32, f16) on AGX3B, AGX3C, and G18G while still widening
+    * uniform operands. */
    struct FaddCase {
       const char *name;
       enum agx_isa_encoding enc;
@@ -9582,8 +9738,12 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
        false, true},
       {"agx3b_f16_f32", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true,
        false, true},
-      {"agx3c_f32_f16_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
-       false, false, false},
+      {"agx3c_f32_f16", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
+       false, false, true},
+      {"agx3c_f16_f32", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
+       true, false, true},
+      {"agx3c_uniform_f32_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
+       false, true, false},
       {"g18g_f32_f16", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, false,
        false, true},
       {"g18g_uniform_f32_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true,

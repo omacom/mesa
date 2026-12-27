@@ -55,9 +55,11 @@ hk_descriptor_type_valid(VkDescriptorType type)
 }
 
 static bool
-hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+hk_binding_is_image_for_stages(VkShaderStageFlags stage_flags,
+                               VkShaderStageFlags target_stages,
+                               VkDescriptorType type)
 {
-   return (stage_flags & VK_SHADER_STAGE_VERTEX_BIT) &&
+   return (stage_flags & target_stages) &&
           (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
            type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
            type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
@@ -65,6 +67,20 @@ hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
            type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
            type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
            type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+}
+
+static bool
+hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return hk_binding_is_image_for_stages(stage_flags, VK_SHADER_STAGE_VERTEX_BIT,
+                                         type);
+}
+
+static bool
+hk_binding_is_gfx_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return hk_binding_is_image_for_stages(
+      stage_flags, VK_SHADER_STAGE_ALL_GRAPHICS, type);
 }
 
 /* Converted immutable samplers reserve one native record per image plane. */
@@ -153,8 +169,11 @@ hk_descriptor_stride_align_for_type(
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       *stride = *alignment = sizeof(struct hk_buffer_address);
+      break;
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      *stride = *alignment = sizeof(struct hk_storage_buffer_address);
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -359,10 +378,11 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
             .type = VK_DESCRIPTOR_TYPE_SAMPLER,
             .data.pSampler = &sampler,
          };
-         hk_GetDescriptorEXT(
-            hk_device_to_handle(dev), &info, binding->stride,
+         hk_get_descriptor(
+            dev, &info, binding->stride,
             (uint8_t *)layout->embedded_samplers + binding->offset +
-               (size_t)i * binding->stride);
+               (size_t)i * binding->stride,
+            false);
       }
    }
 
@@ -534,17 +554,24 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
       const bool is_vs_image_binding =
          hk_binding_is_vs_image(binding->stageFlags, binding->descriptorType);
+      const bool is_gfx_image_binding =
+         hk_binding_is_gfx_image(binding->stageFlags, binding->descriptorType);
 
       layout->binding[b].flags = binding_flags;
       if (layout->binding[b].flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image_binding)
             layout->has_uab_vs_images = true;
+         if (is_gfx_image_binding)
+            layout->has_uab_gfx_images = true;
       }
-      if (is_vs_image_binding &&
-          (pCreateInfo->flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
-         layout->has_uab_vs_images = true;
+      if (pCreateInfo->flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
+         if (is_vs_image_binding)
+            layout->has_uab_vs_images = true;
+         if (is_gfx_image_binding)
+            layout->has_uab_gfx_images = true;
+      }
 
       layout->binding[b].array_size = binding->descriptorCount;
 
@@ -581,8 +608,13 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       if (binding_has_immutable_samplers(binding)) {
          layout->has_immutable_samplers = true;
          layout->binding[b].immutable_samplers = samplers;
-         for (uint32_t i = 0; i < binding->descriptorCount; i++)
-            *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
+         for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+            struct hk_sampler *s =
+               hk_sampler_from_handle(binding->pImmutableSamplers[i]);
+            if (unlikely(s && s->minmax_flags))
+               layout->has_minmax_immutable_sampler = true;
+            *samplers++ = s;
+         }
       }
       const unsigned planes = binding_plane_count(binding);
       if (stride > 0 && planes > UINT16_MAX / stride) {
@@ -654,6 +686,18 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
+
+   if (unlikely(layout->has_minmax_immutable_sampler) &&
+       (pCreateInfo->flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+       !(pCreateInfo->flags &
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)) {
+      if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
+                               __ATOMIC_ACQ_REL)) {
+         __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+   }
 
    hk_descriptor_set_layout_hash(layout);
 
@@ -1066,15 +1110,22 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
 
       const bool is_vs_image =
          hk_binding_is_vs_image(binding->stage_flags, binding->type);
+      const bool is_gfx_image =
+         hk_binding_is_gfx_image(binding->stage_flags, binding->type);
       if (binding->flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image)
             layout->has_uab_vs_images = true;
+         if (is_gfx_image)
+            layout->has_uab_gfx_images = true;
       }
-      if (is_vs_image &&
-          (info.flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
-         layout->has_uab_vs_images = true;
+      if (info.flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
+         if (is_vs_image)
+            layout->has_uab_vs_images = true;
+         if (is_gfx_image)
+            layout->has_uab_gfx_images = true;
+      }
 
       if (!info.flags &&
           binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&

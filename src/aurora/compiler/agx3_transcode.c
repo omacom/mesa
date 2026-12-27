@@ -28,9 +28,10 @@
  *  - smp, from the five G17G/G18G sample pairs (a fragment sample, level-zero
  *    array samples, and array texel reads with uniform and register indices):
  *    G18G always sets f57 = 1 and f158 = 4; f56 = 2 where f77 is 0 and
- *    f19 = 4 where f77 is 2; and where G17G sets f69 it sets f62 instead.
- *    Mesa's tile reload has f62 = f69 = 0, a pair no witness shows; it is
- *    kept 0 on the reading that f69 folds into f62.
+ *    f19 = 4 where f77 is 2. All eight scoreboard wait fields f62..f69
+ *    (slots 1..8) keep their G17G meaning unchanged: in the two indexed-array
+ *    witnesses where G17G waits on f69 and G18G waits on f62, Apple's two
+ *    compilers simply allocated the preceding staging op to slot 8 vs slot 1.
  *  - imgwci, from Apple's image_write(texture2d<uint, access::write>) --
  *    the kernel native run112 kick 19 ran on the J873 -- compiled by
  *    metal-nt 27.1.266.1 for both machines. The G18G text
@@ -139,6 +140,7 @@
 #include "agx3_compose/agx3_compose.h"
 #include "agx3_compose/agx3_decode.h"
 #include "aurora/isa/disasm.h"
+#include "aurora/lib/agx_ioto_load_core.h"
 
 static const enum agx3_mnemonic refused_control_flow[] = {
    AGX3_MN_bl, AGX3_MN_brk, AGX3_MN_cndcall, AGX3_MN_cndret, AGX3_MN_dbgrtn, AGX3_MN_yield,
@@ -363,6 +365,11 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
           * (agx3_tex_core.h, AGX3_TEX_G18G_LEVEL_WORD). Array and cube
           * operands have separate layouts. */
          fields[56] = fields[76] == 1 || fields[76] == 3 ? fields[19] + 2 : 2;
+      } else if (fields[76] == 1 && !fields[144] && fields[139] != 5 &&
+                 (fields[19] & 7) == 4) {
+         /* Rotated G18G 2D_ARRAY block at base = fields[19] - 4:
+          * Y = base, layer/LOD = base + 2, X = base + 4, compare ref = base + 6. */
+         fields[56] = fields[19] - 4;
       } else
          fields[19] = 4;
        /* Native949 query3D publishes X/Z separately from Y. Unlike an
@@ -384,12 +391,12 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
                       (fields[139] == 3 || fields[139] == 4 ? 6 : 4);
          fields[59] = 1;
       }
-      /* Native G18 depth2d_array samples use X/Y = 4/0 and the packed
-       * layer/LOD word at 2. Name the separately staged reference at 6,
-       * including immediate texel offsets and per-lane bias/level. */
+      /* Native G18 depth2d_array samples use X/Y = base+4/base+0 and the
+       * packed layer/LOD word at base+2. Name the separately staged reference
+       * at base+6, including immediate texel offsets and per-lane bias/level. */
       if (fields[143] && fields[77] == 2 && fields[76] == 1) {
-         fields[56] = 0;
-         fields[58] = 6;
+         fields[56] = (fields[19] & 7) == 4 ? fields[19] - 4 : 0;
+         fields[58] = fields[56] + 6;
          fields[59] = 1;
       }
       /* Native403 runtime gathers share X/Y=4/0, offset/layer=2 and
@@ -456,8 +463,6 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
          fields[19] = AGX3_TEX_G18G_GRADIENT_X;
          fields[56] = 0;
       }
-      fields[62] |= fields[69];
-      fields[69] = 0;
    }
    if (mnemonic == AGX3_MN_imgwci && !apply_imgwci_rule(fields, why))
       return false;
@@ -642,9 +647,9 @@ relocate_branches(struct util_dynarray *out, const struct util_dynarray *map,
  * agx3c ldimm instructions that re-encode to 6- or 10-byte agx3d ldimm
  * instructions, avoiding repeated decode/compose on identical layouts. */
 #define IOTO_PCACHE_SIZE 32
-#define IOTO_PCACHE_MAX_IN 512
-#define IOTO_PCACHE_MAX_OUT 768
-#define IOTO_PCACHE_MAX_PATCHES 32
+#define IOTO_PCACHE_MAX_IN 4096
+#define IOTO_PCACHE_MAX_OUT 4096
+#define IOTO_PCACHE_MAX_PATCHES 64
 
 static const uint64_t agx3c_ldimm_long_imm_mask =
    (UINT64_C(0x7f) << 8) |
@@ -687,9 +692,10 @@ struct ioto_pcache_entry {
 struct ioto_pcache {
    struct ioto_pcache_entry entries[IOTO_PCACHE_SIZE];
    unsigned next;
+   uint8_t last;
 };
 
-/* Per-thread storage for the Ioto program cache (about 61 KiB). Only a
+/* Per-thread storage for the Ioto program cache (about 400 KiB). Only a
  * pointer lives in static TLS; the cache is allocated on first use and freed
  * on thread exit through tss_t. This file is linked into libgallium and
  * libvulkan_asahi, which build with the initial-exec TLS model, and a
@@ -776,7 +782,9 @@ transcode(struct util_dynarray *binary, unsigned start,
       pcache = ioto_pcache_get(sizeof(*pcache));
    const bool pcache_eligible = pcache != NULL;
    if (pcache_eligible) {
-      for (unsigned e = 0; e < IOTO_PCACHE_SIZE; ++e) {
+      const unsigned start_slot = pcache->last % IOTO_PCACHE_SIZE;
+      for (unsigned step = 0; step < IOTO_PCACHE_SIZE; ++step) {
+         const unsigned e = (start_slot + step) % IOTO_PCACHE_SIZE;
          const struct ioto_pcache_entry *ce = &pcache->entries[e];
          if (ce->in_len != len ||
              ce->api_program != (uint8_t)ioto->api_program ||
@@ -796,6 +804,7 @@ transcode(struct util_dynarray *binary, unsigned start,
          }
          if (!patches_ok)
             continue;
+         pcache->last = (uint8_t)e;
          binary->size = start;
          uint8_t *dst = util_dynarray_grow_bytes(binary, 1, ce->out_len);
          memcpy(dst, ce->out_bytes, ce->out_len);
@@ -963,8 +972,9 @@ transcode(struct util_dynarray *binary, unsigned start,
 
    if (pcache_eligible && !branches.size && flags.pending < 0 &&
        !flags.folded && out.size <= IOTO_PCACHE_MAX_OUT) {
-      struct ioto_pcache_entry *ce =
-         &pcache->entries[pcache->next++ % IOTO_PCACHE_SIZE];
+      const unsigned slot = pcache->next++ % IOTO_PCACHE_SIZE;
+      struct ioto_pcache_entry *ce = &pcache->entries[slot];
+      pcache->last = (uint8_t)slot;
       ce->in_len = (uint16_t)len;
       ce->out_len = (uint16_t)out.size;
       ce->shader_gprs = (uint16_t)ioto->shader_gprs;
@@ -1070,6 +1080,53 @@ agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
    if (matches == 1 && out_offset)
       *out_offset = found_off;
    return matches;
+}
+
+bool
+agx3d_ioto_classify_ldimm(const uint8_t *code, size_t len, unsigned instr_off,
+                          uint32_t expected_imm, uint16_t *imm_off_out,
+                          uint8_t *imm_bytes_out)
+{
+   if (!code || instr_off >= len || !imm_off_out || !imm_bytes_out)
+      return false;
+
+   const signed n = agx3d_instr_length(code + instr_off, len - instr_off, NULL);
+   if (n <= 0 || (size_t)n > len - instr_off)
+      return false;
+
+   uint64_t fields[AGX3_MAX_FIELDS];
+   if (agx3_decode(&agx3d_table, code + instr_off, (unsigned)n, AGX3_MN_ldimm,
+                   fields) < 0 ||
+       fields[14] != (uint64_t)expected_imm)
+      return false;
+
+   const uint8_t op = code[instr_off] & 0x7fu;
+   if (n == 2 && op == 0x01u && expected_imm == 0) {
+      *imm_off_out = 0;
+      *imm_bytes_out = 0;
+      return true;
+   }
+   if (instr_off + 2u > UINT16_MAX)
+      return false;
+   if (n == 4 && op == 0x41u && expected_imm <= 0xffffu) {
+      uint16_t imm16 = 0;
+      memcpy(&imm16, code + instr_off + 2u, sizeof(imm16));
+      if ((uint32_t)imm16 != expected_imm)
+         return false;
+      *imm_off_out = (uint16_t)(instr_off + 2u);
+      *imm_bytes_out = 2;
+      return true;
+   }
+   if ((n == 6 && op == 0x11u) || (n == 10 && op == 0x51u)) {
+      uint32_t imm32 = 0;
+      memcpy(&imm32, code + instr_off + 2u, sizeof(imm32));
+      if (imm32 != expected_imm)
+         return false;
+      *imm_off_out = (uint16_t)(instr_off + 2u);
+      *imm_bytes_out = 4;
+      return true;
+   }
+   return false;
 }
 
 bool
@@ -1191,37 +1248,63 @@ agx3d_ioto_build_range_patch(const uint8_t *code, size_t len,
 }
 
 bool
-agx3d_ioto_ranges_match_patch(const struct agx3d_ioto_range_patch *patch,
-                              const uint64_t *addrs, size_t range_count)
+agx3d_ioto_build_reloc_patch(const uint8_t *code, size_t len,
+                             const unsigned *agx3d_offsets,
+                             const struct agx_ioto_load_relocation *relocs,
+                             size_t reloc_count, const uint64_t *addrs,
+                             const uint16_t *size_halfs, size_t range_count,
+                             struct agx3d_ioto_range_patch *out)
 {
-   if (!patch || patch->range_count != range_count ||
-       range_count > AGX3D_IOTO_PATCH_MAX_RANGES)
+   if (!out ||
+       !agx3d_ioto_ranges_patch_eligible(addrs, size_halfs, range_count) ||
+       reloc_count > AGX3D_IOTO_PATCH_MAX_SITES)
       return false;
-   if (range_count && !addrs)
+   if ((!code && len) || (reloc_count && (!agx3d_offsets || !relocs)))
       return false;
 
-   for (size_t r = 0; r < range_count; ++r) {
-      if (patch->has_lo[r])
-         continue;
-      const uint8_t base = patch->base_range[r];
-      if (base >= r || !patch->has_lo[base])
+   struct agx3d_ioto_range_patch plan = {0};
+   plan.range_count = (uint8_t)range_count;
+   plan.reloc_mode = 1;
+   plan.site_count = (uint8_t)reloc_count;
+
+   for (size_t k = 0; k < reloc_count; ++k) {
+      const struct agx_ioto_load_relocation *rel = &relocs[k];
+      const uint16_t r = rel->range_index;
+      if (r >= range_count || rel->address < addrs[r])
          return false;
-      if (addrs[r] < addrs[base] ||
-          addrs[r] - addrs[base] != (uint64_t)patch->base_delta[r])
+      const uint64_t delta = rel->address - addrs[r];
+      if (delta >= (uint64_t)size_halfs[r] * 2u || delta > UINT16_MAX)
          return false;
+
+      const unsigned off = agx3d_offsets[k];
+      if (off >= len || off + 2u > UINT16_MAX || off + 6u > len)
+         return false;
+      const signed n = agx3d_instr_length(code + off, len - off, NULL);
+      if ((n != 6 && n != 10) || (size_t)n > len - off)
+         return false;
+
+      uint64_t fields[AGX3_MAX_FIELDS];
+      const uint32_t want = (uint32_t)rel->address;
+      if (agx3_decode(&agx3d_table, code + off, (unsigned)n, AGX3_MN_ldimm,
+                      fields) < 0 ||
+          fields[14] != (uint64_t)want)
+         return false;
+
+      const uint8_t op = code[off] & 0x7fu;
+      const bool verbatim_at_2 =
+         (n == 6 && op == 0x11u) || (n == 10 && op == 0x51u);
+      uint32_t imm = 0;
+      memcpy(&imm, code + off + 2, sizeof(imm));
+      if (!verbatim_at_2 || imm != want)
+         return false;
+
+      plan.sites[k] = (struct agx3d_ioto_patch_site){
+         .lo_off = (uint16_t)(off + 2u),
+         .delta_B = (uint16_t)delta,
+         .range = (uint8_t)r,
+      };
    }
+
+   *out = plan;
    return true;
-}
-
-void
-agx3d_ioto_apply_range_patch(uint8_t *dst,
-                             const struct agx3d_ioto_range_patch *patch,
-                             const uint64_t *addrs)
-{
-   for (size_t r = 0; r < patch->range_count; ++r) {
-      if (!patch->has_lo[r])
-         continue;
-      const uint32_t lo = (uint32_t)addrs[r];
-      memcpy(dst + patch->lo_off[r], &lo, sizeof(lo));
-   }
 }

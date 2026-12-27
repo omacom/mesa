@@ -226,6 +226,24 @@ if with_tests
     suite : ['asahi'],
   )
   test(
+    'asahi-agx-scratch',
+    executable(
+      'asahi-agx-scratch',
+      files('tests/test-agx-scratch.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
     'asahi-agx-dev-native-preamble',
     executable(
       'asahi-agx-dev-native-preamble',
@@ -423,6 +441,18 @@ if with_tests
     executable(
       'asahi-agx3b-srgb-epilog',
       files('tests/test-agx3b-srgb-epilog.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'asahi-d3d-float-rt-rtz',
+    executable(
+      'asahi-d3d-float-rt-rtz',
+      files('tests/test-d3d-float-rt-rtz.c'),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
@@ -814,6 +844,10 @@ if with_tests
         'tests/test-dual-source-epilog.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : [
+        cpp_msvc_compat_args,
+        cpp.get_supported_arguments('-Wno-c99-designator'),
+      ],
       gnu_symbol_visibility : 'hidden',
       dependencies: [
         idep_gtest, idep_agx_pack, idep_mesautil, idep_nir,
@@ -929,4 +963,16 @@ if with_tests
       idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
     ],
     link_with: [libasahi_lib, libasahi_compiler, libasahi_layout]), suite: ['asahi'])
+  test('asahi-agx-bo-cache-locks', executable('asahi-agx-bo-cache-locks',
+    files('tests/test-agx-bo-cache-locks.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args, '-UNDEBUG'],
+    gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
 endif

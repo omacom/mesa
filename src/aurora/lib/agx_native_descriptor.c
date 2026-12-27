@@ -301,19 +301,27 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
    }
 
    if (generation == AGX_DESCRIPTOR_GENERATION_10) {
-      if (semantic->layout == AGX_LAYOUT_INTERCHANGE)
+      const bool linear = semantic->layout == AGX_LAYOUT_LINEAR;
+      const bool interchange = semantic->layout == AGX_LAYOUT_INTERCHANGE;
+      const bool strided = linear || interchange;
+      const bool has_levels =
+         semantic->unk_mipmapped || semantic->first_level || semantic->last_level;
+
+      if (interchange &&
+          (!semantic->compressed ||
+           (semantic->dimension != AGX_TEXTURE_DIMENSION_2D &&
+            semantic->dimension != AGX_TEXTURE_DIMENSION_2D_ARRAY) ||
+           semantic->depth != 1 || has_levels))
          return false;
       if (semantic->compressed &&
-          (!extended || !semantic->acceleration_buffer ||
-           semantic->layout == AGX_LAYOUT_LINEAR))
+          (!extended || !semantic->acceleration_buffer || linear))
          return false;
       if (!semantic->width || semantic->width > 32768 || !semantic->height ||
           semantic->height > 32768)
          return false;
 
-      const bool linear = semantic->layout == AGX_LAYOUT_LINEAR;
-      if (linear ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
-                 : (!semantic->depth || semantic->depth > 0x10000u))
+      if (strided ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
+                  : (!semantic->depth || semantic->depth > 0x10000u))
          return false;
 
       if (linear && semantic->extended &&
@@ -343,20 +351,18 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
          .address = semantic->address,
          .srgb = semantic->srgb,
          .srgb_2_channel = semantic->srgb_2_channel,
-         .stride = semantic->layout == AGX_LAYOUT_LINEAR ? semantic->stride : 0,
-         .depth = semantic->layout == AGX_LAYOUT_LINEAR ? 1 : semantic->depth,
-         .page_aligned_layers = semantic->page_aligned_layers,
+         .stride = strided ? semantic->stride : 0,
+         .depth = strided ? 1 : semantic->depth,
+         .page_aligned_layers = interchange ? false : semantic->page_aligned_layers,
          .extended = extended,
          /* Gen10 keeps this word for compression metadata only. */
          .acceleration_buffer =
             semantic->compressed && extended ? semantic->acceleration_buffer
                                              : 0,
-         .depth_linear = semantic->layout == AGX_LAYOUT_LINEAR &&
-                               semantic->extended
+         .depth_linear = linear && semantic->extended
                             ? semantic->depth_linear
                             : 1,
-         .layer_stride_linear = semantic->layout == AGX_LAYOUT_LINEAR &&
-                                       semantic->extended
+         .layer_stride_linear = linear && semantic->extended
                                     ? semantic->layer_stride_linear
                                     : 0,
          .first_level = semantic->first_level,
@@ -471,8 +477,8 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
 
    /* The recovered subset excludes fields whose Gen9/10 semantic placement
     * remains incomplete: sparse mode and the AGX2 software-addressing
-    * sideband. Both Gen9 and Gen10 admit 2D (linear, twiddled, GPU, and on
-    * Gen9 single-level Interchange), 2D array, 3D, 2D multisample, and 2D
+    * sideband. Both Gen9 and Gen10 admit 2D (linear, twiddled, GPU, and
+    * single-level compressed Interchange), 2D array, 3D, 2D multisample, and 2D
     * array multisample, plus lossless GPU-tiled compression (2D/layered/2x-4x
     * MSAA on Gen9; 2D, 2D array, single-level 3D, and qualified 2x-4x MSAA
     * formats on Gen10).
@@ -496,7 +502,9 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
       legacy->compressed &&
       (legacy->dimension == AGX_TEXTURE_DIMENSION_2D || (gen10 && array) ||
        (gen10 && three_d && legacy->level == 0 && legacy->levels == 1)) &&
-      (legacy->layout == AGX_LAYOUT_GPU || (gen9 && interchange)) &&
+      (legacy->layout == AGX_LAYOUT_GPU ||
+       ((gen9 || gen10) && interchange &&
+        legacy->dimension == AGX_TEXTURE_DIMENSION_2D)) &&
       !multisample;
    /* Qualified Gen10 compressed 2x/4x MSAA formats: 4-byte (R32F/U32, RG16F,
     * RGB10A2_UNORM, RGBA8_UNORM/sRGB/SNORM) and 8-byte RGBA16 (UNORM/SNORM/
@@ -543,7 +551,7 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
        (legacy->layout != AGX_LAYOUT_LINEAR &&
         legacy->layout != AGX_LAYOUT_TWIDDLED &&
         legacy->layout != AGX_LAYOUT_GPU &&
-        !(interchange && gen9 && !layered && !multisample &&
+        !(interchange && (gen9 || gen10) && !layered && !multisample &&
           legacy->compressed && legacy->level == 0 && legacy->levels == 1)) ||
        legacy->unk_52 || legacy->rotate_90 || legacy->flip_vertical ||
        (multisample

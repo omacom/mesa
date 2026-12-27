@@ -74,30 +74,23 @@ agx_chip_driver_supported(enum agx_chip chip)
        agx_chip_sampler_heap_element_size(chip) != 32)
       return false;
 
-   switch (chip) {
-   case AGX_CHIP_G17P:
-      return agx_chip_command_stream_generation(chip) ==
-                AGX_CS_GENERATION_HAL200 &&
-             agx_chip_sampler_generation(chip) ==
-                AGX_SAMPLER_GENERATION_GEN4_HAL200 &&
-             agx_chip_submission_model(chip) == AGX_SUBMISSION_MODEL_DUAL;
-   case AGX_CHIP_G15G:
-   case AGX_CHIP_G15S:
-   case AGX_CHIP_G15C:
-      return agx_chip_command_stream_generation(chip) ==
-                AGX_CS_GENERATION_G15 &&
-             agx_chip_sampler_generation(chip) ==
-                AGX_SAMPLER_GENERATION_GEN4 &&
-             agx_chip_submission_model(chip) == AGX_SUBMISSION_MODEL_CLASSIC;
-   case AGX_CHIP_G16G:
-      return agx_chip_command_stream_generation(chip) ==
-                AGX_CS_GENERATION_HAL200 &&
-             agx_chip_sampler_generation(chip) ==
-                AGX_SAMPLER_GENERATION_GEN4_HAL200 &&
-             agx_chip_submission_model(chip) == AGX_SUBMISSION_MODEL_CLASSIC;
-   default:
-      return false;
+   const enum agx_command_stream_generation cs =
+      agx_chip_command_stream_generation(chip);
+   const enum agx_sampler_generation sampler =
+      agx_chip_sampler_generation(chip);
+   const enum agx_submission_model submission =
+      agx_chip_submission_model(chip);
+
+   if (cs == AGX_CS_GENERATION_G15) {
+      return sampler == AGX_SAMPLER_GENERATION_GEN4 &&
+             submission == AGX_SUBMISSION_MODEL_CLASSIC;
    }
+   if (cs == AGX_CS_GENERATION_HAL200) {
+      return sampler == AGX_SAMPLER_GENERATION_GEN4_HAL200 &&
+             (submission == AGX_SUBMISSION_MODEL_CLASSIC ||
+              submission == AGX_SUBMISSION_MODEL_DUAL);
+   }
+   return false;
 }
 
 /* T8122's HAL200 firmware is admitted only on the revision and core layout

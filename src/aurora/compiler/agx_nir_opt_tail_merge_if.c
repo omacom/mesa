@@ -35,6 +35,7 @@
 #define TAIL_MERGE_MAX_BOUNDARY_PHIS   32u
 #define TAIL_MERGE_MAX_RETRIES         8u
 #define TAIL_MERGE_MAX_HOIST_PREFIX    8u
+#define TAIL_MERGE_PREAMBLE_SLACK      4u
 
 static bool
 const_values_equal(const nir_def *a, const nir_def *b)
@@ -440,11 +441,16 @@ instrs_structurally_equal(const nir_instr *a, const nir_instr *b,
    }
 }
 
+struct match_options {
+   bool divergent;
+   bool loop_pair;
+};
+
 static bool block_phis_structurally_equal(nir_block *ba, nir_block *bb);
 static bool cf_lists_structurally_equal(struct exec_list *la,
                                         struct exec_list *lb,
                                         unsigned nested_loop_depth,
-                                        bool if_is_divergent);
+                                        struct match_options opts);
 
 static bool
 instr_is_hoistable_speculatable(const nir_instr *instr)
@@ -472,7 +478,8 @@ instr_is_hoistable_speculatable(const nir_instr *instr)
 
 static bool
 block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
-                              unsigned nested_loop_depth, bool if_is_divergent,
+                              unsigned nested_loop_depth,
+                              struct match_options opts,
                               nir_instr **start_a_out, nir_instr **start_b_out)
 {
    if (allow_phi && !block_phis_structurally_equal(ba, bb))
@@ -494,24 +501,28 @@ block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
    for (nir_instr *i = ib; i; i = next_non_const_instr(i))
       nb++;
 
-   if (na > nb) {
-      unsigned diff = na - nb;
-      if (diff > TAIL_MERGE_MAX_HOIST_PREFIX)
+   if (na != nb) {
+      nir_instr **prefix = na > nb ? &ia : &ib;
+      unsigned diff = na > nb ? na - nb : nb - na;
+
+      /* Preamble loads read existing uniforms. Charge the usual budget for
+       * real work and allow up to four extra uniform references.
+       */
+      unsigned slack = opts.loop_pair ? TAIL_MERGE_PREAMBLE_SLACK : 0;
+      if (diff > TAIL_MERGE_MAX_HOIST_PREFIX + slack)
          return false;
+      unsigned work = 0;
       for (unsigned k = 0; k < diff; k++) {
-         if (!instr_is_hoistable_speculatable(ia))
+         nir_instr *i = *prefix;
+         if (!instr_is_hoistable_speculatable(i))
             return false;
-         ia = next_non_const_instr(ia);
+         if (i->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_load_preamble)
+            work++;
+         *prefix = next_non_const_instr(i);
       }
-   } else if (nb > na) {
-      unsigned diff = nb - na;
-      if (diff > TAIL_MERGE_MAX_HOIST_PREFIX)
+      if (work > TAIL_MERGE_MAX_HOIST_PREFIX)
          return false;
-      for (unsigned k = 0; k < diff; k++) {
-         if (!instr_is_hoistable_speculatable(ib))
-            return false;
-         ib = next_non_const_instr(ib);
-      }
    }
 
    if (start_a_out)
@@ -521,7 +532,7 @@ block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
 
    while (ia && ib) {
       if (!instrs_structurally_equal(ia, ib, false, nested_loop_depth,
-                                     if_is_divergent))
+                                     opts.divergent))
          return false;
       ia = next_non_const_instr(ia);
       ib = next_non_const_instr(ib);
@@ -532,15 +543,15 @@ block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
 
 static bool
 blocks_structurally_equal(nir_block *ba, nir_block *bb, bool allow_phi,
-                          unsigned nested_loop_depth, bool if_is_divergent)
+                          unsigned nested_loop_depth, struct match_options opts)
 {
    return block_match_with_hoist_prefix(ba, bb, allow_phi, nested_loop_depth,
-                                        if_is_divergent, NULL, NULL);
+                                        opts, NULL, NULL);
 }
 
 static bool
 cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
-                            unsigned nested_loop_depth, bool if_is_divergent)
+                            unsigned nested_loop_depth, struct match_options opts)
 {
    if (na->type != nb->type)
       return false;
@@ -549,7 +560,7 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
    case nir_cf_node_block:
       return blocks_structurally_equal(nir_cf_node_as_block(na),
                                        nir_cf_node_as_block(nb), true,
-                                       nested_loop_depth, if_is_divergent);
+                                       nested_loop_depth, opts);
 
    case nir_cf_node_if: {
       nir_if *ifa = nir_cf_node_as_if(na);
@@ -559,9 +570,9 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
              ifb->condition.ssa->num_components)
          return false;
       return cf_lists_structurally_equal(&ifa->then_list, &ifb->then_list,
-                                         nested_loop_depth, if_is_divergent) &&
+                                         nested_loop_depth, opts) &&
              cf_lists_structurally_equal(&ifa->else_list, &ifb->else_list,
-                                         nested_loop_depth, if_is_divergent);
+                                         nested_loop_depth, opts);
    }
 
    case nir_cf_node_loop: {
@@ -572,11 +583,11 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
              nir_loop_has_continue_construct(lb))
          return false;
       if (!cf_lists_structurally_equal(&la->body, &lb->body,
-                                       nested_loop_depth + 1, if_is_divergent))
+                                       nested_loop_depth + 1, opts))
          return false;
       if (nir_loop_has_continue_construct(la) &&
           !cf_lists_structurally_equal(&la->continue_list, &lb->continue_list,
-                                       nested_loop_depth + 1, if_is_divergent))
+                                       nested_loop_depth + 1, opts))
          return false;
       return true;
    }
@@ -588,14 +599,14 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
 
 static bool
 cf_lists_structurally_equal(struct exec_list *la, struct exec_list *lb,
-                            unsigned nested_loop_depth, bool if_is_divergent)
+                            unsigned nested_loop_depth, struct match_options opts)
 {
    nir_cf_node *na = cf_list_first(la);
    nir_cf_node *nb = cf_list_first(lb);
 
    while (na && nb) {
       if (!cf_nodes_structurally_equal(na, nb, nested_loop_depth,
-                                       if_is_divergent))
+                                       opts))
          return false;
       na = nir_cf_node_next(na);
       nb = nir_cf_node_next(nb);
@@ -651,6 +662,8 @@ struct after_phi_action {
    } kind;
    nir_def *t_def;
    nir_def *e_def;
+   bool old_divergent;
+   bool had_uses;
 };
 
 struct tail_match_ctx {
@@ -659,7 +672,7 @@ struct tail_match_ctx {
    nir_block *before_if;
    nir_block *split_t_block;
    nir_block *split_e_block;
-   bool if_is_divergent;
+   struct match_options opts;
 
    struct hash_table *t_to_e;
    struct hash_table *e_to_t;
@@ -678,7 +691,8 @@ struct tail_match_ctx {
 
    unsigned matched_instrs;
    unsigned num_boundary_phis;
-   bool has_loop_or_tex;
+   bool has_tex;
+   bool has_loop;
 
    /* If verification fails at an instruction in the split block, remember it
     * so the caller can advance the split point past it and retry. */
@@ -713,7 +727,7 @@ register_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
    if (instr_counts_for_threshold(it))
       ctx->matched_instrs++;
    if (it->type == nir_instr_type_tex)
-      ctx->has_loop_or_tex = true;
+      ctx->has_tex = true;
 }
 
 static void
@@ -756,8 +770,7 @@ register_cf_node(struct tail_match_ctx *ctx, nir_cf_node *nt, nir_cf_node *ne,
 
       nir_instr *start_t = NULL, *start_e = NULL;
       bool ok = block_match_with_hoist_prefix(
-         bt, be, true, nested_loop_depth, ctx->if_is_divergent, &start_t,
-         &start_e);
+         bt, be, true, nested_loop_depth, ctx->opts, &start_t, &start_e);
       assert(ok);
       (void)ok;
 
@@ -802,7 +815,7 @@ register_cf_node(struct tail_match_ctx *ctx, nir_cf_node *nt, nir_cf_node *ne,
    case nir_cf_node_loop: {
       nir_loop *lt = nir_cf_node_as_loop(nt);
       nir_loop *le = nir_cf_node_as_loop(ne);
-      ctx->has_loop_or_tex = true;
+      ctx->has_loop = true;
       register_cf_list(ctx, &lt->body, &le->body, nested_loop_depth + 1);
       if (nir_loop_has_continue_construct(lt))
          register_cf_list(ctx, &lt->continue_list, &le->continue_list,
@@ -946,6 +959,39 @@ find_or_add_boundary(struct tail_match_ctx *ctx, enum boundary_kind kind,
 }
 
 static bool
+block_inside_cf_node(const nir_block *b, const nir_cf_node *target)
+{
+   for (const nir_cf_node *p = b->cf_node.parent; p; p = p->parent) {
+      if (p == target)
+         return true;
+   }
+   return false;
+}
+
+/* Given a block `b` that already dominates some instruction inside one of
+ * `nif`'s arms after `split_block` (a direct block child of `nif`), check
+ * whether `b` dominates `split_block` without requiring shader-wide
+ * dominance metadata. Conservatively returns false for blocks nested inside
+ * inner CF nodes of `nif` (such as an inner loop header). */
+static bool
+block_dominates_arm_block(const nir_block *b, const nir_block *split_block,
+                          const nir_if *nif)
+{
+   if (b == split_block)
+      return true;
+   if (!block_inside_cf_node(b, &nif->cf_node))
+      return true;
+   if (b->cf_node.parent != &nif->cf_node)
+      return false;
+   for (nir_cf_node *n = nir_cf_node_prev((nir_cf_node *)&split_block->cf_node);
+        n; n = nir_cf_node_prev(n)) {
+      if (n == &b->cf_node)
+         return true;
+   }
+   return false;
+}
+
+static bool
 resolve_payload_boundary(struct tail_match_ctx *ctx, nir_def *ut, nir_def *ue,
                          int *boundary_idx_out, nir_def **direct_def_out)
 {
@@ -968,7 +1014,7 @@ resolve_payload_boundary(struct tail_match_ctx *ctx, nir_def *ut, nir_def *ue,
    }
 
    if (const_values_equal(ut, ue)) {
-      if (nir_block_dominates(nir_def_instr(ut)->block, ctx->before_if)) {
+      if (!block_inside_cf_node(nir_def_instr(ut)->block, &ctx->nif->cf_node)) {
          *boundary_idx_out = -1;
          *direct_def_out = ut;
          return true;
@@ -1061,7 +1107,7 @@ check_src_pair(struct tail_match_ctx *ctx, nir_src *src_t, nir_src *src_e,
    /* Equal compile-time constants need no boundary phi. */
    if (const_values_equal(ut, ue)) {
       if (_mesa_set_search(ctx->const_in_t, ut) ||
-          nir_block_dominates(nir_def_instr(ut)->block, ctx->before_if))
+          !block_inside_cf_node(nir_def_instr(ut)->block, &ctx->nif->cf_node))
          return true;
 
       unsigned idx = find_or_add_boundary(ctx, BOUNDARY_EQUAL_CONST, ut, ue,
@@ -1489,6 +1535,7 @@ struct hoist_src_check {
    struct hash_table *suffix_defs;
    struct set *suffix_consts;
    nir_block *split_block;
+   nir_if *nif;
    bool ok;
 };
 
@@ -1504,7 +1551,8 @@ check_hoist_src_cb(nir_src *src, void *state)
       c->ok = false;
       return false;
    }
-   if (!nir_block_dominates(nir_def_instr(d)->block, c->split_block)) {
+   if (!block_dominates_arm_block(nir_def_instr(d)->block, c->split_block,
+                                  c->nif)) {
       c->ok = false;
       return false;
    }
@@ -1514,7 +1562,7 @@ check_hoist_src_cb(nir_src *src, void *state)
 static bool
 verify_hoist_list(struct util_dynarray *hoist_arr,
                   struct hash_table *suffix_defs, struct set *suffix_consts,
-                  nir_block *split_block)
+                  nir_block *split_block, nir_if *nif)
 {
    if (util_dynarray_num_elements(hoist_arr, nir_instr *) == 0)
       return true;
@@ -1524,6 +1572,7 @@ verify_hoist_list(struct util_dynarray *hoist_arr,
       .suffix_defs = suffix_defs,
       .suffix_consts = suffix_consts,
       .split_block = split_block,
+      .nif = nif,
       .ok = true,
    };
    util_dynarray_foreach(hoist_arr, nir_instr *, ip) {
@@ -1563,7 +1612,8 @@ verify_suffix_and_after_phis(struct tail_match_ctx *ctx,
    util_dynarray_clear(&ctx->hoist_e);
    ctx->matched_instrs = 0;
    ctx->num_boundary_phis = 0;
-   ctx->has_loop_or_tex = false;
+   ctx->has_tex = false;
+   ctx->has_loop = false;
    ctx->fail_split_t = NULL;
    ctx->fail_split_e = NULL;
 
@@ -1599,14 +1649,17 @@ verify_suffix_and_after_phis(struct tail_match_ctx *ctx,
    /* Verify any hoisted speculatable nested-block prefixes only depend on
     * values dominating split_t_block / split_e_block. */
    if (!verify_hoist_list(&ctx->hoist_t, ctx->t_to_e, ctx->const_in_t,
-                          split_t_block) ||
+                          split_t_block, ctx->nif) ||
        !verify_hoist_list(&ctx->hoist_e, ctx->e_to_t, ctx->const_in_e,
-                          split_e_block))
+                          split_e_block, ctx->nif))
       return false;
 
    /* Quick profitability gate before full operand check. */
+   if (ctx->opts.loop_pair && !ctx->has_loop)
+      return false;
+
    if (ctx->matched_instrs < TAIL_MERGE_MIN_INSTRS &&
-       !(ctx->has_loop_or_tex &&
+       !((ctx->has_loop || ctx->has_tex) &&
          ctx->matched_instrs >= TAIL_MERGE_MIN_LOOP_TEX_INSTRS))
       return false;
 
@@ -1710,10 +1763,9 @@ verify_suffix_and_after_phis(struct tail_match_ctx *ctx,
 static void
 ensure_divergence(nir_function_impl *impl, bool *divergence_valid)
 {
-   nir_shader *shader = impl->function->shader;
-   if (*divergence_valid &&
-       (!shader->options || (impl->valid_metadata & nir_metadata_divergence)))
+   if (*divergence_valid)
       return;
+   nir_shader *shader = impl->function->shader;
    if (shader->options) {
       nir_metadata_require(impl, nir_metadata_divergence);
    } else {
@@ -2005,16 +2057,19 @@ apply_non_uniform_flags_cf_list(struct exec_list *list, struct set *div_defs)
    }
 }
 
-static void
-propagate_non_uniform_across_divergent_if(struct tail_match_ctx *ctx,
-                                          nir_cf_list *then_suffix)
+static bool
+propagate_suffix_divergence(struct tail_match_ctx *ctx,
+                            nir_cf_list *then_suffix, bool if_divergent)
 {
    struct set *div_defs = _mesa_pointer_set_create(NULL);
    struct boundary_pair *bp_arr = ctx->boundaries.data;
 
-   /* Every boundary phi across a divergent if is divergent. */
+   /* Seed with every boundary phi that is divergent across a divergent if
+    * (needed for non-uniform resource flags) or newly became divergent
+    * compared to the original then-arm value (for cached .divergent bits). */
    util_dynarray_foreach(&ctx->boundaries, struct boundary_pair, bp) {
-      if (bp->kind == BOUNDARY_PHI && bp->replacement)
+      if (bp->kind == BOUNDARY_PHI && bp->replacement &&
+          (if_divergent || (bp->replacement->divergent && !bp->t_def->divergent)))
          _mesa_set_add(div_defs, bp->replacement);
    }
 
@@ -2035,18 +2090,34 @@ propagate_non_uniform_across_divergent_if(struct tail_match_ctx *ctx,
       }
    }
 
+   bool need_recompute = false;
    if (div_defs->entries > 0) {
       while (propagate_div_cf_list(&then_suffix->list, div_defs, NULL))
          ;
-      apply_non_uniform_flags_cf_list(&then_suffix->list, div_defs);
+      if (if_divergent)
+         apply_non_uniform_flags_cf_list(&then_suffix->list, div_defs);
+      set_foreach(div_defs, entry) {
+         nir_def *d = (nir_def *)entry->key;
+         if (!if_divergent) {
+            nir_instr *parent = nir_def_instr(d);
+            if (parent->type == nir_instr_type_intrinsic &&
+                intrinsic_disallowed(nir_instr_as_intrinsic(parent), true)) {
+               need_recompute = true;
+               continue;
+            }
+         }
+         d->divergent = true;
+      }
    }
 
    _mesa_set_destroy(div_defs, NULL);
+   return need_recompute;
 }
 
 static bool
 try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
-                  bool *divergence_valid, nir_block **resume_block_out)
+                  bool *divergence_valid, bool loop_pair,
+                  nir_block **resume_block_out)
 {
    nir_block *then_last = nir_if_last_then_block(nif);
    nir_block *else_last = nir_if_last_else_block(nif);
@@ -2059,8 +2130,29 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    if (!block_has_exact_two_preds(after_if, then_last, else_last))
       return false;
 
+   /* Fast pre-check before computing shader-wide divergence: if the arms
+    * cannot even begin a suffix match under the most permissive (uniform)
+    * rules, skip without forcing nir_divergence_analysis. */
+   nir_instr *ti0 = last_non_const_instr(then_last);
+   nir_instr *ei0 = last_non_const_instr(else_last);
+   if (ti0 && ei0 && ti0->type != nir_instr_type_phi &&
+       ei0->type != nir_instr_type_phi) {
+      if (!instrs_structurally_equal(ti0, ei0, false, 0, false))
+         return false;
+   } else {
+      const bool tb_done = !ti0 || ti0->type == nir_instr_type_phi;
+      const bool eb_done = !ei0 || ei0->type == nir_instr_type_phi;
+      if (!tb_done || !eb_done ||
+          !nir_cf_node_prev(&then_last->cf_node) ||
+          !nir_cf_node_prev(&else_last->cf_node))
+         return false;
+   }
+
    ensure_divergence(impl, divergence_valid);
-   const bool if_is_divergent = nif->condition.ssa->divergent;
+   const struct match_options opts = {
+      .divergent = nif->condition.ssa->divergent,
+      .loop_pair = loop_pair,
+   };
 
    /* Phase 1: walk backwards from the ends of then_list and else_list to find
     * the maximal structurally matching suffix. */
@@ -2083,7 +2175,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       while (ti && ei &&
              ti->type != nir_instr_type_phi &&
              ei->type != nir_instr_type_phi &&
-             instrs_structurally_equal(ti, ei, false, 0, if_is_divergent)) {
+             instrs_structurally_equal(ti, ei, false, 0, opts.divergent)) {
          split_t_block = tb;
          split_t_instr = ti;
          split_e_block = eb;
@@ -2109,7 +2201,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       if (!block_phis_structurally_equal(tb, eb))
          break;
 
-      if (!cf_nodes_structurally_equal(t_prev, e_prev, 0, if_is_divergent))
+      if (!cf_nodes_structurally_equal(t_prev, e_prev, 0, opts))
          break;
 
       /* In NIR, the node preceding an if or loop is always a block. */
@@ -2137,13 +2229,11 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    if (split_t_block == then_last && split_t_instr == NULL)
       return false;
 
-   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
-
    struct tail_match_ctx ctx = {
       .shader = shader,
       .nif = nif,
       .before_if = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node)),
-      .if_is_divergent = if_is_divergent,
+      .opts = opts,
       .t_to_e = _mesa_pointer_hash_table_create(NULL),
       .e_to_t = _mesa_pointer_hash_table_create(NULL),
       .block_t_to_e = _mesa_pointer_hash_table_create(NULL),
@@ -2233,6 +2323,8 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    /* Step 1: resolve after_if phis before extracting/deleting CF. */
    nir_cursor before_if_cursor = nir_before_cf_node(&nif->cf_node);
    util_dynarray_foreach(&ctx.after_actions, struct after_phi_action, act) {
+      act->old_divergent = act->phi->def.divergent;
+      act->had_uses = !nir_def_is_unused(&act->phi->def);
       switch (act->kind) {
       case AFTER_PHI_REPLACE_WITH_THEN:
          nir_def_rewrite_uses(&act->phi->def, act->t_def);
@@ -2240,18 +2332,21 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
          break;
       case AFTER_PHI_REPLACE_WITH_CONST: {
          nir_def *c = clone_load_const(shader, before_if_cursor, act->t_def);
+         c->divergent = false;
          nir_def_rewrite_uses(&act->phi->def, c);
          nir_instr_remove(&act->phi->instr);
          break;
       }
       case AFTER_PHI_KEEP_CLONE_THEN_CONST: {
          nir_def *c = clone_load_const(shader, before_if_cursor, act->t_def);
+         c->divergent = false;
          nir_phi_src *st = nir_phi_get_src_from_block(act->phi, then_last);
          nir_src_rewrite(&st->src, c);
          break;
       }
       case AFTER_PHI_KEEP_CLONE_ELSE_CONST: {
          nir_def *c = clone_load_const(shader, before_if_cursor, act->e_def);
+         c->divergent = false;
          nir_phi_src *se = nir_phi_get_src_from_block(act->phi, else_last);
          nir_src_rewrite(&se->src, c);
          break;
@@ -2259,6 +2354,8 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       case AFTER_PHI_KEEP_CLONE_BOTH_CONST: {
          nir_def *ct = clone_load_const(shader, before_if_cursor, act->t_def);
          nir_def *ce = clone_load_const(shader, before_if_cursor, act->e_def);
+         ct->divergent = false;
+         ce->divergent = false;
          nir_phi_src *st = nir_phi_get_src_from_block(act->phi, then_last);
          nir_phi_src *se = nir_phi_get_src_from_block(act->phi, else_last);
          nir_src_rewrite(&st->src, ct);
@@ -2275,11 +2372,16 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    util_dynarray_foreach(&ctx.boundaries, struct boundary_pair, bp) {
       if (bp->kind == BOUNDARY_EQUAL_CONST) {
          bp->replacement = clone_load_const(shader, before_if_cursor, bp->t_def);
+         bp->replacement->divergent = false;
       } else if (bp->kind == BOUNDARY_PHI) {
-         if (bp->t_clone_const)
+         if (bp->t_clone_const) {
             bp->t_def = clone_load_const(shader, before_if_cursor, bp->t_def);
-         if (bp->e_clone_const)
+            bp->t_def->divergent = false;
+         }
+         if (bp->e_clone_const) {
             bp->e_def = clone_load_const(shader, before_if_cursor, bp->e_def);
+            bp->e_def->divergent = false;
+         }
       }
    }
 
@@ -2316,6 +2418,8 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       nir_phi_instr *phi = nir_phi_instr_create(shader);
       nir_def_init(&phi->instr, &phi->def, bp->t_def->num_components,
                    bp->t_def->bit_size);
+      phi->def.divergent = opts.divergent || bp->t_def->divergent ||
+                           bp->e_def->divergent;
       nir_phi_instr_add_src(phi, new_then_last, bp->t_def);
       nir_phi_instr_add_src(phi, new_else_last, bp->e_def);
       nir_instr_insert(nir_before_block(after_if), &phi->instr);
@@ -2332,6 +2436,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
                           : bp->direct_payload[0];
          bp->replacement =
             nir_bindless_image_agx(&b, p0, .desc_set = bp->desc_set);
+         bp->replacement->divergent = p0->divergent;
          reinsert_cursor = nir_after_instr(nir_def_instr(bp->replacement));
       } else if (bp->kind == BOUNDARY_BINDLESS_SAMPLER) {
          nir_builder b = nir_builder_at(reinsert_cursor);
@@ -2343,6 +2448,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
                           : bp->direct_payload[1];
          bp->replacement =
             nir_bindless_sampler_agx(&b, p0, p1, .desc_set = bp->desc_set);
+         bp->replacement->divergent = p0->divergent || p1->divergent;
          reinsert_cursor = nir_after_instr(nir_def_instr(bp->replacement));
       }
    }
@@ -2351,11 +2457,28 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       nir_src_rewrite(rw->src, bp_arr[rw->boundary_idx].replacement);
    }
 
-   /* When sinking across a divergent if, any descriptor/resource handle that
-    * now varies between arms (via a boundary phi, reconstructed bindless
-    * handle, or derived suffix def) becomes non-uniform across the subgroup. */
-   if (if_is_divergent)
-      propagate_non_uniform_across_divergent_if(&ctx, &then_suffix);
+   /* Propagate boundary-phi divergence through then_suffix (and mark
+    * non-uniform descriptor/resource handles when sinking across a divergent
+    * if). Within this pass, only nif->condition.ssa->divergent is consulted
+    * (nothing reads block->divergent, loop_invariant, or nir_src_is_divergent),
+    * and any def escaping the suffix does so solely through ctx.after_actions.
+    * Keep cached shader-wide divergence valid unless an escaping after-if phi
+    * changed its divergence bit or (defensively) the suffix contains an outer
+    * jump. */
+   bool divergence_changed =
+      propagate_suffix_divergence(&ctx, &then_suffix, opts.divergent);
+   if (opts.divergent && split_t_block != then_last &&
+       cf_list_has_jump(&then_suffix.list))
+      divergence_changed = true;
+   util_dynarray_foreach(&ctx.after_actions, struct after_phi_action, act) {
+      if (!act->had_uses)
+         continue;
+      if (act->kind == AFTER_PHI_REPLACE_WITH_THEN &&
+          act->t_def->divergent != act->old_divergent)
+         divergence_changed = true;
+      else if (act->kind == AFTER_PHI_REPLACE_WITH_CONST && act->old_divergent)
+         divergence_changed = true;
+   }
 
    /* Step 5: reinsert then_suffix right after after_if's phis and any
     * reconstructed bindless handle tokens. */
@@ -2363,12 +2486,16 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    if (resume_block_out)
       *resume_block_out = nir_cursor_current_block(end_cursor);
 
-   /* Invalidate block indices, dominance, and divergence immediately after
-    * every merge so any subsequent merge in the same function recomputes fresh
-    * dominance for split/moved blocks and fresh divergence for new boundary
-    * phis and collapsed after-if phis. */
+   /* Invalidate block indices and dominance immediately after every merge so
+    * subsequent merges recompute fresh dominance for split/moved blocks.
+    * Only invalidate divergence when this merge could change an SSA def's
+    * divergence bit (e.g. a boundary phi turning a uniform def divergent, a
+    * collapsed after-if phi turning uniform, or moving nested CF out of a
+    * divergent if); straight-line merges preserving divergence bits keep
+    * cached divergence valid within this pass. */
    nir_progress(true, impl, nir_metadata_none);
-   *divergence_valid = false;
+   if (divergence_changed)
+      *divergence_valid = false;
 
    _mesa_hash_table_destroy(ctx.t_to_e, NULL);
    _mesa_hash_table_destroy(ctx.e_to_t, NULL);
@@ -2420,7 +2547,7 @@ tail_merge_cf_list(nir_shader *shader, nir_function_impl *impl,
                                         divergence_valid);
 
          nir_block *resume_block = NULL;
-         if (try_tail_merge_if(shader, impl, nif, divergence_valid,
+         if (try_tail_merge_if(shader, impl, nif, divergence_valid, false,
                                &resume_block)) {
             progress = true;
             /* Advance past the reinserted suffix (whose nested ifs were
@@ -2452,6 +2579,732 @@ agx_nir_opt_tail_merge_if(nir_shader *shader)
          progress = true;
       } else {
          nir_progress(false, impl, nir_metadata_all);
+      }
+   }
+
+   return progress;
+}
+
+/* Only retry the enclosing branch of an isolated loop pair. Merging a tail
+ * when another loop is present can extend live ranges and lower occupancy.
+ * Leave the preamble and any unrelated branches alone.
+ */
+bool
+agx_nir_opt_tail_merge_loop_pair(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_cf_node *parents[2];
+   unsigned count = 0;
+
+   nir_foreach_loop(loop, impl) {
+      if (count == ARRAY_SIZE(parents))
+         return nir_no_progress(impl);
+      parents[count++] = loop->cf_node.parent;
+   }
+
+   if (count != 2)
+      return nir_no_progress(impl);
+
+   /* Each loop may have its own guard. Matching suffixes have equal
+    * nesting depth, so walk both arms up to their common branch together.
+    */
+   nir_cf_node *parent = parents[0], *other = parents[1];
+   while (parent != other) {
+      if (parent->type != nir_cf_node_if || other->type != nir_cf_node_if)
+         return nir_no_progress(impl);
+      parent = parent->parent;
+      other = other->parent;
+   }
+   if (parent->type != nir_cf_node_if)
+      return nir_no_progress(impl);
+
+   bool divergence_valid = false;
+   if (!try_tail_merge_if(shader, impl, nir_cf_node_as_if(parent),
+                          &divergence_valid, true, NULL))
+      return nir_no_progress(impl);
+
+   /* try_tail_merge_if invalidated the entrypoint. Preserve the untouched
+    * preamble and any other functions for the shader-wide pass validator.
+    */
+   nir_foreach_function_impl(other_impl, shader) {
+      if (other_impl != impl)
+         nir_no_progress(other_impl);
+   }
+
+   return true;
+}
+
+#define AGX_HOIST_IF_COMMON_MAX_PAIRS 64
+
+struct hoist_if_pair {
+   nir_instr *t;
+   nir_instr *e;
+};
+
+static bool
+hoist_if_instr_eligible(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_intrinsic:
+      return nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_preamble;
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      switch (alu->op) {
+      case nir_op_idiv:
+      case nir_op_udiv:
+      case nir_op_imod:
+      case nir_op_umod:
+      case nir_op_irem:
+         return false;
+      default:
+         return true;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+hoist_if_is_sfu(nir_op op)
+{
+   switch (op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static int
+hoist_if_find_then_pair(const struct hoist_if_pair *pairs, unsigned n_pairs,
+                        const nir_def *def)
+{
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (nir_instr_def(pairs[i].t) == def)
+         return (int)i;
+   }
+   return -1;
+}
+
+static int
+hoist_if_find_else_pair(const struct hoist_if_pair *pairs, unsigned n_pairs,
+                        const nir_instr *instr)
+{
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (pairs[i].e == instr)
+         return (int)i;
+   }
+   return -1;
+}
+
+static bool
+hoist_if_defs_match(nir_def *d1, nir_def *d2, nir_block *pre_blk,
+                    const struct hoist_if_pair *pairs, unsigned n_pairs)
+{
+   if (d1 == d2 && nir_block_dominates(nir_def_block(d1), pre_blk))
+      return true;
+   int idx = hoist_if_find_then_pair(pairs, n_pairs, d1);
+   return idx >= 0 && nir_instr_def(pairs[idx].e) == d2;
+}
+
+static bool
+hoist_if_alu_srcs_match(const nir_alu_instr *a1, unsigned s1,
+                        const nir_alu_instr *a2, unsigned s2,
+                        nir_block *pre_blk, const struct hoist_if_pair *pairs,
+                        unsigned n_pairs)
+{
+   unsigned comps = nir_ssa_alu_instr_src_components(a1, s1);
+   if (comps != nir_ssa_alu_instr_src_components(a2, s2))
+      return false;
+   for (unsigned c = 0; c < comps; ++c) {
+      if (a1->src[s1].swizzle[c] != a2->src[s2].swizzle[c])
+         return false;
+   }
+   return hoist_if_defs_match(a1->src[s1].src.ssa, a2->src[s2].src.ssa, pre_blk,
+                              pairs, n_pairs);
+}
+
+static bool
+hoist_if_instrs_match(const nir_instr *ti, const nir_instr *ei,
+                      nir_block *pre_blk, const struct hoist_if_pair *pairs,
+                      unsigned n_pairs)
+{
+   if (ti->type != ei->type)
+      return false;
+
+   switch (ti->type) {
+   case nir_instr_type_load_const: {
+      const nir_load_const_instr *c1 = nir_instr_as_load_const(ti);
+      const nir_load_const_instr *c2 = nir_instr_as_load_const(ei);
+      return c1->def.num_components == c2->def.num_components &&
+             c1->def.bit_size == c2->def.bit_size &&
+             memcmp(c1->value, c2->value,
+                    c1->def.num_components * sizeof(nir_const_value)) == 0;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *i1 = nir_instr_as_intrinsic(ti);
+      const nir_intrinsic_instr *i2 = nir_instr_as_intrinsic(ei);
+      return i1->intrinsic == nir_intrinsic_load_preamble &&
+             i2->intrinsic == nir_intrinsic_load_preamble &&
+             i1->def.num_components == i2->def.num_components &&
+             i1->def.bit_size == i2->def.bit_size &&
+             nir_intrinsic_base(i1) == nir_intrinsic_base(i2);
+   }
+   case nir_instr_type_alu: {
+      const nir_alu_instr *a1 = nir_instr_as_alu(ti);
+      const nir_alu_instr *a2 = nir_instr_as_alu(ei);
+      if (a1->op != a2->op ||
+          a1->def.num_components != a2->def.num_components ||
+          a1->def.bit_size != a2->def.bit_size ||
+          a1->fp_math_ctrl != a2->fp_math_ctrl ||
+          a1->no_signed_wrap != a2->no_signed_wrap ||
+          a1->no_unsigned_wrap != a2->no_unsigned_wrap)
+         return false;
+
+      unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+      bool direct = true;
+      for (unsigned s = 0; s < num_inputs; ++s) {
+         if (!hoist_if_alu_srcs_match(a1, s, a2, s, pre_blk, pairs, n_pairs)) {
+            direct = false;
+            break;
+         }
+      }
+      if (direct)
+         return true;
+
+      if (nir_op_infos[a1->op].algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) {
+         if (hoist_if_alu_srcs_match(a1, 0, a2, 1, pre_blk, pairs, n_pairs) &&
+             hoist_if_alu_srcs_match(a1, 1, a2, 0, pre_blk, pairs, n_pairs)) {
+            bool rest = true;
+            for (unsigned s = 2; s < num_inputs; ++s) {
+               if (!hoist_if_alu_srcs_match(a1, s, a2, s, pre_blk, pairs,
+                                            n_pairs)) {
+                  rest = false;
+                  break;
+               }
+            }
+            if (rest)
+               return true;
+         }
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+hoist_if_then_srcs_ready(const nir_instr *ti, nir_block *pre_blk,
+                         const struct hoist_if_pair *pairs, unsigned n_pairs)
+{
+   if (ti->type != nir_instr_type_alu)
+      return true;
+   const nir_alu_instr *a1 = nir_instr_as_alu(ti);
+   unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+   for (unsigned s = 0; s < num_inputs; ++s) {
+      nir_def *sd = a1->src[s].src.ssa;
+      if (!nir_block_dominates(nir_def_block(sd), pre_blk) &&
+          hoist_if_find_then_pair(pairs, n_pairs, sd) < 0)
+         return false;
+   }
+   return true;
+}
+
+static bool
+try_hoist_if_common_alu(nir_if *nif)
+{
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   nir_block *else_blk = nir_if_first_else_block(nif);
+   nir_block *pre_blk = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   if (!then_blk || !else_blk || !pre_blk ||
+       nir_block_is_unreachable(then_blk) ||
+       nir_block_is_unreachable(else_blk) ||
+       exec_list_is_empty(&then_blk->instr_list) ||
+       exec_list_is_empty(&else_blk->instr_list))
+      return false;
+
+   struct hoist_if_pair pairs[AGX_HOIST_IF_COMMON_MAX_PAIRS];
+   unsigned n_pairs = 0;
+
+   nir_foreach_instr(ti, then_blk) {
+      if (n_pairs >= AGX_HOIST_IF_COMMON_MAX_PAIRS)
+         break;
+      if (!hoist_if_instr_eligible(ti) ||
+          !hoist_if_then_srcs_ready(ti, pre_blk, pairs, n_pairs))
+         continue;
+
+      nir_foreach_instr(ei, else_blk) {
+         if (!hoist_if_instr_eligible(ei) ||
+             hoist_if_find_else_pair(pairs, n_pairs, ei) >= 0)
+            continue;
+         if (hoist_if_instrs_match(ti, ei, pre_blk, pairs, n_pairs)) {
+            pairs[n_pairs++] = (struct hoist_if_pair){.t = ti, .e = ei};
+            break;
+         }
+      }
+   }
+
+   unsigned alu_pairs = 0;
+   unsigned sfu_pairs = 0;
+   unsigned exported_halves = 0;
+
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (pairs[i].t->type != nir_instr_type_alu)
+         continue;
+      alu_pairs++;
+      if (hoist_if_is_sfu(nir_instr_as_alu(pairs[i].t)->op))
+         sfu_pairs++;
+
+      bool exported = false;
+      nir_def *td = nir_instr_def(pairs[i].t);
+      nir_foreach_use_including_if(use, td) {
+         if (nir_src_is_if(use) ||
+             hoist_if_find_then_pair(pairs, n_pairs,
+                                     nir_instr_def(nir_src_use_instr(use))) < 0) {
+            exported = true;
+            break;
+         }
+      }
+      if (!exported) {
+         nir_def *ed = nir_instr_def(pairs[i].e);
+         nir_foreach_use_including_if(use, ed) {
+            if (nir_src_is_if(use) ||
+                hoist_if_find_else_pair(pairs, n_pairs,
+                                        nir_src_use_instr(use)) < 0) {
+               exported = true;
+               break;
+            }
+         }
+      }
+      if (exported) {
+         unsigned halves =
+            td->num_components * DIV_ROUND_UP(td->bit_size, 16);
+         exported_halves += halves ? util_next_power_of_two(halves) : 0;
+      }
+   }
+
+   if ((alu_pairs < 4 && (sfu_pairs == 0 || alu_pairs < 2)) ||
+       exported_halves > 8)
+      return false;
+
+   /* Count pre-branch GPR inputs that die completely once the matched pairs
+    * hoist before the branch so we never inflate live-through pressure across
+    * tight if/else diamonds for small subexpressions. */
+   nir_def *seen_inputs[AGX_HOIST_IF_COMMON_MAX_PAIRS * 2];
+   unsigned n_seen_inputs = 0;
+   unsigned freed_input_halves = 0;
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (pairs[i].t->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *a1 = nir_instr_as_alu(pairs[i].t);
+      unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+      for (unsigned s = 0; s < num_inputs; ++s) {
+         nir_def *sd = a1->src[s].src.ssa;
+         if (!nir_block_dominates(nir_def_block(sd), pre_blk))
+            continue;
+         nir_instr *si = nir_def_instr(sd);
+         if (si->type == nir_instr_type_load_const ||
+             si->type == nir_instr_type_undef ||
+             (si->type == nir_instr_type_intrinsic &&
+              nir_instr_as_intrinsic(si)->intrinsic ==
+                 nir_intrinsic_load_preamble))
+            continue;
+         bool dup = false;
+         for (unsigned k = 0; k < n_seen_inputs; ++k) {
+            if (seen_inputs[k] == sd) {
+               dup = true;
+               break;
+            }
+         }
+         if (dup || n_seen_inputs >= ARRAY_SIZE(seen_inputs))
+            continue;
+         seen_inputs[n_seen_inputs++] = sd;
+
+         bool all_in_pairs = true;
+         nir_foreach_use_including_if(use, sd) {
+            if (nir_src_is_if(use)) {
+               all_in_pairs = false;
+               break;
+            }
+            nir_instr *ui = nir_src_use_instr(use);
+            if (hoist_if_find_then_pair(pairs, n_pairs, nir_instr_def(ui)) < 0 &&
+                hoist_if_find_else_pair(pairs, n_pairs, ui) < 0) {
+               all_in_pairs = false;
+               break;
+            }
+         }
+         if (all_in_pairs) {
+            unsigned halves =
+               sd->num_components * DIV_ROUND_UP(sd->bit_size, 16);
+            freed_input_halves += halves ? util_next_power_of_two(halves) : 0;
+         }
+      }
+   }
+
+   unsigned max_net_growth = (alu_pairs >= 20) ? 2 : 0;
+   if (exported_halves > freed_input_halves + max_net_growth)
+      return false;
+
+   nir_cursor cur = nir_after_block_before_jump(pre_blk);
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      nir_instr *ti = pairs[i].t;
+      nir_instr *ei = pairs[i].e;
+      nir_instr_remove(ti);
+      nir_instr_insert(cur, ti);
+      cur = nir_after_instr(ti);
+      nir_def_rewrite_uses(nir_instr_def(ei), nir_instr_def(ti));
+      nir_instr_remove(ei);
+   }
+
+   return true;
+}
+
+static bool
+hoist_if_common_in_cf_list(struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= try_hoist_if_common_alu(nif);
+         progress |= hoist_if_common_in_cf_list(&nif->then_list);
+         progress |= hoist_if_common_in_cf_list(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= hoist_if_common_in_cf_list(&loop->body);
+         progress |= hoist_if_common_in_cf_list(&loop->continue_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+/*
+ * Hoist identical pure ALU subexpressions (along with their local constants
+ * and preamble loads) out of both entry blocks of an if/else branch into the
+ * predecessor block. Because both arms unconditionally evaluate the expression
+ * before any branch-local control flow, hoisting never speculates and removes
+ * duplicate execution whenever a subgroup diverges across the branch, while
+ * capping the number of live halves exported into the arms (<= 8 halves).
+ */
+bool
+agx_nir_opt_hoist_if_common_alu(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      if (hoist_if_common_in_cf_list(&impl->body)) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return progress;
+}
+
+#define AGX_SINK_PHI_BCSEL_MAX_PHIS 64
+
+struct phi_bcsel_match {
+   nir_phi_instr *phi;
+   nir_def *c_then; /* NULL => constant bool (inv_then) */
+   bool inv_then;
+   nir_def *c_else; /* NULL => constant bool (inv_else) */
+   bool inv_else;
+   nir_def *a;
+   nir_def *b;
+   bool both_arms_single_use_bcsel;
+   unsigned group;
+};
+
+static nir_def *
+phi_src_for_pred(nir_phi_instr *phi, nir_block *pred)
+{
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred)
+         return src->src.ssa;
+   }
+   return NULL;
+}
+
+static bool
+match_arm_scalar_bcsel(nir_def *val, nir_block *arm_blk, nir_block *pre_blk,
+                       nir_def **cond_out, nir_def **a_out, nir_def **b_out,
+                       bool *single_use_out)
+{
+   if (val->num_components != 1 || nir_def_block(val) != arm_blk)
+      return false;
+   nir_instr *instr = nir_def_instr(val);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_bcsel)
+      return false;
+
+   nir_def *c = alu->src[0].src.ssa;
+   nir_def *a = alu->src[1].src.ssa;
+   nir_def *b = alu->src[2].src.ssa;
+   if (c->bit_size != 1 || c->num_components != 1 || alu->src[0].swizzle[0] != 0 ||
+       a->num_components != 1 || alu->src[1].swizzle[0] != 0 ||
+       b->num_components != 1 || alu->src[2].swizzle[0] != 0)
+      return false;
+   if (!nir_block_dominates(nir_def_block(a), pre_blk) ||
+       !nir_block_dominates(nir_def_block(b), pre_blk))
+      return false;
+
+   *cond_out = c;
+   *a_out = a;
+   *b_out = b;
+   *single_use_out = list_is_singular(&val->uses);
+   return true;
+}
+
+static bool
+try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif)
+{
+   nir_block *pre_blk = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   nir_block *then_pred = nir_if_last_then_block(nif);
+   nir_block *else_pred = nir_if_last_else_block(nif);
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+
+   if (!pre_blk || !then_pred || !else_pred || !merge ||
+       nir_block_is_unreachable(then_pred) ||
+       nir_block_is_unreachable(else_pred) ||
+       nir_block_is_unreachable(merge) ||
+       nir_block_ends_in_jump(then_pred) ||
+       nir_block_ends_in_jump(else_pred))
+      return false;
+
+   struct phi_bcsel_match matches[AGX_SINK_PHI_BCSEL_MAX_PHIS];
+   unsigned n_matches = 0;
+
+   struct {
+      nir_def *c_then;
+      bool inv_then;
+      nir_def *c_else;
+      bool inv_else;
+      unsigned count;
+      bool any_both_single;
+   } groups[AGX_SINK_PHI_BCSEL_MAX_PHIS];
+   unsigned n_groups = 0;
+
+   nir_foreach_phi(phi, merge) {
+      if (n_matches >= AGX_SINK_PHI_BCSEL_MAX_PHIS)
+         break;
+      if (phi->def.num_components != 1 || phi->def.bit_size == 1)
+         continue;
+
+      nir_def *vt = phi_src_for_pred(phi, then_pred);
+      nir_def *ve = phi_src_for_pred(phi, else_pred);
+      if (!vt || !ve || vt == ve)
+         continue;
+
+      nir_def *ct = NULL, *at = NULL, *bt = NULL;
+      nir_def *ce = NULL, *ae = NULL, *be = NULL;
+      bool su_t = false, su_e = false;
+      bool mt = match_arm_scalar_bcsel(vt, then_pred, pre_blk, &ct, &at, &bt,
+                                       &su_t);
+      bool me = match_arm_scalar_bcsel(ve, else_pred, pre_blk, &ce, &ae, &be,
+                                       &su_e);
+
+      struct phi_bcsel_match m = {.phi = phi};
+      bool ok = false;
+
+      if (mt && me) {
+         if (at == ae && bt == be) {
+            m.c_then = ct;
+            m.inv_then = false;
+            m.c_else = ce;
+            m.inv_else = false;
+            m.a = at;
+            m.b = bt;
+            m.both_arms_single_use_bcsel = su_t && su_e;
+            ok = true;
+         } else if (at == be && bt == ae) {
+            m.c_then = ct;
+            m.inv_then = false;
+            m.c_else = ce;
+            m.inv_else = true;
+            m.a = at;
+            m.b = bt;
+            m.both_arms_single_use_bcsel = su_t && su_e;
+            ok = true;
+         }
+      } else if (mt && su_t && (ve == bt || ve == at)) {
+         m.c_then = ct;
+         m.inv_then = false;
+         m.c_else = NULL;
+         m.inv_else = (ve == at);
+         m.a = at;
+         m.b = bt;
+         ok = true;
+      } else if (me && su_e && (vt == be || vt == ae)) {
+         m.c_then = NULL;
+         m.inv_then = (vt == ae);
+         m.c_else = ce;
+         m.inv_else = false;
+         m.a = ae;
+         m.b = be;
+         ok = true;
+      }
+
+      if (!ok)
+         continue;
+
+      unsigned g = n_groups;
+      for (unsigned i = 0; i < n_groups; ++i) {
+         if (groups[i].c_then == m.c_then &&
+             groups[i].inv_then == m.inv_then &&
+             groups[i].c_else == m.c_else &&
+             groups[i].inv_else == m.inv_else) {
+            g = i;
+            break;
+         }
+      }
+      if (g == n_groups) {
+         groups[n_groups].c_then = m.c_then;
+         groups[n_groups].inv_then = m.inv_then;
+         groups[n_groups].c_else = m.c_else;
+         groups[n_groups].inv_else = m.inv_else;
+         groups[n_groups].count = 0;
+         groups[n_groups].any_both_single = false;
+         n_groups++;
+      }
+      groups[g].count++;
+      groups[g].any_both_single |= m.both_arms_single_use_bcsel;
+      m.group = g;
+      matches[n_matches++] = m;
+   }
+
+   bool progress = false;
+   for (unsigned g = 0; g < n_groups; ++g) {
+      if (groups[g].count < 2 && !groups[g].any_both_single)
+         continue;
+
+      b->cursor = nir_after_block_before_jump(then_pred);
+      nir_def *cond_t;
+      if (!groups[g].c_then)
+         cond_t = nir_imm_bool(b, groups[g].inv_then);
+      else if (groups[g].inv_then)
+         cond_t = nir_inot(b, groups[g].c_then);
+      else
+         cond_t = groups[g].c_then;
+
+      b->cursor = nir_after_block_before_jump(else_pred);
+      nir_def *cond_e;
+      if (!groups[g].c_else)
+         cond_e = nir_imm_bool(b, groups[g].inv_else);
+      else if (groups[g].inv_else)
+         cond_e = nir_inot(b, groups[g].c_else);
+      else
+         cond_e = groups[g].c_else;
+
+      nir_phi_instr *cphi = nir_phi_instr_create(b->shader);
+      nir_def_init(&cphi->instr, &cphi->def, 1, 1);
+      nir_phi_instr_add_src(cphi, then_pred, cond_t);
+      nir_phi_instr_add_src(cphi, else_pred, cond_e);
+      nir_instr_insert(nir_before_block(merge), &cphi->instr);
+
+      b->cursor = nir_after_phis(merge);
+      for (unsigned i = 0; i < n_matches; ++i) {
+         if (matches[i].group != g)
+            continue;
+         nir_def *sel =
+            nir_bcsel(b, &cphi->def, matches[i].a, matches[i].b);
+         nir_def_rewrite_uses(&matches[i].phi->def, sel);
+         nir_instr_remove(&matches[i].phi->instr);
+      }
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool
+sink_phi_bcsel_in_cf_list(nir_builder *b, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         /* Process inner branches first so sunk bcsels become visible to the
+          * enclosing branch's merge phis in the same pass. */
+         progress |= sink_phi_bcsel_in_cf_list(b, &nif->then_list);
+         progress |= sink_phi_bcsel_in_cf_list(b, &nif->else_list);
+         progress |= try_sink_phi_bcsel_if(b, nif);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= sink_phi_bcsel_in_cf_list(b, &loop->body);
+         progress |= sink_phi_bcsel_in_cf_list(b, &loop->continue_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+/*
+ * Sink shared-condition bcsel trees across if/else merge phis:
+ *
+ *    phi(then: bcsel(c1, A, B), else: bcsel(c2, A, B))
+ *       -> bcsel(phi(then: c1, else: c2), A, B)
+ *
+ * and likewise when one arm passes A or B directly or swaps (B, A). When many
+ * wide (32-bit) phis select between pre-branch values under a small number of
+ * per-arm boolean predicates, this collapses dozens of 32-bit phis into a
+ * handful of 1-bit boolean phis, eliminates duplicate arm selects, and lets
+ * the pre-branch inputs die in place at the merge block instead of staying
+ * live alongside all arm outputs across divergent if/else execution.
+ */
+bool
+agx_nir_opt_sink_phi_bcsel(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      nir_builder b = nir_builder_create(impl);
+      if (sink_phi_bcsel_in_cf_list(&b, &impl->body)) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
       }
    }
 

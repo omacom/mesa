@@ -401,6 +401,8 @@ struct agx_shader_info {
    bool sampled_cap_dense;
    bool has_dense_sample_block;
    bool has_pure_load_block;
+   bool fs_spill_ra_hoist_rescued;
+   bool m5_matmad_ilp_capped;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -598,6 +600,25 @@ agx_device_key_set_target(struct agx_device_key *dev, enum agx_chip chip)
    dev->emit_agx3d = encoding == AGX_ISA_ENCODING_AGX3D;
    dev->chip = dev->emit_agx3d ? AGX_CHIP_G17G : chip;
    dev->encoding = dev->emit_agx3d ? AGX_ISA_ENCODING_AGX3C : encoding;
+}
+
+/*
+ * AGX3B (G15, G16, G17P) and AGX3C (G17G, G17S, G17C, G17D) narrow f32 to f16
+ * toward zero in one instruction: the f32add of exact -0.0 into a 16-bit
+ * destination, with field 15 set. Measured with this encoder on AGX3B
+ * hardware (G15S and G16G): field 15 = 1 rounds toward zero, field 15 = 0
+ * rounds to nearest even, and toggling field 15 alone flips the stored
+ * RGBA16Float values of suite3d formats_rgba16float_float_*_rtz between the
+ * two. AGX3C takes the same field in its 12-byte f32add form, the only form
+ * that leaves it free there as on AGX3B (10 bytes). G18G
+ * (emit_agx3d) is not measured, so it keeps the software lowering.
+ */
+static inline bool
+agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
+{
+   return (dev->encoding == AGX_ISA_ENCODING_AGX3B ||
+           dev->encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !dev->emit_agx3d;
 }
 
 /*
@@ -827,6 +848,17 @@ struct agx_shader_key {
     */
    bool secondary;
 
+   /* Tier 0 fast-compile mode: compile in a single direct pass (skipping
+    * speculative occupancy/unroll/hoist/remat/shifted-index retries, ILP
+    * scheduling, and heavy optional NIR transforms) for minimum first-time
+    * pipeline creation latency while a background worker compiles Tier 1. */
+   bool fast_compile;
+
+   /* Clamp the radicand of fsqrt(1 - x*x - y*y) to >= 0 in compute shaders
+    * when x and y decode 16-bit unsigned normalized components via
+    * u * (2/65535) - 1 (enabled per-application via driconf). */
+   bool clamp_unorm16_unit_z_sqrt;
+
    /* G17P inline blending compiles a fragment program again with its colour
     * epilog inlined. The draw keeps loading the split main program's uniform
     * window, so promoted constants must sit where that program's rodata has
@@ -867,7 +899,8 @@ void agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir);
 void agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip);
 
 /* Access private (scratch) memory in whole 32-bit words, the only width the
- * AGX3 stack protocol encodes. agx_preprocess_nir_g17p() runs it. */
+ * AGX3 stack protocol encodes. agx_preprocess_nir_native() and
+ * agx_preprocess_nir_for_encoding(AGX3B) run it. */
 bool agx3_nir_lower_scratch_words(nir_shader *nir);
 /* Single-die M5 (G17G) convenience entry points for unit tests without a
  * device; runtime callers must use the _chip variants below. */
@@ -933,6 +966,19 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * cross-admit tags. */
 #define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
+/* Compute: the launch's thread-invariant spill frame (direct-template word 1,
+ * in words, rounded up to 16 bytes) holds the inputs and the spills above
+ * them. Bounded by the 16-bit byte offset of the spill forms. Its own tag,
+ * so a certificate never crosses stages. */
+#define AGX3_CPROG_CS_STATIC_SPILL_MAX_B 65536u
+#define AGX3_CPROG_CS_STATIC_SPILL_VERSION 3u
+/* Mesh (G17P): the VDM mesh state's 22-bit raw_mesh_template encodes the
+ * thread-invariant spill frame in bits [20:3] as ALIGN_POT(ti_bytes, 16) / 4.
+ * Bound it to AGX3_G17P_MAX_SPILL_B (4 KiB), matching G17P graphics scratch,
+ * with its own stage tag so certificates never cross stages. */
+#define AGX3_CPROG_MESH_STATIC_SPILL_MAX_B 4096u
+#define AGX3_CPROG_MESH_STATIC_SPILL_VERSION 4u
+unsigned agx3_cprog_static_spill_version(mesa_shader_stage stage);
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
 /* The bounded native CProg shape graphics and G17P compute stages admit:

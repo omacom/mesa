@@ -203,8 +203,9 @@ Core Mesa environment variables
    if set, determines the maximum size of the on-disk cache of compiled
    shader programs. Should be set to a number optionally followed by
    ``K``, ``M``, or ``G`` to specify a size in kilobytes, megabytes, or
-   gigabytes. By default, gigabytes will be assumed. And if unset, a
-   maximum size of 1GB will be used.
+   gigabytes. By default, gigabytes will be assumed. Unless overridden at
+   build time, the default limit is 4 GiB for Borealis and 1 GiB for other
+   drivers. The single-file Fossilize cache does not enforce a size limit.
 
    .. note::
 

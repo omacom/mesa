@@ -260,7 +260,7 @@ test_queue_topology_gating(void)
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct test_fixture f;
+      static struct test_fixture f;
       fixture_init(&f, chips[c], false);
 
       /* No queues created: conservative false. */
@@ -317,7 +317,7 @@ test_queue_topology_gating(void)
 static void
 test_sequential_reuse(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    /* Pre-warm slot 0 as pipeline/shader creation does. */
@@ -358,7 +358,7 @@ test_sequential_reuse(void)
 static void
 test_concurrent_live_and_release(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
 
@@ -403,7 +403,7 @@ test_concurrent_live_and_release(void)
 static void
 test_saturated_counterexample(unsigned reset_idx, bool multi_queue)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, false);
    fixture_add_queue(&f, 0, 0, MEDIUM, 0);
    if (multi_queue)
@@ -469,7 +469,7 @@ enum test_trim_loss_mode {
 static void
 test_idle_trim(enum test_trim_loss_mode mode)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    struct hk_cmd_buffer a, b, live;
@@ -531,7 +531,7 @@ test_idle_trim(enum test_trim_loss_mode mode)
 static void
 test_multipass_wraparound_and_double_reset(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    struct hk_cmd_buffer cmd;
@@ -562,7 +562,7 @@ test_multipass_wraparound_and_double_reset(void)
 static void
 test_oom_and_map_failure_cleanup(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    /* With no allocated slots, an allocation failure sets the recording error. */
@@ -621,7 +621,7 @@ test_oom_and_map_failure_cleanup(void)
 static void
 test_oom_rotates_across_allocated_slots(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    struct hk_cmd_buffer cbs[3];
@@ -654,7 +654,7 @@ test_agx2_ring_and_growth(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct test_fixture f;
+      static struct test_fixture f;
       fixture_init(&f, chips[c], true);
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * (UINT64_C(1) << 20);
@@ -717,7 +717,7 @@ stress_worker(void *ptr)
 static void
 test_multithreaded_stress(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
 
@@ -753,7 +753,7 @@ submit_cmd(struct test_fixture *f, struct hk_cmd_buffer *cmd)
 static void
 test_overflow_grows_slots(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    uint32_t status[HK_HEAP_SLOTS] = {0};
    fixture_init(&f, AGX_CHIP_G17P, true);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
@@ -953,7 +953,7 @@ test_heap_rodata_writeback(void)
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct test_fixture f;
+      static struct test_fixture f;
       struct agx_bo sampler_bo = {0};
       struct agx_va sampler_va = {.addr = UINT64_C(0x200000000), .size_B = 4096};
       fixture_init(&f, chips[c], true);
@@ -1001,7 +1001,7 @@ enum m5_heap_reset_case {
 static void
 run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17S, true);
    f.dev.dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    f.dev.dev.params.num_clusters_total = 2;

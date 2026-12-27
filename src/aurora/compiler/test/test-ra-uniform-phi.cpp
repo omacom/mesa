@@ -7,6 +7,7 @@
 #include "agx3_compose/agx3_decode.h"
 #include "agx3_copy_core.h"
 #include "agx_test.h"
+#include "agx_test_check.h"
 
 /* A phi reading the uniform file becomes a move from it on that edge. On G17P
  * the 16-bit uniform copy names only the lower 128 halves, so the phi must be
@@ -43,7 +44,7 @@ diamond(void *mem, agx_shader_key *key, enum agx_size size, unsigned live)
 
    b->cursor = agx_after_block(entry);
    agx_index values[96];
-   assert(live <= ARRAY_SIZE(values));
+   CHECK(live <= ARRAY_SIZE(values));
    agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
    for (unsigned i = 0; i < live; ++i)
       values[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
@@ -116,7 +117,7 @@ phi_swap_loop(void *mem, agx_shader_key *key, unsigned live,
    agx_index a0 = agx_mov_imm(b, 32, 0x1111);
    agx_index b0 = agx_mov_imm(b, 32, 0x2222);
    agx_index values[96];
-   assert(live <= ARRAY_SIZE(values));
+   CHECK(live <= ARRAY_SIZE(values));
    for (unsigned i = 0; i < live; ++i)
       values[i] = agx_mov_imm(b, 32, 0x1000 + i);
 

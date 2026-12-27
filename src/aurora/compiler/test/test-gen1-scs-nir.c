@@ -4,7 +4,7 @@
 #include "agx3_scs_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
-#include <assert.h>
+#include "agx_test_check.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +22,7 @@ static bool check(unsigned mode,unsigned count,enum agx_isa_encoding encoding,in
  nir_store_global(&b,out,address,.align_mul=16,.write_mask=(1<<count)-1);
  agx_preprocess_nir(b.shader);struct agx_shader_key key={.dev={.chip=AGX_CHIP_G17P,.encoding=encoding},.no_preamble=true};struct agx_shader_part part={0};bool ok=agx_compile_shader_nir(b.shader,&key,&part);
  printf("mode=%u count=%u encoding=%u offset=%d: %s %s\n",mode,count,encoding,offset,ok?"PASS":"REFUSED",ok?"":agx_last_compile_refusal());
- if(ok){assert(part.info.uses_ray_traversal);assert(!part.info.ray_traversal_depth_nonzero);unsigned loads=0,stores=0;for(unsigned i=part.info.main_offset;i+14<=part.info.main_offset+part.info.main_size;i++){struct agx3_scs_desc d;bool l=agx3_scs_decode_load(encoding,(const uint8_t*)part.binary+i,14,&d),s=!l&&agx3_scs_decode_store(encoding,(const uint8_t*)part.binary+i,14,&d);if(l||s){assert(d.byte_offset==offset);assert(d.component_mask==((1<<count)-1));loads+=l;stores+=s;}}assert(loads==1&&stores==1);printf("bytes=%u gprs=%u\n",part.info.main_size,part.info.nr_gprs);}
+ if(ok){CHECK(part.info.uses_ray_traversal);CHECK(!part.info.ray_traversal_depth_nonzero);unsigned loads=0,stores=0;for(unsigned i=part.info.main_offset;i+14<=part.info.main_offset+part.info.main_size;i++){struct agx3_scs_desc d;bool l=agx3_scs_decode_load(encoding,(const uint8_t*)part.binary+i,14,&d),s=!l&&agx3_scs_decode_store(encoding,(const uint8_t*)part.binary+i,14,&d);if(l||s){CHECK(d.byte_offset==offset);CHECK(d.component_mask==((1<<count)-1));loads+=l;stores+=s;}}CHECK(loads==1&&stores==1);printf("bytes=%u gprs=%u\n",part.info.main_size,part.info.nr_gprs);}
  free(part.binary);ralloc_free(b.shader);return ok;
 }
-int main(void){setbuf(stdout,NULL);glsl_type_singleton_init_or_ref();for(unsigned m=0;m<4;m++)for(unsigned c=1;c<=4;c++)assert(check(m,c,AGX_ISA_ENCODING_AGX3B,0x6800));assert(!check(0,1,AGX_ISA_ENCODING_AGX3B,32768));assert(!check(0,1,AGX_ISA_ENCODING_AGX2,0));glsl_type_singleton_decref();return 0;}
+int main(void){setbuf(stdout,NULL);glsl_type_singleton_init_or_ref();for(unsigned m=0;m<4;m++)for(unsigned c=1;c<=4;c++)CHECK(check(m,c,AGX_ISA_ENCODING_AGX3B,0x6800));CHECK(!check(0,1,AGX_ISA_ENCODING_AGX3B,32768));CHECK(!check(0,1,AGX_ISA_ENCODING_AGX2,0));glsl_type_singleton_decref();return 0;}

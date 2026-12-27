@@ -181,15 +181,6 @@ struct hk_g17p_storage_submit_ctx {
    bool active;
 };
 
-/* Parse HK_G17P_STORAGE_RT_COMPRESS env value (default true; 0/false/no/off
- * disables) and HK_G17P_STORAGE_DEMOTE_THRESHOLD (default 2; 0 disables).
- * Exposed separately for deterministic unit testing. */
-bool hk_g17p_storage_rt_compress_parse_opt(const char *val);
-uint32_t hk_g17p_storage_demote_threshold_parse(const char *val);
-bool hk_g17p_storage_rt_compress_enabled(void);
-uint32_t hk_g17p_storage_demote_threshold(void);
-bool hk_g17p_storage_compress_stats_enabled(void);
-
 void hk_g17p_storage_decomp_device_init(struct hk_device *dev,
                                         enum agx_chip chip);
 void hk_g17p_storage_decomp_device_finish(struct hk_device *dev);

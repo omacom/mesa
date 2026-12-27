@@ -116,6 +116,11 @@ struct vk_pipeline_cache_object {
    const void *key_data;
    uint32_t key_size;
 
+   /* data_size remains useful for LRU accounting, but is only an estimate
+    * for objects whose serialized representation can change after insertion.
+    */
+   bool variable_data_size;
+
    /** Link in vk_pipeline_cache::lru and the size it was charged there,
     * protected by that cache's lock.
     */

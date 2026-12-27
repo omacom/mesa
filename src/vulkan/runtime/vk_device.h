@@ -45,12 +45,14 @@ extern "C" {
 struct vk_acceleration_structure_build_ops;
 struct vk_command_buffer_ops;
 struct vk_device_shader_ops;
+struct vk_graphics_pipeline;
 struct vk_queue;
 struct vk_frame_pacer;
 struct vk_sync_signal;
 struct vk_sync_wait;
 
 #define VK_SHADER_BINARY_VALIDATION_CACHE_MAX 8
+#define VK_DYNAMIC_STATE_ID_TABLE_SIZE 256
 
 struct vk_shader_binary_validation_cache_entry {
    uint8_t *data;
@@ -158,6 +160,20 @@ struct vk_device {
 
    /** Shader vtable for VK_EXT_shader_object and common pipelines */
    const struct vk_device_shader_ops *shader_ops;
+
+   /** Bitmask of supported graphics shader stages cached from
+    * physical->supported_features in vk_device_init().
+    */
+   VkShaderStageFlags supported_gfx_stages;
+
+   /* Canonical per-device dynamic-state ID table for linked graphics
+    * pipelines. Entries point to live representative pipelines and are
+    * cleared on eviction or pipeline destruction. */
+   struct {
+      simple_mtx_t lock;
+      uint64_t next_id;
+      struct vk_graphics_pipeline *reps[VK_DYNAMIC_STATE_ID_TABLE_SIZE];
+   } dynamic_state_ids;
 
    /* Bounded cache of complete shader binaries which already passed the
     * common runtime's UUID/version/size/BLAKE3 checks.  Reuse still requires

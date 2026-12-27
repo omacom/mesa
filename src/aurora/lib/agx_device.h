@@ -226,6 +226,9 @@ struct agx_device {
    /* Device handle */
    int fd;
 
+   /* Host physical RAM in bytes (0 when unknown, e.g., unit-test mocks). */
+   uint64_t total_ram_B;
+
    /* VM handle */
    uint32_t vm_id;
 
@@ -779,7 +782,7 @@ struct agx_device_key agx_gather_device_key(const struct agx_device *dev);
 static inline bool
 agx_stream_sampler_state(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G15G &&
+   return agx_chip_native_g15(dev->chip) &&
           dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
 }
 

@@ -30,7 +30,7 @@ static void
 run(nir_builder *b, bool expected)
 {
    nir_validate_shader(b->shader, "before sinking");
-   CHECK(agx_nir_opt_sink_branch_alu(b->shader) == expected);
+   CHECK(agx_nir_opt_sink_branch_alu(b->shader, false) == expected);
    nir_validate_shader(b->shader, "after sinking");
 }
 
@@ -385,6 +385,159 @@ reject_empty_else_arm(bool single_dest)
    ralloc_free(b.shader);
 }
 
+/* Multi-block uses inside a single branch arm sink once to their common
+ * dominator with zero code duplication (even below MIN_CLONE_OPS). */
+static void
+single_arm_nested_uses(void)
+{
+   for (unsigned mode = 0; mode < 2; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                     "single_arm_lca");
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *c1 = nir_load_front_face(&b, 1);
+      nir_def *y = chain(&b, x, 4);
+
+      nir_if *outer = nir_push_if(&b, c1);
+      if (mode == 0) {
+         /* Use in outer->then_entry and in a nested inner->then. */
+         nir_fneg(&b, y);
+         nir_if *inner = nir_push_if(&b, nir_imm_true(&b));
+         nir_fabs(&b, y);
+         nir_pop_if(&b, inner);
+      } else {
+         /* Uses in both arms of a nested if inside outer->then. */
+         nir_if *inner = nir_push_if(&b, nir_imm_true(&b));
+         nir_fneg(&b, y);
+         nir_push_else(&b, inner);
+         nir_fabs(&b, y);
+         nir_pop_if(&b, inner);
+      }
+      nir_pop_if(&b, outer);
+
+      run(&b, true);
+      CHECK(nir_def_block(y) == nir_if_first_then_block(outer));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Multi-block uses across two mutually exclusive arms split into each arm's
+ * dominator LCA cleanly. */
+static void
+two_arm_nested_uses(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "two_arm_lca");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *c1 = nir_load_front_face(&b, 1);
+   nir_def *root = chain(&b, x, 10);
+
+   nir_if *outer = nir_push_if(&b, c1);
+   nir_def *l1 = nir_fneg(&b, root);
+   nir_if *in_l = nir_push_if(&b, nir_imm_true(&b));
+   nir_def *l2 = nir_fabs(&b, root);
+   nir_pop_if(&b, in_l);
+
+   nir_push_else(&b, outer);
+   nir_def *r1 = nir_fneg(&b, root);
+   nir_if *in_r = nir_push_if(&b, nir_imm_true(&b));
+   nir_def *r2 = nir_fabs(&b, root);
+   nir_pop_if(&b, in_r);
+   nir_pop_if(&b, outer);
+
+   run(&b, true);
+   nir_def *la = nir_def_as_alu(l1)->src[0].src.ssa;
+   nir_def *lb = nir_def_as_alu(l2)->src[0].src.ssa;
+   nir_def *ra = nir_def_as_alu(r1)->src[0].src.ssa;
+   nir_def *rb = nir_def_as_alu(r2)->src[0].src.ssa;
+   CHECK(la == lb && ra == rb && la != ra);
+   CHECK(nir_def_block(la) == nir_if_first_then_block(outer));
+   CHECK(nir_def_block(ra) == nir_if_first_else_block(outer));
+   ralloc_free(b.shader);
+}
+
+/* A dominating non-ALU load (e.g. load_global) stays in place as an extra input
+ * when its width does not exceed the sunk root, while a wider vec4 load is
+ * rejected to avoid increasing live register pressure across the branch. */
+static void
+dominating_load_extra_input(void)
+{
+   for (unsigned wide = 0; wide < 2; wide++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "load_extra");
+      nir_def *addr = nir_imm_int64(&b, 0x1000);
+      nir_def *loaded = nir_load_global(&b, wide ? 4 : 1, 32, addr);
+      nir_def *cond_val = wide ? nir_channel(&b, loaded, 3) : loaded;
+      nir_def *chain_in = wide ? nir_channel(&b, loaded, 0) : loaded;
+      nir_def *cond = nir_fgt_imm(&b, cond_val, 0.0f);
+      nir_def *y = chain(&b, chain_in, 6);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_store_global(&b, y, nir_imm_int64(&b, 0x2000));
+      nir_pop_if(&b, nif);
+
+      run(&b, !wide);
+      CHECK(nir_def_block(loaded) == nir_start_block(b.impl));
+      if (!wide)
+         CHECK(nir_def_block(y) == nir_if_first_then_block(nif));
+      else
+         CHECK(nir_def_block(y) == nir_start_block(b.impl));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Uses spanning both arms AND the post-if merge block are not mutually
+ * exclusive and must be rejected. */
+static void
+reject_non_exclusive_multi_use(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "reject_3way");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *y = chain(&b, x, 10);
+
+   nir_if *outer = nir_push_if(&b, nir_load_front_face(&b, 1));
+   nir_fneg(&b, y);
+   nir_push_else(&b, outer);
+   nir_fabs(&b, y);
+   nir_pop_if(&b, outer);
+   nir_fadd_imm(&b, y, 1.0f);
+
+   run(&b, false);
+   CHECK(nir_def_block(y) == nir_start_block(b.impl));
+   ralloc_free(b.shader);
+}
+
+/* The unprofiled pass can trade a phi for the equally wide tree root.
+ * Keep only the short lighting trees before the conditional.
+ */
+static void
+light_phi(bool protect, bool multiply, unsigned length)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "light phi");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_if *select = nir_push_if(&b, nir_fgt_imm(&b, x, 0.0f));
+   nir_def *left = nir_fneg(&b, x);
+   nir_push_else(&b, select);
+   nir_def *right = nir_fabs(&b, x);
+   nir_pop_if(&b, select);
+
+   nir_def *phi = nir_if_phi(&b, left, right);
+   nir_def *v = chain(&b, phi, length - 1);
+   v = multiply ? nir_fmul_imm(&b, v, 2.0) : nir_fadd_imm(&b, v, 2.0);
+   nir_if *use = nir_push_if(&b, nir_flt_imm(&b, x, 1.0f));
+   nir_store_global(&b, v, nir_imm_int64(&b, 0x2000));
+   nir_pop_if(&b, use);
+
+   bool keep = protect && length == (multiply ? 2 : 3);
+   nir_validate_shader(b.shader, "before light phi");
+   CHECK(agx_nir_opt_sink_branch_alu(b.shader, protect) == !keep);
+   CHECK(nir_def_block(v) ==
+         (keep ? nir_def_block(phi) : nir_if_first_then_block(use)));
+   nir_validate_shader(b.shader, "after light phi");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -395,6 +548,16 @@ main(void)
    branches(128, 3, 2);
    shared_outputs();
    phi_edge();
+   single_arm_nested_uses();
+   two_arm_nested_uses();
+   dominating_load_extra_input();
+   for (unsigned i = 2; i <= 4; i++) {
+      light_phi(false, false, i);
+      light_phi(true, false, i);
+      light_phi(false, true, i);
+      light_phi(true, true, i);
+   }
+   reject_non_exclusive_multi_use();
    reject_empty_else_arm(false);
    reject_empty_else_arm(true);
    shared_leaf();

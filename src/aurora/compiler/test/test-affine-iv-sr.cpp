@@ -1310,3 +1310,214 @@ TEST(AffineIvSr, PrunesDeadOnMissHeaderIvExit)
       ralloc_free(b.shader);
    }
 }
+
+/* Non-candidate loops (phi-less, vector-only phi, or no back-edge) must skip
+ * metadata computation (block_index, dominance, divergence) completely. */
+TEST(AffineIvSr, NonCandidateLoopsSkipMetadataAndDivergence)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(testing::Message() << "mode=" << mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "non_cand_loop");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *v0 = nir_vec2(&b, nir_u2f32(&b, nir_channel(&b, lid, 0)),
+                             nir_u2f32(&b, nir_channel(&b, lid, 1)));
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      if (mode == 0) {
+         /* Phi-less loop with back-edge. */
+         nir_def *val = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+         nir_push_if(&b, nir_ieq_imm(&b, val, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_global(&b, val, ptr, .align_mul = 4);
+      } else if (mode == 1) {
+         /* Vector-only header phi with back-edge. */
+         nir_phi_instr *vphi = nir_phi_instr_create(b.shader);
+         nir_def_init(&vphi->instr, &vphi->def, 2, 32);
+         nir_phi_instr_add_src(vphi, pre, v0);
+         nir_def *vnext = nir_fadd(&b, &vphi->def, v0);
+         nir_store_global(&b, vnext, ptr, .align_mul = 8);
+         nir_push_if(&b, nir_flt(&b, nir_channel(&b, vnext, 0),
+                                 nir_imm_float(&b, 10.0f)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_phi_instr_add_src(vphi, nir_cursor_current_block(b.cursor), vnext);
+         nir_instr_insert(nir_before_block(header), &vphi->instr);
+      } else {
+         /* Loop with scalar 32-bit value but no back-edge (unconditional break). */
+         nir_def *val = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+         nir_store_global(&b, val, ptr, .align_mul = 4);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_loop(&b, loop);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_affine_iv_sr(b.shader));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_block_index | nir_metadata_dominance |
+                            nir_metadata_divergence)),
+                0u);
+      nir_validate_shader(b.shader, "non-candidate loop");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Multi-exit loop whose only scalar header phi is 64-bit (non-32-bit) must
+ * still be pruned by prune_dead_on_exit_header_ivs_loop() without triggering
+ * divergence analysis. */
+TEST(AffineIvSr, PrunesNon32BitScalarHeaderPhiWithoutDivergence)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "dead-on-miss-i64");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *p0 = nir_load_preamble(&b, 1, 64, .base = 2);
+   nir_def *c_false = nir_imm_false(&b);
+   nir_def *c_true = nir_imm_true(&b);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *p_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&p_phi->instr, &p_phi->def, 1, 64);
+   nir_phi_instr_add_src(p_phi, pre, p0);
+   nir_def *p = &p_phi->def;
+
+   nir_def *val = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+   nir_if *hit_if = nir_push_if(&b, nir_ieq_imm(&b, val, 0));
+   nir_block *hit_brk = nir_cursor_current_block(b.cursor);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, hit_if);
+
+   nir_def *p_next = nir_iadd_imm(&b, p, 4);
+   nir_if *miss_if = nir_push_if(&b, nir_uge(&b, p_next, ptr));
+   nir_block *miss_brk = nir_cursor_current_block(b.cursor);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, miss_if);
+
+   nir_phi_instr_add_src(p_phi, nir_cursor_current_block(b.cursor), p_next);
+   nir_instr_insert(nir_before_block(header), &p_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *miss_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&miss_phi->instr, &miss_phi->def, 1, 1);
+   nir_phi_instr_add_src(miss_phi, hit_brk, c_false);
+   nir_phi_instr_add_src(miss_phi, miss_brk, c_true);
+   nir_instr_insert(nir_before_block(after), &miss_phi->instr);
+   b.cursor = nir_after_phis(after);
+
+   nir_def *out = nir_bcsel(&b, &miss_phi->def, p0, nir_iadd_imm(&b, p, 8));
+   nir_store_global(&b, out, ptr, .align_mul = 8);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+   nir_validate_shader(b.shader, "non-32-bit dead-on-miss prune");
+   ralloc_free(b.shader);
+}
+
+/* Many sequential loops exercising generation-stamped inv_gen cache reuse,
+ * epoch isolation across loops, and heap fallback + growth past 2048 SSA defs. */
+TEST(AffineIvSr, MultiLoopGenCacheReuseAndHeapGrowth)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "multi_loop_gen_cache");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *init = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *dx = nir_u2f32(&b, nir_channel(&b, lid, 1));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *u_max = nir_iand_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0xffff);
+   nir_def *bias = nir_load_preamble(&b, 1, 32, .base = 4);
+
+   /* Push ssa_alloc well past INV_GEN_STACK_SSA (2048) before loops so the
+    * generation cache exercises heap allocation + dynamic growth on rewrites. */
+   nir_def *pad = init;
+   for (unsigned k = 0; k < 2100; ++k)
+      pad = nir_fadd_imm(&b, pad, 0.25f);
+
+   nir_def *acc = pad;
+   constexpr unsigned nr_loops = 48;
+   for (unsigned l = 0; l < nr_loops; ++l) {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *header = nir_loop_first_block(loop);
+
+      if ((l % 3) == 0) {
+         /* Positive constant-scale affine IV loop. */
+         nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+         nir_phi_instr_add_src(iv_phi, pre, acc);
+         nir_def *iv = &iv_phi->def;
+
+         nir_def *u0 = nir_ffma(&b, iv, nir_imm_float(&b, 2.0f), bias);
+         nir_def *u1 = nir_ffma(&b, nir_fadd(&b, iv, dx), nir_imm_float(&b, 2.0f), bias);
+         nir_store_global(&b, nir_vec2(&b, u0, u1), ptr, .align_mul = 8);
+
+         nir_def *iv_next = nir_fadd(&b, iv, dx);
+         nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 100.0f), u1));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
+         nir_instr_insert(nir_before_block(header), &iv_phi->instr);
+         nir_pop_loop(&b, loop);
+         acc = u0;
+      } else if ((l % 3) == 1) {
+         /* Countdown integer counter loop. */
+         nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+         nir_phi_instr_add_src(i_phi, pre, nir_imm_int(&b, 0));
+         nir_store_global(&b, acc, ptr, .align_mul = 4);
+         nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 4);
+         nir_push_if(&b, nir_inot(&b, nir_ult(&b, i_next, u_max)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_phi_instr_add_src(i_phi, nir_cursor_current_block(b.cursor), i_next);
+         nir_instr_insert(nir_before_block(header), &i_phi->instr);
+         nir_pop_loop(&b, loop);
+      } else {
+         /* Non-transformable scalar loop (loop-varying scale) verifying stale
+          * hoistability results from earlier loops never leak across epochs. */
+         nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+         nir_phi_instr_add_src(iv_phi, pre, acc);
+         nir_def *iv = &iv_phi->def;
+         nir_def *lv = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+         nir_def *u0 = nir_fmul(&b, iv, lv);
+         nir_def *u1 = nir_fmul(&b, nir_fadd(&b, iv, dx), lv);
+         nir_store_global(&b, nir_vec2(&b, u0, u1), ptr, .align_mul = 8);
+         nir_def *iv_next = nir_fadd(&b, iv, dx);
+         nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 100.0f), u1));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
+         nir_instr_insert(nir_before_block(header), &iv_phi->instr);
+         nir_pop_loop(&b, loop);
+      }
+   }
+   nir_store_global(&b, acc, ptr, .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   clean_nir(b.shader);
+
+   /* Verify every countdown loop got rewritten (16 isub ops across the 16
+    * countdown loops) and every affine loop dropped its in-loop ffma taps. */
+   unsigned total_isub = 0;
+   unsigned total_ffma = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type != nir_cf_node_loop)
+         continue;
+      nir_loop *lp = nir_cf_node_as_loop(node);
+      total_isub += count_loop_alu(lp, nir_op_isub);
+      total_ffma += count_loop_alu(lp, nir_op_ffma);
+   }
+   EXPECT_EQ(total_isub, nr_loops / 3u);
+   EXPECT_EQ(total_ffma, 0u);
+   ralloc_free(b.shader);
+}

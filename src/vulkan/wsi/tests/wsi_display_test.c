@@ -9,6 +9,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "drm-uapi/drm_fourcc.h"
 #include "vk_alloc.h"
 #include "vk_physical_device.h"
 #include "wsi_common.h"
@@ -552,9 +553,68 @@ test_property_lookup_enomem_propagates_oom(void)
    test_pdev_finish(&tp);
 }
 
+static void
+test_opaque_blend_modes(void)
+{
+   struct drm_mode_property_enum modes[] = {
+      { .value = 7, .name = "Coverage" },
+      { .value = 4, .name = "Pre-multiplied" },
+      { .value = 0, .name = "None" },
+   };
+   drmModePropertyRes prop = { .enums = modes, .count_enums = 1 };
+   uint64_t value = UINT64_MAX;
+   require(!wsi_display_select_opaque_blend(&prop, true, &value),
+           "coverage-only planes cannot ignore pixel alpha");
+   prop.count_enums++;
+   require(!wsi_display_select_opaque_blend(&prop, false, &value),
+           "pre-multiplied blending needs a black background");
+   require(wsi_display_select_opaque_blend(&prop, true, &value) && value == 4,
+           "pre-multiplied primary over black preserves opaque RGB");
+   prop.count_enums++;
+   require(wsi_display_select_opaque_blend(&prop, true, &value) && value == 0,
+           "prefer ignoring pixel alpha, even when the enum value is zero");
+   require(wsi_display_select_opaque_blend(&prop, false, &value) && value == 0,
+           "None works independently of the background");
+}
+
+static void
+test_hdr_plane_formats(void)
+{
+   const struct {
+      VkFormat format;
+      uint32_t opaque, alpha;
+   } cases[] = {
+      { VK_FORMAT_A2R10G10B10_UNORM_PACK32, DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010 },
+      { VK_FORMAT_A2B10G10R10_UNORM_PACK32, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010 },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_ABGR16161616F },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const uint32_t formats[] = { cases[i].alpha, cases[i].opaque };
+      VkSurfaceFormatKHR format = { cases[i].format, VK_COLOR_SPACE_HDR10_ST2084_EXT };
+      bool alpha;
+      require(wsi_display_select_drm_format(format, formats, 1, true, &alpha) ==
+              cases[i].alpha && alpha, "use matching alpha-only plane format");
+      require(wsi_display_select_drm_format(format, formats, 1, false, &alpha) ==
+              DRM_FORMAT_INVALID, "reject unsafe alpha-only plane");
+      require(wsi_display_select_drm_format(format, formats, 2, true, &alpha) ==
+              cases[i].opaque && !alpha, "prefer X even when A comes first");
+      require(wsi_display_select_drm_format(format, formats + 1, 1, false, &alpha) ==
+              cases[i].opaque && !alpha, "X needs no blend property");
+      format.format = cases[(i + 1) % ARRAY_SIZE(cases)].format;
+      require(wsi_display_select_drm_format(format, formats, 2, true, &alpha) ==
+              DRM_FORMAT_INVALID, "never substitute a different component layout");
+      format = (VkSurfaceFormatKHR) { cases[i].format, VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT };
+      require(wsi_display_select_drm_format(format, formats, 2, true, &alpha) ==
+              DRM_FORMAT_INVALID, "do not add unsupported color spaces");
+   }
+}
+
 int
 main(void)
 {
+   test_opaque_blend_modes();
+   test_hdr_plane_formats();
    test_non_atomic_master_fd_returns_empty_planes();
    test_atomic_master_fd_enumerates_connectors();
    test_get_resources_error_mapping();

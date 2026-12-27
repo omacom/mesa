@@ -878,10 +878,30 @@ opt_ballot_bit_walk_cf_list(struct exec_list *cf_list)
 }
 
 static bool
+ballot_cf_list_has_loop(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (ballot_cf_list_has_loop(&nif->then_list) ||
+             ballot_cf_list_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 opt_compute_ballot_bit_walk_election(nir_shader *s)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, s) {
+      if (!ballot_cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_metadata_require(impl, nir_metadata_dominance);
       bool impl_progress = opt_ballot_bit_walk_cf_list(&impl->body);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
@@ -985,6 +1005,53 @@ lower_agx3b_first_active_lane(nir_builder *b)
    nir_def *trailing =
       nir_iand(b, nir_inot(b, active_mask), nir_iadd_imm(b, active_mask, -1));
    return nir_bit_count(b, trailing);
+}
+
+/* A shuffle that one subgroup operation implements: a native XOR shuffle, a
+ * quad operation for an index that is a fixed function of the lane, or one
+ * read_invocation for a subgroup-uniform index. NULL otherwise; nothing is
+ * emitted then.
+ */
+static nir_def *
+lower_shuffle_one_op(nir_builder *b, nir_def *val, nir_def *target,
+                     nir_block *use,
+                     const struct agx_subgroup_lower_options *agx_options)
+{
+   if (agx_options->native_shuffle_xor && val->num_components == 1 &&
+       (val->bit_size == 32 || val->bit_size == 16)) {
+      nir_scalar s = nir_scalar_resolved(target, 0);
+      if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ixor) {
+         for (unsigned c = 0; c < 2; ++c) {
+            nir_scalar k = nir_scalar_chase_alu_src(s, c);
+            nir_scalar lane = nir_scalar_chase_alu_src(s, 1 - c);
+            if (nir_scalar_is_const(k)) {
+               const uint64_t mask = nir_scalar_as_uint(k);
+               if (mask >= 1 && mask <= 31 &&
+                   nir_def_instr(lane.def)->type ==
+                      nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(nir_def_instr(lane.def))
+                         ->intrinsic ==
+                      nir_intrinsic_load_subgroup_invocation) {
+                  return nir_shuffle_xor(b, val,
+                                         nir_imm_int(b, (uint32_t)mask));
+               }
+            }
+         }
+      }
+   }
+
+   nir_def *quad = agx_options->native_quad
+                      ? lower_lane_function_shuffle(b, val, target)
+                      : NULL;
+   if (quad)
+      return quad;
+
+   /* A subgroup-uniform index reads one invocation for every lane. */
+   unsigned budget = 64;
+   if (is_subgroup_uniform(nir_get_scalar(target, 0), use, &budget))
+      return nir_read_invocation(b, val, target);
+
+   return NULL;
 }
 
 /* Single-source dispatch for AGX's custom subgroup lowerings.
@@ -1109,45 +1176,37 @@ lower_custom_subgroup_intrinsic(
       nir_def *val = intr->src[0].ssa;
       nir_def *target = intr->src[1].ssa;
 
-      if (agx_options->native_shuffle_xor && val->num_components == 1 &&
-          (val->bit_size == 32 || val->bit_size == 16)) {
-         nir_scalar s = nir_scalar_resolved(target, 0);
-         if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ixor) {
-            for (unsigned c = 0; c < 2; ++c) {
-               nir_scalar k = nir_scalar_chase_alu_src(s, c);
-               nir_scalar lane = nir_scalar_chase_alu_src(s, 1 - c);
-               if (nir_scalar_is_const(k)) {
-                  const uint64_t mask = nir_scalar_as_uint(k);
-                  if (mask >= 1 && mask <= 31 &&
-                      nir_def_instr(lane.def)->type ==
-                         nir_instr_type_intrinsic &&
-                      nir_instr_as_intrinsic(nir_def_instr(lane.def))
-                            ->intrinsic ==
-                         nir_intrinsic_load_subgroup_invocation) {
-                     nir_def_rewrite_uses(
-                        &intr->def,
-                        nir_shuffle_xor(b, val, nir_imm_int(b, (uint32_t)mask)));
-                     return true;
-                  }
-               }
-            }
+      nir_def *one = lower_shuffle_one_op(b, val, target, intr->instr.block,
+                                          agx_options);
+      if (one) {
+         nir_def_replace(&intr->def, one);
+         return true;
+      }
+
+      /* shuffle(v, c ? x : y) == c ? shuffle(v, x) : shuffle(v, y) in every
+       * lane, as each lane's result depends only on its own index. A
+       * waterfall read of the first active lane, falling back to the own
+       * lane (c ? find_lsb(ballot) : lane), is one read_invocation and a
+       * select this way instead of four reads and three selects.
+       */
+      nir_scalar t = nir_scalar_chase_movs(nir_get_scalar(target, 0));
+      if (target->num_components == 1 && nir_scalar_is_alu(t) &&
+          nir_scalar_alu_op(t) == nir_op_bcsel &&
+          nir_scalar_chase_alu_src(t, 1).def->num_components == 1 &&
+          nir_scalar_chase_alu_src(t, 2).def->num_components == 1) {
+         nir_def *x = nir_scalar_chase_alu_src(t, 1).def;
+         nir_def *y = nir_scalar_chase_alu_src(t, 2).def;
+         /* A failed arm leaves the other one dead for DCE. */
+         nir_def *sx = lower_shuffle_one_op(b, val, x, intr->instr.block,
+                                            agx_options);
+         nir_def *sy = sx ? lower_shuffle_one_op(b, val, y, intr->instr.block,
+                                                 agx_options)
+                          : NULL;
+         if (sx && sy) {
+            nir_def *c = nir_mov_scalar(b, nir_scalar_chase_alu_src(t, 0));
+            nir_def_replace(&intr->def, nir_bcsel(b, c, sx, sy));
+            return true;
          }
-      }
-
-      nir_def *quad = agx_options->native_quad
-                         ? lower_lane_function_shuffle(b, val, target)
-                         : NULL;
-      if (quad) {
-         nir_def_replace(&intr->def, quad);
-         return true;
-      }
-
-      /* A subgroup-uniform index reads one invocation for every lane. */
-      unsigned budget = 64;
-      if (is_subgroup_uniform(nir_get_scalar(target, 0), intr->instr.block,
-                              &budget)) {
-         nir_def_replace(&intr->def, nir_read_invocation(b, val, target));
-         return true;
       }
 
       /* The hardware shuffle instruction chooses a single index within the
@@ -1468,11 +1527,252 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
    return progress;
 }
 
+/* A value computed before the loop can still vary between lanes. The
+ * election may be the only thing making the descriptor uniform at use.
+ * Follow the resource from its consumer, even across the loop boundary.
+ * Array indexing within an already selected buffer is lane-local.
+ */
+static bool
+walk_uniform_resource(nir_deref_instr *d, nir_block *use)
+{
+   unsigned budget = 64;
+   for (; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_var)
+         return true;
+
+      if (d->deref_type == nir_deref_type_array &&
+          (d->modes == nir_var_uniform ||
+           glsl_type_is_interface(glsl_without_array(d->type))) &&
+          !is_subgroup_uniform(nir_get_scalar(d->arr.index.ssa, 0), use, &budget))
+         return false;
+
+      if (d->deref_type != nir_deref_type_cast || nir_deref_instr_parent(d))
+         continue;
+
+      nir_intrinsic_instr *desc = nir_src_as_intrinsic(d->parent);
+      if (!desc || desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+         return nir_src_is_const(d->parent);
+
+      nir_intrinsic_instr *res = nir_src_as_intrinsic(desc->src[0]);
+      while (res && res->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+         if (!is_subgroup_uniform(nir_get_scalar(res->src[1].ssa, 0), use, &budget))
+            return false;
+         res = nir_src_as_intrinsic(res->src[0]);
+      }
+
+      return res && res->intrinsic == nir_intrinsic_vulkan_resource_index &&
+             is_subgroup_uniform(nir_get_scalar(res->src[0].ssa, 0), use, &budget);
+   }
+   return false;
+}
+
+/* Read-only linked list walk. Only the key-equal lanes update their state.
+ * The other lanes retry the same node. If each iteration is lane-local,
+ * all lanes can consume their own current node instead of serializing by key.
+ */
+static bool
+independent_walk_body(nir_loop *loop, nir_intrinsic_instr *read)
+{
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(i, block) {
+         switch (i->type) {
+         case nir_instr_type_phi:
+         case nir_instr_type_alu:
+         case nir_instr_type_load_const:
+            break;
+         case nir_instr_type_jump:
+            if (nir_instr_as_jump(i)->type != nir_jump_break)
+               return false;
+            break;
+         case nir_instr_type_tex: {
+            nir_tex_instr *t = nir_instr_as_tex(i);
+            if (t->op != nir_texop_txl || t->is_sparse)
+               return false;
+            for (unsigned j = 0; j < t->num_srcs; j++) {
+               switch (t->src[j].src_type) {
+               case nir_tex_src_texture_deref:
+               case nir_tex_src_sampler_deref: {
+                  bool non_uniform = t->src[j].src_type == nir_tex_src_texture_deref
+                                        ? t->texture_non_uniform
+                                        : t->sampler_non_uniform;
+                  if (!non_uniform &&
+                      !walk_uniform_resource(nir_src_as_deref(t->src[j].src), i->block))
+                     return false;
+                  break;
+               }
+               case nir_tex_src_coord:
+               case nir_tex_src_lod:
+                  break;
+               default:
+                  return false;
+               }
+            }
+            break;
+         }
+         case nir_instr_type_deref: {
+            nir_deref_instr *d = nir_instr_as_deref(i);
+            if (d->modes != nir_var_mem_ssbo && d->modes != nir_var_mem_ubo &&
+                d->modes != nir_var_uniform)
+               return false;
+            if (d->deref_type == nir_deref_type_cast &&
+                block_is_inside_loop(nir_def_instr(d->parent.ssa)->block, loop) &&
+                nir_def_instr(d->parent.ssa)->type != nir_instr_type_deref &&
+                !(nir_src_as_intrinsic(d->parent) &&
+                  nir_src_as_intrinsic(d->parent)->intrinsic == nir_intrinsic_load_vulkan_descriptor))
+               return false;
+            if (d->modes == nir_var_uniform &&
+                d->deref_type != nir_deref_type_var &&
+                (d->deref_type != nir_deref_type_array ||
+                 block_is_inside_loop(nir_def_instr(d->arr.index.ssa)->block, loop)))
+               return false;
+            break;
+         }
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
+            if (in == read)
+               break;
+            if (in->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                nir_src_is_const(in->src[0]))
+               break;
+            if (in->intrinsic == nir_intrinsic_load_vulkan_descriptor &&
+                nir_src_as_intrinsic(in->src[0]) &&
+                nir_src_as_intrinsic(in->src[0])->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                nir_src_is_const(nir_src_as_intrinsic(in->src[0])->src[0]))
+               break;
+            if (in->intrinsic != nir_intrinsic_load_deref)
+               return false;
+            nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+            unsigned access = nir_intrinsic_access(in);
+            if (access & (ACCESS_VOLATILE | ACCESS_COHERENT))
+               return false;
+            if (!(access & ACCESS_NON_UNIFORM) && !walk_uniform_resource(d, i->block))
+               return false;
+            if (d->modes != nir_var_mem_ubo &&
+                !(d->modes == nir_var_mem_ssbo && (access & ACCESS_NON_WRITEABLE)))
+               return false;
+            break;
+         }
+         default:
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+independent_walk(nir_loop *loop)
+{
+   nir_block *pre, *latch;
+   nir_scalar exit;
+   if (!match_loop_single_zero_exit(loop, &pre, &latch, &exit))
+      return false;
+   nir_block *header = nir_loop_first_block(loop);
+   nir_if *guard = nir_block_get_following_if(header);
+   if (!guard || !cf_list_is_single_empty_block(&guard->else_list))
+      return false;
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&guard->cf_node));
+   nir_if *done = nir_block_get_following_if(merge);
+   if (!done || nir_cf_node_next(&done->cf_node) != &latch->cf_node ||
+       nir_def_instr(exit.def)->block != merge ||
+       nir_def_instr(exit.def)->type != nir_instr_type_phi)
+      return false;
+   nir_scalar eq = nir_get_scalar(guard->condition.ssa, 0);
+   if (!nir_scalar_is_alu(eq) || nir_scalar_alu_op(eq) != nir_op_ieq)
+      return false;
+   nir_foreach_use_including_if(use, eq.def) {
+      if (use != &guard->condition)
+         return false;
+   }
+   nir_scalar key = nir_scalar_chase_alu_src(eq, 0);
+   nir_scalar pick = nir_scalar_chase_alu_src(eq, 1);
+   if (key.def->bit_size != 32 || key.def->num_components != 1 ||
+       !nir_scalar_is_intrinsic(pick) ||
+       nir_scalar_intrinsic_op(pick) != nir_intrinsic_read_first_invocation)
+      return false;
+   nir_intrinsic_instr *read = nir_def_as_intrinsic(pick.def);
+   if (read->instr.block != header || read->def.num_components != 1 ||
+       read->src[0].ssa != key.def)
+      return false;
+   bool record = false;
+   nir_foreach_use_including_if(use, &read->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *i = nir_src_use_instr(use);
+      if (i == nir_def_instr(eq.def))
+         continue;
+      if (i->type != nir_instr_type_deref ||
+          !cf_node_in_list(&i->block->cf_node, &guard->then_list))
+         return false;
+
+      /* Index records inside a buffer, never a descriptor array. */
+      nir_deref_instr *d = nir_instr_as_deref(i);
+      if (d->modes != nir_var_mem_ssbo ||
+          (d->deref_type != nir_deref_type_ptr_as_array &&
+           d->deref_type != nir_deref_type_array) ||
+          use != &d->arr.index)
+         return false;
+      nir_deref_instr *parent = nir_deref_instr_parent(d);
+      if (!parent)
+         return false;
+      if (d->deref_type == nir_deref_type_ptr_as_array) {
+         if (parent->deref_type != nir_deref_type_cast ||
+             block_is_inside_loop(nir_def_instr(parent->parent.ssa)->block, loop))
+            return false;
+      } else if (parent->deref_type != nir_deref_type_struct) {
+         return false;
+      }
+      record = true;
+   }
+   /* Every unmatched backedge must be a complete stutter. The exit
+    * tests a value initially nonzero and known nonzero on the backedge. */
+   bool cursor = false;
+   nir_foreach_phi(phi, header) {
+      nir_def *back = nir_phi_get_src_from_block(phi, latch)->src.ssa;
+      if (nir_def_instr(back)->type != nir_instr_type_phi ||
+          nir_def_instr(back)->block != merge)
+         return false;
+      nir_block *skip = nir_if_last_else_block(guard);
+      if (nir_phi_get_src_from_block(nir_def_as_phi(back), skip)->src.ssa != &phi->def)
+         return false;
+      if (back == exit.def) {
+         nir_def *init = nir_phi_get_src_from_block(phi, pre)->src.ssa;
+         if (init->num_components != 1 ||
+             !scalar_proven_nonzero_at_block(nir_get_scalar(init, 0), pre))
+            return false;
+         cursor = true;
+      }
+   }
+   if (!record || !cursor || !independent_walk_body(loop, read))
+      return false;
+   nir_def_rewrite_uses(&read->def, key.def);
+   nir_instr_remove(&read->instr);
+   return true;
+}
+
 bool
 agx_nir_lower_subgroups_for_target(nir_shader *s, bool g17p, bool m5, bool g18g)
 {
+   bool changed = false;
+   if (m5 && !g18g && s->info.stage == MESA_SHADER_COMPUTE && !s->info.internal) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_loop *only = NULL;
+      nir_foreach_loop(loop, impl) {
+         if (only) {
+            only = NULL;
+            break;
+         }
+         only = loop;
+      }
+      if (only && independent_walk(only)) {
+         nir_foreach_function_impl(f, s) {
+            nir_progress(f == impl, f, nir_metadata_control_flow);
+         }
+         changed = true;
+      }
+   }
    return agx_nir_lower_subgroups_internal(
-      s, agx_subgroup_options_for_target(s, g17p, m5, g18g));
+      s, agx_subgroup_options_for_target(s, g17p, m5, g18g)) || changed;
 }
 
 bool

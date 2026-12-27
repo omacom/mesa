@@ -165,39 +165,6 @@ g17p_type0_tail_valid(const struct agx_ioto_state_tail_output *packed_tail)
    return offset == packed_tail->length;
 }
 
-static const uint8_t g17s_minimal_compute_resource_body[] = {
-   /* First-use gather base at half4/6, then two-dword gather load to half20. */
-   0x2c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-   0x3c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-   /* Runtime-patched buffer(1) pointer at half24/26. */
-   0xcc, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-   0xdc, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-   /* Constructor-owned absolute UniformData base at half28/30. */
-   0xec, 0xa0, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00,
-   0xfc, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-   /* gather(2), buffer(1) root uniform(1), absolute(3), base-sorted. */
-   0xaf, 0x04, 0x03, 0x00, 0xa8, 0x0c, 0x00, 0x40,
-   0xcf, 0x18, 0x03, 0x00, 0x88, 0x04, 0x00, 0xc0,
-   0x01, 0x00, 0x00, 0x00, 0x00, 0x80,
-   0xef, 0x1c, 0x03, 0x00, 0xc8, 0x0c, 0x00, 0x40,
-};
-
-static const uint8_t g17s_minimal_compute_copies[] = {
-   /* The pointer loaded by loadImmediateUserBuffer's kind-3 Register zero is
-    * copied into CProg dwords 2..3. */
-   0x2b, 0x00, 0x01, 0x04,
-   0x3b, 0x00, 0x01, 0x04,
-   /* Gather half20/22 -> CProg half0/2 (first COPY waits on slot 1). */
-   0x0b, 0x14, 0x09, 0x44,
-   0x1b, 0x16, 0x09, 0x04,
-   /* Root uniform half24 -> CProg half8. */
-   0x4b, 0x18, 0x09, 0x04,
-   /* Absolute result half28/30/32 -> CProg half10/12/14. */
-   0x5b, 0x1c, 0x09, 0x04,
-   0x6b, 0x1e, 0x09, 0x04,
-   0x7b, 0x20, 0x09, 0x04,
-};
-
 static bool
 agx_ioto_program_target_gpu0(enum agx_chip chip)
 {
@@ -789,141 +756,6 @@ agx_ioto_g17p_background_resource_program_compose_trusted(
       sizeof(g17p_background_pixrel), false, NULL);
 }
 
-static bool
-agx_ioto_g17s_ldimm_ep2_pack(uint16_t dest_half, uint32_t immediate,
-                            uint8_t output[8])
-{
-   if (!output || (dest_half & 1) != 0 || dest_half >= 256)
-      return false;
-
-   /* Exact HAL300 LDIMM ep2 equations.  This deliberately does not select
-    * the two-byte short form: emitUscStateLoad patches the pre-existing
-    * sixteen-byte address pair in place. */
-   const uint16_t w0 = UINT16_C(0x800c) |
-                       (uint16_t)(((dest_half >> 1) & 0xf) << 4) |
-                       (uint16_t)((immediate & 0x7f) << 8);
-   const uint16_t w1 = UINT16_C(0x0002) |
-                       (uint16_t)(((dest_half >> 5) & 3) << 6) |
-                       (uint16_t)(((dest_half >> 7) & 1) << 3) |
-                       (uint16_t)(((immediate >> 25) & 0x7f) << 9);
-   const uint16_t w2 = (uint16_t)(((immediate >> 7) & 0xf) << 1) |
-                       (uint16_t)(((immediate >> 11) & 3) << 10);
-   const uint16_t w3 = (uint16_t)((immediate >> 13) & 0xf) |
-                       (uint16_t)(((immediate >> 17) & 0xff) << 4);
-
-   output[0] = (uint8_t)w0;
-   output[1] = (uint8_t)(w0 >> 8);
-   output[2] = (uint8_t)w1;
-   output[3] = (uint8_t)(w1 >> 8);
-   output[4] = (uint8_t)w2;
-   output[5] = (uint8_t)(w2 >> 8);
-   output[6] = (uint8_t)w3;
-   output[7] = (uint8_t)(w3 >> 8);
-   return true;
-}
-
-static bool
-agx_ioto_g17s_minimal_compute_program_compose_internal(
-   uint64_t program_va, uint64_t shader_va,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   void *output, size_t capacity, size_t *written)
-{
-   if (!output || !written ||
-       program_va >
-          UINT64_C(0x1000000000000) - AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE ||
-       (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       capacity < AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE ||
-       (resources &&
-        (resources->gather_buffer_va == 0 ||
-         resources->user_compute_argument_gpu_va_1 == 0 ||
-         resources->user_compute_argument_gpu_va_1 >
-            UINT64_MAX -
-               AGX_IOTO_G17S_MINIMAL_COMPUTE_USER_BUFFER_ADDEND ||
-         resources->absolute_uniform_data_va == 0)))
-      return false;
-
-   struct agx_ioto_state_tail tail;
-   if (!agx_ioto_g17s_minimal_compute_tail_build(shader_va, &tail))
-      return false;
-
-   struct agx_ioto_state_tail_output packed_tail;
-   if (!agx_ioto_state_tail_pack(AGX_CHIP_G17S, &tail, &packed_tail) ||
-       packed_tail.length != AGX_IOTO_STATE_TAIL_TYPE0_SIZE)
-      return false;
-
-   uint8_t staged[AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE];
-   size_t offset = 0;
-   memcpy(staged + offset, g17s_minimal_compute_resource_body,
-          sizeof(g17s_minimal_compute_resource_body));
-   const uint64_t user_buffer_va =
-      resources ? resources->user_compute_argument_gpu_va_1 +
-                     AGX_IOTO_G17S_MINIMAL_COMPUTE_USER_BUFFER_ADDEND
-                : 0;
-   if (resources &&
-       (!agx_ioto_g17s_ldimm_ep2_pack(
-           4, (uint32_t)resources->gather_buffer_va, staged + offset) ||
-        !agx_ioto_g17s_ldimm_ep2_pack(
-           6, (uint32_t)(resources->gather_buffer_va >> 32),
-           staged + offset + 8) ||
-        !agx_ioto_g17s_ldimm_ep2_pack(
-           24, (uint32_t)user_buffer_va, staged + offset + 16) ||
-        !agx_ioto_g17s_ldimm_ep2_pack(
-           26, (uint32_t)(user_buffer_va >> 32),
-           staged + offset + 24) ||
-        !agx_ioto_g17s_ldimm_ep2_pack(
-           28, (uint32_t)resources->absolute_uniform_data_va,
-           staged + offset + 32) ||
-        !agx_ioto_g17s_ldimm_ep2_pack(
-           30, (uint32_t)(resources->absolute_uniform_data_va >> 32),
-           staged + offset + 40)))
-      return false;
-   offset += sizeof(g17s_minimal_compute_resource_body);
-   memcpy(staged + offset, packed_tail.bytes, packed_tail.length);
-   offset += packed_tail.length;
-   if (!agx_ioto_g17s_minimal_profile_loader_pack(
-          staged + offset, sizeof(staged) - offset))
-      return false;
-   offset += AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
-   memcpy(staged + offset, g17s_minimal_compute_copies,
-          sizeof(g17s_minimal_compute_copies));
-   offset += sizeof(g17s_minimal_compute_copies);
-   static const uint8_t terminal[AGX_IOTO_PROGRAM_TERMINATE_SIZE] = {
-      0x0e, 0x00, 0x00, 0x00,
-   };
-   memcpy(staged + offset, terminal, sizeof(terminal));
-   offset += sizeof(terminal);
-
-   if (offset != sizeof(staged))
-      return false;
-
-   memcpy(output, staged, sizeof(staged));
-   *written = sizeof(staged);
-   return true;
-}
-
-bool
-agx_ioto_g17s_minimal_compute_program_compose(
-   uint64_t program_va, uint64_t shader_va, void *output, size_t capacity,
-   size_t *written)
-{
-   return agx_ioto_g17s_minimal_compute_program_compose_internal(
-      program_va, shader_va, NULL, output, capacity, written);
-}
-
-bool
-agx_ioto_g17s_minimal_compute_program_compose_resources(
-   uint64_t program_va, uint64_t shader_va,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   void *output, size_t capacity, size_t *written)
-{
-   if (!resources)
-      return false;
-
-   return agx_ioto_g17s_minimal_compute_program_compose_internal(
-      program_va, shader_va, resources, output, capacity, written);
-}
-
-
 bool
 agx_ioto_program_copy_suffix_offset(enum agx_chip chip, const void *body,
                                       size_t body_size, size_t *offset)
@@ -1049,14 +881,15 @@ m5_no_resource_program_compose(
 }
 
 bool
-agx_ioto_m5_resource_program_compose_classes(
+agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
    enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
-   const void *body, size_t body_size,
+   const void *body, size_t body_size, size_t copy_offset,
    const struct agx_ioto_state_tail_output *packed_tail,
    enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
    void *output, size_t capacity, size_t *written)
 {
    if (!agx_chip_g17_m5(chip) || !output || !written ||
+       (body_size && !body) || copy_offset > body_size ||
        (colour_classes == 0 || (colour_classes & ~7u)) ||
        (stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
@@ -1066,11 +899,6 @@ agx_ioto_m5_resource_program_compose_classes(
         stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
         stage != AGX_IOTO_G17G_PROGRAM_MESH &&
         stage != AGX_IOTO_G17G_PROGRAM_OBJECT))
-      return false;
-
-   size_t copy_offset;
-   if (!agx_ioto_program_first_copy_offset(AGX_CHIP_G17G, body, body_size,
-                                            &copy_offset))
       return false;
 
    uint8_t base[AGX_IOTO_G17G_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE];
@@ -1122,9 +950,26 @@ agx_ioto_m5_resource_program_compose_classes(
        program_va > UINT64_C(0x1000000000000) - size)
       return false;
 
-   uint8_t *staged = malloc(size);
-   if (!staged)
-      return false;
+   /* Write directly into output when it does not overlap body (all validation
+    * is already complete), avoiding a per-draw heap allocation and extra copy. */
+   const uintptr_t out_lo = (uintptr_t)output;
+   const uintptr_t body_lo = (uintptr_t)body;
+   const bool overlaps =
+      body_size != 0 &&
+      out_lo < body_lo + body_size && body_lo < out_lo + size;
+   uint8_t stack_buf[2048];
+   uint8_t *heap_buf = NULL;
+   uint8_t *dst = output;
+   if (overlaps) {
+      if (size <= sizeof(stack_buf)) {
+         dst = stack_buf;
+      } else {
+         heap_buf = malloc(size);
+         if (!heap_buf)
+            return false;
+         dst = heap_buf;
+      }
+   }
    /* The compute profile helper must run after the uniform uploads. On M5,
     * calling it before COPY leaves the probe's uniforms zero, even when
     * those copies follow in the Ioto stream. Keep shader-state setup
@@ -1133,18 +978,39 @@ agx_ioto_m5_resource_program_compose_classes(
    const size_t before_copy = stage == AGX_IOTO_G17G_PROGRAM_COMPUTE
                                 ? AGX_IOTO_STATE_TAIL_TYPE0_SIZE : prefix_size;
    if (copy_offset)
-      memcpy(staged, body, copy_offset);
-   memcpy(staged + copy_offset, base, before_copy);
+      memcpy(dst, body, copy_offset);
+   memcpy(dst + copy_offset, base, before_copy);
    if (body_size != copy_offset)
-      memcpy(staged + copy_offset + before_copy,
+      memcpy(dst + copy_offset + before_copy,
              (const uint8_t *)body + copy_offset, body_size - copy_offset);
    if (before_copy != prefix_size)
-      memcpy(staged + body_size + before_copy, base + before_copy,
+      memcpy(dst + body_size + before_copy, base + before_copy,
              prefix_size - before_copy);
-   memcpy(staged + body_size + prefix_size,
+   memcpy(dst + body_size + prefix_size,
           base + base_size - suffix_size, suffix_size);
-   memcpy(output, staged, size);
-   free(staged);
+   if (overlaps) {
+      memcpy(output, dst, size);
+      free(heap_buf);
+   }
    *written = size;
    return true;
+}
+
+bool
+agx_ioto_m5_resource_program_compose_classes(
+   enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
+   const void *body, size_t body_size,
+   const struct agx_ioto_state_tail_output *packed_tail,
+   enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
+   void *output, size_t capacity, size_t *written)
+{
+   size_t copy_offset;
+   if (!agx_chip_g17_m5(chip) ||
+       !agx_ioto_program_first_copy_offset(AGX_CHIP_G17G, body, body_size,
+                                           &copy_offset))
+      return false;
+
+   return agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+      chip, usc_clusters, program_va, body, body_size, copy_offset, packed_tail,
+      stage, colour_classes, output, capacity, written);
 }

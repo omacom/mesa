@@ -10,6 +10,19 @@
 #include "agx_compiler.h"
 #include "agx_opcodes.h"
 
+static bool
+has_compactable_f32_imm(agx_context *ctx)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].size == AGX_SIZE_32) {
+         uint16_t compact = _mesa_float_to_half(uif(I->imm));
+         if (I->imm == fui(_mesa_half_to_float(compact)))
+            return true;
+      }
+   }
+   return false;
+}
+
 /*
  * AGX can convert 16-bit sources to 32-bit for free, so it's beneficial to
  * compact 32-bit constants down to 16-bit when doing so is lossless. This
@@ -19,11 +32,33 @@
 void
 agx_opt_compact_constants(agx_context *ctx)
 {
+   if (ctx->alloc == 0 || !has_compactable_f32_imm(ctx))
+      return;
+
    /* TODO: Handle ints too */
-   BITSET_WORD *src_float = calloc(ctx->alloc, sizeof(BITSET_WORD));
-   BITSET_WORD *src_other = calloc(ctx->alloc, sizeof(BITSET_WORD));
-   BITSET_WORD *src_wide = calloc(ctx->alloc, sizeof(BITSET_WORD));
-   BITSET_WORD *replaced = calloc(ctx->alloc, sizeof(BITSET_WORD));
+   enum { STACK_BITS = 4096 };
+   BITSET_DECLARE(stack_float, STACK_BITS);
+   BITSET_DECLARE(stack_other, STACK_BITS);
+   BITSET_DECLARE(stack_wide, STACK_BITS);
+   BITSET_DECLARE(stack_replaced, STACK_BITS);
+   const bool on_stack = ctx->alloc <= STACK_BITS;
+   BITSET_WORD *src_float, *src_other, *src_wide, *replaced;
+   if (on_stack) {
+      const size_t bytes = BITSET_BYTES(ctx->alloc);
+      memset(stack_float, 0, bytes);
+      memset(stack_other, 0, bytes);
+      memset(stack_wide, 0, bytes);
+      memset(stack_replaced, 0, bytes);
+      src_float = stack_float;
+      src_other = stack_other;
+      src_wide = stack_wide;
+      replaced = stack_replaced;
+   } else {
+      src_float = BITSET_CALLOC(ctx->alloc);
+      src_other = BITSET_CALLOC(ctx->alloc);
+      src_wide = BITSET_CALLOC(ctx->alloc);
+      replaced = BITSET_CALLOC(ctx->alloc);
+   }
 
    /* An AGX3 f32 add takes at most one half register, so a constant added to
     * a half in an f32 add must stay 32-bit. */
@@ -53,6 +88,7 @@ agx_opt_compact_constants(agx_context *ctx)
       }
    }
 
+   bool any_replaced = false;
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].size == AGX_SIZE_32) {
          unsigned v = I->dest[0].value;
@@ -66,19 +102,27 @@ agx_opt_compact_constants(agx_context *ctx)
                I->dest[0].size = AGX_SIZE_16;
                I->imm = compact;
                BITSET_SET(replaced, v);
-            }
-         }
-      } else {
-         agx_foreach_ssa_src(I, s) {
-            if (BITSET_TEST(replaced, I->src[s].value)) {
-               I->src[s].size = AGX_SIZE_16;
+               any_replaced = true;
             }
          }
       }
    }
 
-   free(replaced);
-   free(src_wide);
-   free(src_float);
-   free(src_other);
+   if (any_replaced) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM)
+            continue;
+         agx_foreach_ssa_src(I, s) {
+            if (BITSET_TEST(replaced, I->src[s].value))
+               I->src[s].size = AGX_SIZE_16;
+         }
+      }
+   }
+
+   if (!on_stack) {
+      free(replaced);
+      free(src_wide);
+      free(src_float);
+      free(src_other);
+   }
 }

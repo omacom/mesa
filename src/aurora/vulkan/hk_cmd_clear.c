@@ -124,6 +124,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
             format = PIPE_FORMAT_R16_UNORM;
          } else if (format == PIPE_FORMAT_Z32_FLOAT) {
             format = PIPE_FORMAT_R32_FLOAT;
+         } else if (format == PIPE_FORMAT_R64_UINT ||
+                    format == PIPE_FORMAT_R64_SINT) {
+            /* Vulkan packs a 64-bit integer clear value across uint32[0..1],
+             * whereas u_format treats R64_{UINT,SINT} as a single 32-bit
+             * channel and drops the upper 32 bits. Reinterpret as R32G32_UINT,
+             * which has the same 8-byte blocksize and solid tile mode. */
+            format = PIPE_FORMAT_R32G32_UINT;
          }
 
          const uint32_t *source = &clear_value[stencil ? 1 : 0];

@@ -347,7 +347,7 @@ agx_nir_opt_half_bitfield_extract(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_index_instrs(impl);
+      bool indexed = false;
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
@@ -363,6 +363,11 @@ agx_nir_opt_half_bitfield_extract(nir_shader *shader)
             nir_alu_instr *lo_alu = nir_instr_as_alu(instr);
             if (!all_uses_fold_u16_zext(&lo_alu->def))
                continue;
+
+            if (!indexed) {
+               nir_index_instrs(impl);
+               indexed = true;
+            }
 
             nir_instr *earliest = instr;
             bool found_hi = false;
@@ -940,10 +945,8 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_index_ssa_defs(impl);
-      const unsigned ssa_alloc = impl->ssa_alloc;
-      BITSET_WORD *narrowed =
-         rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(ssa_alloc));
+      unsigned ssa_alloc = 0;
+      BITSET_WORD *narrowed = NULL;
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
@@ -1038,8 +1041,16 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
             if (!rewrite_all && !rewrite_cross_only)
                continue;
 
-            if (rewrite_all && alu->def.index < ssa_alloc)
-               BITSET_SET(narrowed, alu->def.index);
+            if (rewrite_all) {
+               if (!narrowed) {
+                  nir_index_ssa_defs(impl);
+                  ssa_alloc = impl->ssa_alloc;
+                  narrowed =
+                     rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(ssa_alloc));
+               }
+               if (alu->def.index < ssa_alloc)
+                  BITSET_SET(narrowed, alu->def.index);
+            }
 
             b.cursor = nir_after_instr(instr);
             nir_def *half;

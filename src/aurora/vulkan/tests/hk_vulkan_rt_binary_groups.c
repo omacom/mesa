@@ -257,46 +257,16 @@ read32(const struct binary *b, size_t offset)
    return v;
 }
 
-/* The byte holding shader_info::stage (a bitfield) in the stage's
- * serialized NIR: after the groups, each stage is a u32 size and its NIR,
- * which nir_serialize() starts with an index-table size, flags, the strings
- * the flags name and then the raw shader_info. */
+/* The byte holding the stage enum in a v2 executable RT binary: after the
+ * groups, each stage is serialized as a little-endian uint32_t mesa_shader_stage. */
 static size_t
 nir_stage_byte(const struct binary *b, unsigned stage)
 {
-   struct shader_info probe;
-   memset(&probe, 0, sizeof(probe));
-   probe.stage = 0x5a;
-   size_t in_info = sizeof(probe);
-   for (size_t i = 0; i < sizeof(probe); ++i) {
-      if (((const uint8_t *)&probe)[i] == 0x5a) {
-         REQUIRE(in_info == sizeof(probe));
-         in_info = i;
-      }
-   }
-   REQUIRE(in_info < sizeof(probe));
-
    size_t offset = BIN_GROUPS_B + GROUP_COUNT * sizeof(struct hk_ray_tracing_group);
-   for (unsigned i = 0;; ++i) {
-      offset = (offset + 3) & ~(size_t)3;
-      const uint32_t size = read32(b, offset);
-      const size_t nir = offset + 4;
-      if (i == stage) {
-         const uint32_t flags = read32(b, nir + 4);
-         size_t at = nir + 8;
-         /* NIR_SERIALIZE_SHADER_NAME, _LABEL and _SPEC each add a string. */
-         for (unsigned bit = 0; bit < 4; ++bit) {
-            if (bit == 2 || !(flags & (1u << bit)))
-               continue;
-            while (at < b->size && b->data[at])
-               ++at;
-            ++at;
-         }
-         REQUIRE(at + in_info < nir + size);
-         return at + in_info;
-      }
-      offset = nir + size;
-   }
+   offset = (offset + 3) & ~(size_t)3;
+   offset += (size_t)stage * sizeof(uint32_t);
+   REQUIRE(offset + sizeof(uint32_t) <= b->size);
+   return offset;
 }
 
 int

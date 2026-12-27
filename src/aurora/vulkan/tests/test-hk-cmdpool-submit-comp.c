@@ -33,6 +33,30 @@ static unsigned fake_syncobj_destroys = 0;
 
 int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int __wrap_drmSyncobjDestroy(int fd, uint32_t handle);
+void __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+void __real_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+
+static bool wrap_fs2cs_flush_intercept;
+static unsigned wrap_fs2cs_flush_calls;
+static bool wrap_fs2cs_flush_saw_vs[4];
+static bool wrap_fs2cs_flush_saw_cond_active[4];
+
+void
+__wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   if (wrap_fs2cs_flush_intercept) {
+      assert(cmd->state.fs2cs.pending);
+      assert(wrap_fs2cs_flush_calls < ARRAY_SIZE(wrap_fs2cs_flush_saw_vs));
+      wrap_fs2cs_flush_saw_vs[wrap_fs2cs_flush_calls] =
+         cmd->state.gfx.shaders[MESA_SHADER_VERTEX] != NULL;
+      wrap_fs2cs_flush_saw_cond_active[wrap_fs2cs_flush_calls] =
+         cmd->state.conditional.active;
+      wrap_fs2cs_flush_calls++;
+      cmd->state.fs2cs.pending = false;
+      return;
+   }
+   __real_hk_fs2cs_flush_pending_slow(cmd);
+}
 
 int
 __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
@@ -246,6 +270,15 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
    assert(hk_cmd_pool_scaled_max(256, 1024) == 1);
    assert(hk_cmd_pool_scaled_max(256, 1025) == 0);
 
+   /* Sub-allocated span caches retain a small floor (>= 8) under high pool
+    * counts so active pools do not bounce spans through global slab locks. */
+   assert(hk_cmd_pool_scaled_span_max(256, 1) == 256);
+   assert(hk_cmd_pool_scaled_span_max(256, 8) == 128);
+   assert(hk_cmd_pool_scaled_span_max(256, 128) == 8);
+   assert(hk_cmd_pool_scaled_span_max(256, 1025) == 8);
+   assert(hk_cmd_pool_scaled_span_max(32, 129) == 8);
+   assert(hk_cmd_pool_scaled_span_max(4, 100) == 4);
+
    struct hk_instance inst;
    struct hk_physical_device pdev;
    struct hk_device dev;
@@ -390,6 +423,190 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) == 0);
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) == 0);
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) == 0);
+   hk_device_finish_cmd_bos(&dev);
+   finish_mock_device(&dev);
+
+   /* RAM-scaled caps on <= 8 GiB and <= 16 GiB native devices keep idle
+    * dev->cmd_bos and per-pool BO caches proportional to system memory. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.dev.total_ram_B = 8ull * 1024 * 1024 * 1024;
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX / 4u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX / 4u);
+   assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_ioto_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_vdm_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_reset_warm_bo_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_BO_MAX);
+   assert(hk_cmd_pool_reset_warm_small_span_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX);
+   assert(hk_cmd_pool_reset_warm_stream_span_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX);
+   dev.dev.total_ram_B = 16ull * 1024 * 1024 * 1024;
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX / 2u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX / 2u);
+   assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_ioto_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_vdm_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_reset_warm_bo_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_BO_MAX);
+   assert(hk_cmd_pool_reset_warm_small_span_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX);
+   assert(hk_cmd_pool_reset_warm_stream_span_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX);
+   dev.dev.total_ram_B = 32ull * 1024 * 1024 * 1024;
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX);
+   assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX);
+   assert(hk_cmd_pool_ioto_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX);
+   assert(hk_cmd_pool_vdm_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX);
+   assert(hk_cmd_pool_reset_warm_bo_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_BO_MAX_HIGH_RAM);
+   assert(hk_cmd_pool_reset_warm_small_span_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX_HIGH_RAM);
+   assert(hk_cmd_pool_reset_warm_stream_span_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX_HIGH_RAM);
+   finish_mock_device(&dev);
+
+   /* hk_ResetCommandPool(pool, 0) trims peak-frame local BO caches down to the
+    * RAM-scaled warm watermark, retaining the hottest LIFO-head BOs locally and
+    * returning trimmed excess whole BOs to dev->cmd_bos (destroying overflow
+    * past the RAM-scaled device cache limit). */
+   const uint64_t ram_tiers[2] = {
+      16ull * 1024 * 1024 * 1024,
+      36ull * 1024 * 1024 * 1024,
+   };
+   for (unsigned tier = 0; tier < 2; ++tier) {
+      init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+      dev.dev.total_ram_B = ram_tiers[tier];
+      hk_device_init_cmd_bos(&dev);
+      dev.num_cmd_pools = 1;
+      struct hk_cmd_pool warm_pool;
+      init_mock_pool(&warm_pool, &dev);
+      vk_object_base_init(&dev.vk, &warm_pool.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_POOL);
+      list_inithead(&warm_pool.vk.command_buffers);
+      list_inithead(&warm_pool.vk.free_command_buffers[0]);
+      list_inithead(&warm_pool.vk.free_command_buffers[1]);
+
+      const unsigned warm_max = hk_cmd_pool_reset_warm_bo_max(&dev.dev);
+      const unsigned excess = 8;
+      const unsigned spike = warm_max + excess;
+      struct agx_bo *spike_backings = calloc(spike, sizeof(*spike_backings));
+      assert(spike_backings);
+      list_inithead(&bos);
+      for (unsigned i = 0; i < spike; ++i) {
+         spike_backings[i].refcnt = 2;
+         struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+         assert(bo);
+         bo->bo = &spike_backings[i];
+         list_addtail(&bo->link, &bos);
+      }
+      hk_cmd_pool_free_bo_list(&warm_pool, HK_CMD_BO_MAIN, &bos);
+      assert(warm_pool.num_free_bos[HK_CMD_BO_MAIN] == spike);
+
+      assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                                 hk_cmd_pool_to_handle(&warm_pool), 0) ==
+             VK_SUCCESS);
+      assert(warm_pool.num_free_bos[HK_CMD_BO_MAIN] == warm_max);
+      /* Excess whole BOs were returned to dev->cmd_bos instead of destroyed. */
+      assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == excess);
+      for (unsigned i = 0; i < spike; ++i)
+         assert(spike_backings[i].refcnt == 2);
+
+      /* Re-allocating after reset hits the recycled dev->cmd_bos entries
+       * hottest-first once the local pool cache is drained. */
+      struct hk_cmd_bo *popped = NULL;
+      for (unsigned i = 0; i < warm_max; ++i) {
+         assert(hk_cmd_pool_alloc_bo(&warm_pool, HK_CMD_BO_MAIN, &popped) ==
+                VK_SUCCESS);
+         assert(popped->bo == &spike_backings[spike - 1 - i]);
+         list_addtail(&popped->link, &bos);
+      }
+      assert(hk_cmd_pool_alloc_bo(&warm_pool, HK_CMD_BO_MAIN, &popped) ==
+             VK_SUCCESS);
+      assert(popped->bo == &spike_backings[excess - 1]);
+      assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == excess - 1);
+      list_addtail(&popped->link, &bos);
+      hk_cmd_pool_free_bo_list(&warm_pool, HK_CMD_BO_MAIN, &bos);
+
+      hk_TrimCommandPool(hk_device_to_handle(&dev),
+                         hk_cmd_pool_to_handle(&warm_pool), 0);
+      assert(warm_pool.num_free_bos[HK_CMD_BO_MAIN] == 0);
+      assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+      for (unsigned i = 0; i < spike; ++i)
+         assert(spike_backings[i].refcnt == 1);
+      free(spike_backings);
+      vk_object_base_finish(&warm_pool.vk.base);
+      hk_device_finish_cmd_bos(&dev);
+      finish_mock_device(&dev);
+   }
+
+   /* Virtio keeps tight reset warm caps and destroys excess BOs immediately
+    * since dev->cmd_bos is disabled on virtio. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, true);
+   dev.dev.total_ram_B = 64ull * 1024 * 1024 * 1024;
+   hk_device_init_cmd_bos(&dev);
+   dev.num_cmd_pools = 1;
+   assert(hk_cmd_pool_reset_warm_bo_max(&dev.dev) ==
+          HK_CMD_POOL_RESET_WARM_BO_MAX);
+   struct hk_cmd_pool virtio_pool;
+   init_mock_pool(&virtio_pool, &dev);
+   vk_object_base_init(&dev.vk, &virtio_pool.vk.base,
+                       VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&virtio_pool.vk.command_buffers);
+   list_inithead(&virtio_pool.vk.free_command_buffers[0]);
+   list_inithead(&virtio_pool.vk.free_command_buffers[1]);
+   const unsigned v_spike = HK_CMD_POOL_RESET_WARM_BO_MAX + 4;
+   struct agx_bo *v_backings = calloc(v_spike, sizeof(*v_backings));
+   assert(v_backings);
+   list_inithead(&bos);
+   for (unsigned i = 0; i < v_spike; ++i) {
+      v_backings[i].refcnt = 2;
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &v_backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&virtio_pool, HK_CMD_BO_MAIN, &bos);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&virtio_pool), 0) ==
+          VK_SUCCESS);
+   assert(virtio_pool.num_free_bos[HK_CMD_BO_MAIN] ==
+          HK_CMD_POOL_RESET_WARM_BO_MAX);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   for (unsigned i = 0; i < v_spike; ++i)
+      assert(v_backings[i].refcnt == (i < 4 ? 1 : 2));
+   hk_TrimCommandPool(hk_device_to_handle(&dev),
+                      hk_cmd_pool_to_handle(&virtio_pool), 0);
+   for (unsigned i = 0; i < v_spike; ++i)
+      assert(v_backings[i].refcnt == 1);
+   free(v_backings);
+   vk_object_base_finish(&virtio_pool.vk.base);
    hk_device_finish_cmd_bos(&dev);
    finish_mock_device(&dev);
 }
@@ -1515,6 +1732,7 @@ static unsigned secondary_replay_calls;
 static bool secondary_replay_cond_active[4];
 static uint64_t secondary_replay_cond_addr[4];
 static float secondary_replay_line_width[4];
+static struct hk_api_shader *secondary_replay_mock_vs;
 
 static VKAPI_ATTR void VKAPI_CALL
 mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
@@ -1526,6 +1744,15 @@ mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
    secondary_replay_cond_addr[secondary_replay_calls] =
       cmd->state.conditional.address;
    secondary_replay_line_width[secondary_replay_calls] = lineWidth;
+   if (secondary_replay_mock_vs) {
+      /* Simulate a secondary command buffer leaving a deferred FS2CS draw
+       * armed on the primary with bound graphics shaders; hk_CmdExecuteCommands
+       * must flush it before restoring conditional state and invalidating
+       * graphics state. */
+      cmd->used_gfx = true;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = secondary_replay_mock_vs;
+      cmd->state.fs2cs.pending = true;
+   }
    secondary_replay_calls++;
 }
 
@@ -1644,6 +1871,11 @@ test_secondary_cmd_buffer_lifecycle(void)
    primary->state.conditional.inverted = false;
 
    secondary_replay_calls = 0;
+   struct hk_api_shader mock_vs;
+   memset(&mock_vs, 0, sizeof(mock_vs));
+   secondary_replay_mock_vs = &mock_vs;
+   wrap_fs2cs_flush_intercept = true;
+   wrap_fs2cs_flush_calls = 0;
    VkCommandBuffer secs[2] = {
       hk_cmd_buffer_to_handle(sec_inh),
       hk_cmd_buffer_to_handle(sec_noinh),
@@ -1657,6 +1889,16 @@ test_secondary_cmd_buffer_lifecycle(void)
    assert(secondary_replay_line_width[1] == 4.0f);
    assert(primary->state.conditional.active);
    assert(primary->state.conditional.address == 0xdeadbeef00ULL);
+   /* Each secondary's deferred FS2CS draw must be flushed while its VS and
+    * conditional-rendering state are still active, before graphics state is
+    * invalidated at the end of hk_CmdExecuteCommands(). */
+   assert(wrap_fs2cs_flush_calls == 2);
+   assert(wrap_fs2cs_flush_saw_vs[0] && wrap_fs2cs_flush_saw_cond_active[0]);
+   assert(wrap_fs2cs_flush_saw_vs[1] && !wrap_fs2cs_flush_saw_cond_active[1]);
+   assert(!primary->state.fs2cs.pending);
+   assert(primary->state.gfx.shaders[MESA_SHADER_VERTEX] == NULL);
+   wrap_fs2cs_flush_intercept = false;
+   secondary_replay_mock_vs = NULL;
 
    /* Reset secondary via ops.reset and verify pristine + cleared state. */
    hk_cmd_buffer_ops.reset(&sec_inh->vk, 0);

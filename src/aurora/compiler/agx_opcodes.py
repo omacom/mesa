@@ -704,7 +704,8 @@ op("pack_sampler_lod_agx3", _, dests=1, srcs=1, agx3_mnemonic="pack_smpir")
 # G17P's native coverage word is prepared before RA, from SR2 at one sample.
 # Keep the general sample-mask target explicit while selecting its native zero
 # no-op.
-op("get_coverage_1x_agx3", _, dests = 1, schedule_class = "coverage")
+op("get_coverage_1x_agx3", _, dests = 1, can_reorder = False,
+   schedule_class = "coverage")
 op("sample_mask_agx3", _, dests = 0, srcs = 2, imms = [IMM],
    can_eliminate = False, schedule_class = "coverage")
 # G17P depthf consumes the coverage dword, carrying any stencil reference in

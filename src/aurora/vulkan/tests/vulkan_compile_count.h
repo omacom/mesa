@@ -76,8 +76,11 @@ static bool compile_count_is_stats_line(const char *line) {
 }
 
 /* Restores stderr, copies what was captured to it, and returns the number of
- * shaders compiled in between. */
-static unsigned compile_count_end(struct compile_count *c) {
+ * shaders compiled in between. found[i] counts on the captured lines that
+ * contain needles[i]. */
+static unsigned compile_count_end_find(struct compile_count *c,
+                                       const char *const *needles,
+                                       unsigned *found, unsigned n) {
   compile_count_active = NULL;
   fflush(stderr);
   if (dup2(c->saved_stderr, STDERR_FILENO) < 0) {
@@ -93,11 +96,17 @@ static unsigned compile_count_end(struct compile_count *c) {
   while (fgets(buf, sizeof(buf), c->file)) {
     if (line_start && compile_count_is_stats_line(buf))
       count++;
+    for (unsigned i = 0; i < n && line_start; i++)
+      found[i] += strstr(buf, needles[i]) != NULL;
     fputs(buf, stderr);
     line_start = strchr(buf, '\n') != NULL;
   }
   fclose(c->file);
   return count;
+}
+
+static unsigned compile_count_end(struct compile_count *c) {
+  return compile_count_end_find(c, NULL, NULL, 0);
 }
 
 #endif

@@ -107,6 +107,8 @@ struct hk_ray_traversal_args {
  * rayQueryProceedEXT. Traversal will only be considered incomplete, if one of the specified
  * callbacks breaks out of the traversal loop.
  */
+nir_def *hk_safe_inv_dir(nir_builder *b, nir_def *dir);
+
 nir_def *hk_build_ray_traversal(nir_builder *b,
                                 const struct hk_ray_traversal_args *args);
 
@@ -125,11 +127,6 @@ struct hk_m5_rt_hw_config {
    uint32_t levels;
    uint32_t user_B;
    uint32_t driver_B;
-   /* Opt-out toggles for A/B testing (HK_M5_RT_FORCE_CALLBACK, HK_M5_RT_FIRST_HIT,
-    * HK_M5_RT_DEMAND_CANDS). */
-   bool force_callback;
-   bool disable_first_hit;
-   bool disable_demand_cands;
 };
 
 /* VK_KHR_ray_query on the native M5 acceleration-structure format
@@ -139,10 +136,6 @@ bool hk_nir_lower_m5_ray_queries(struct nir_shader *shader,
 bool hk_nir_lower_m5_ray_queries_ex(struct nir_shader *shader,
                                     const struct hk_m5_rt_hw_config *hw,
                                     bool short_stack);
-
-/* Opt-out toggle for small read-only-dynamic RT array bcsel expansion
- * (HK_M5_RT_SMALL_ARRAY_BCSEL, default true). */
-bool hk_m5_rt_small_array_bcsel_enabled(void);
 
 /* Lower small read-only-dynamic function_temp arrays (<= 4 elements, <= 64 B,
  * zero dynamic stores, no escaping deref uses) into direct loads combined via

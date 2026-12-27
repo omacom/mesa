@@ -1165,3 +1165,149 @@ TEST(G17PMod3RA, LoopingOccupancyRematCapRescuesCliffWithoutSpilling)
    ralloc_free(mem);
    ralloc_free(nb.shader);
 }
+
+TEST(G17PMod3RA, PreferHighBankSkipsG15AndG16G)
+{
+   /* Once a shader has spilled and already uses registers above the 128-half
+    * low bank, unconstrained values prefer the high bank on G17P and M5
+    * (G17G/S/C/D), while G15 and G16G keep lowest-first allocation. */
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool expect_high_bank;
+   } cases[] = {
+      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G15S, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G15C, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, true},
+      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17D, AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder nb = make_compute_shader("prefer-high-bank-chip-gate");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = tc.enc;
+      key.dev.chip = tc.chip;
+      b->shader->key = &key;
+      b->shader->nir = nb.shader;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->has_spill_pcopy_reserved = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+      /* Anchor *count[RA_GPR] above G17P_LOW_BANK_HALVES (128) while leaving
+       * low-bank registers free. */
+      agx_index high_anchor = agx_preload(b, agx_register(160, AGX_SIZE_32));
+      agx_index val = agx_mov_imm(b, 32, 0x3f800000u);
+      agx_unit_test(b, val);
+      agx_unit_test(b, high_anchor);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+
+      EXPECT_FALSE(b->shader->ra_failed) << agx_chip_name(tc.chip);
+      bool found = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM) {
+            found = true;
+            ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER)
+               << agx_chip_name(tc.chip);
+            if (tc.expect_high_bank)
+               EXPECT_GE(I->dest[0].value, 128u) << agx_chip_name(tc.chip);
+            else
+               EXPECT_LT(I->dest[0].value, 128u) << agx_chip_name(tc.chip);
+         }
+      }
+      EXPECT_TRUE(found) << agx_chip_name(tc.chip);
+
+      ralloc_free(mem);
+      ralloc_free(nb.shader);
+   }
+}
+
+TEST(G17PMod3RA, SpillStoreWarCooldownAvoidsImmediateReuseWithinHwm)
+{
+   /* On AGX3B, an async static spill store reads its data GPR late, so an
+    * immediate redefinition of that GPR inserts a WAR wait carrier. When
+    * another free register exists below the current high-water mark, RA
+    * should pick it rather than immediately reusing a spill store's source
+    * GPR, without increasing the shader's GPR count. */
+   nir_builder nb = make_compute_shader("g17p-spill-war-cool");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16S;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->ra_budget_cut = 16;
+
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   /* Spill under ra_budget_cut=16 (176-half spiller budget) while staying
+    * inside AGX3B's top occupancy tier (192 halves), leaving free
+    * non-cooling 32-bit registers below the tier ceiling when STACK_STORE
+    * runs. */
+   const unsigned N = 92;
+   agx_index vals[N];
+   agx_index cur = agx_mov_imm(b, 32, 0x3f800000u);
+   for (unsigned i = 0; i < N; ++i) {
+      cur = agx_rcp(b, cur);
+      vals[i] = cur;
+   }
+   for (unsigned i = 16; i < N; ++i)
+      agx_unit_test(b, vals[i]);
+   for (unsigned i = 0; i < 16; ++i)
+      agx_unit_test(b, vals[i]);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_GT(b->shader->scratch_size_B, 0u);
+   EXPECT_LE(b->shader->max_reg + 1u, (unsigned)AGX3B_NUM_REGS);
+
+   /* Verify at least one STACK_STORE was emitted and no instruction
+    * immediately following a STACK_STORE overwrites its source GPR when a
+    * non-cooling GPR was available. */
+   unsigned spill_stores = 0;
+   unsigned immediate_war = 0;
+   int prev_store_reg = -1;
+   agx_foreach_instr_in_block(entry, I) {
+      if (prev_store_reg >= 0 && I->op != AGX_OPCODE_STACK_STORE) {
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_REGISTER) {
+               unsigned reg = I->dest[d].value;
+               unsigned nr = agx_size_align_16(I->dest[d].size) *
+                             agx_channels(I->dest[d]);
+               if ((unsigned)prev_store_reg < reg + nr &&
+                   reg < (unsigned)prev_store_reg + 2u)
+                  immediate_war++;
+            }
+         }
+         prev_store_reg = -1;
+      }
+      if (I->op == AGX_OPCODE_STACK_STORE &&
+          I->src[0].type == AGX_INDEX_REGISTER) {
+         spill_stores++;
+         prev_store_reg = (int)I->src[0].value;
+      }
+   }
+   EXPECT_GT(spill_stores, 0u);
+   EXPECT_EQ(immediate_war, 0u);
+
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}

@@ -50,12 +50,6 @@
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
                            "HK_M5_RT_SCRATCH_STATS", false)
 
-bool
-hk_m5_rt_small_array_bcsel_enabled(void)
-{
-   return debug_get_bool_option("HK_M5_RT_SMALL_ARRAY_BCSEL", true);
-}
-
 static nir_def *
 emit_uindex_bcsel_select(nir_builder *b, nir_def *idx, uint32_t idx_lo,
                          unsigned count, nir_def *const vals[MAX_SMALL_ARRAY_BCSEL_ELEMS])
@@ -2919,11 +2913,9 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    bool folded = fold_const_bcsel_scratch(shader, impl, &folded_bcsel);
 
    unsigned bcsel_exp = 0;
-   if (hk_m5_rt_small_array_bcsel_enabled()) {
-      bool has_ind = false;
-      if (shader_has_scratch(shader, &has_ind) && has_ind)
-         folded |= expand_small_readonly_scratch_loads(shader, impl, &bcsel_exp);
-   }
+   bool has_ind = false;
+   if (shader_has_scratch(shader, &has_ind) && has_ind)
+      folded |= expand_small_readonly_scratch_loads(shader, impl, &bcsel_exp);
 
    bool indirect = false;
    if (!shader_has_scratch(shader, &indirect)) {

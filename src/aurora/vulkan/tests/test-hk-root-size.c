@@ -22,6 +22,93 @@ load(nir_builder *b, nir_def *addr, unsigned components, unsigned bits)
    nir_load_global_constant(b, components, bits, addr, .align_mul = bits / 8);
 }
 
+/* Mirror load_root() before constant folding in descriptor lowering. */
+static void
+load_lowered(nir_builder *b, nir_def *offset, unsigned components)
+{
+   nir_def *wide = nir_u2u64(b, offset);
+   assert(nir_def_is_alu(wide));
+   load(b, nir_iadd(b, nir_load_root_agx(b), wide), components, 32);
+}
+
+static void
+check_lowered_root_offsets(void)
+{
+   const unsigned full = 8192;
+   nir_builder b = builder();
+
+   /* A late sysval in the draw arm, then a fixed push constant. */
+   load_lowered(&b, nir_imm_int(&b, 80), 2);
+   assert(hk_nir_root_size(b.shader, full) == 88);
+   assert(hk_nir_root_reads_range(b.shader, 80, 88, full));
+   assert(!hk_nir_root_reads_range(b.shader, 88, 96, full));
+   assert(hk_shader_root_descriptor_size(b.shader, MESA_SHADER_COMPUTE, 1,
+                                         8, 512, full) == 96);
+   assert(hk_shader_root_descriptor_size(b.shader, MESA_SHADER_VERTEX, 1,
+                                         8, 512, full) == 512);
+   load_lowered(&b, nir_iadd_imm(&b, nir_imm_int(&b, 20), 512), 1);
+   assert(hk_shader_root_descriptor_size(b.shader, MESA_SHADER_FRAGMENT, 1,
+                                         8, 512, full) == 544);
+   ralloc_free(b.shader);
+
+   /* Constant dynamic-buffer slot: 768 + (2 + (1 + 3)) * 16. */
+   const nir_op scales[] = {nir_op_amul, nir_op_imul, nir_op_ishl};
+   for (unsigned i = 0; i < ARRAY_SIZE(scales); ++i) {
+      b = builder();
+      nir_def *start = nir_iadd_imm(&b, nir_imm_int(&b, 1), 3);
+      nir_def *slot = nir_iadd(&b, nir_imm_int(&b, 2), start);
+      nir_def *scale = nir_imm_int(&b, scales[i] == nir_op_ishl ? 4 : 16);
+      nir_def *bytes = nir_build_alu2(&b, scales[i], slot, scale);
+      load_lowered(&b, nir_iadd_imm(&b, bytes, 768), 4);
+      assert(hk_nir_root_size(b.shader, full) == 880);
+      assert(!hk_nir_root_reads_range(b.shader, 0, 864, full));
+      assert(hk_nir_root_reads_range(b.shader, 879, 880, full));
+
+      /* A single unknown use still forces the full footprint. */
+      load_lowered(&b, nir_iadd_imm(&b, nir_load_local_invocation_index(&b),
+                                    512), 1);
+      assert(hk_nir_root_size(b.shader, full) == full);
+      assert(hk_nir_root_reads_range(b.shader, 0, 8, full));
+      ralloc_free(b.shader);
+   }
+
+   /* The widening conversion selects the second lane of a vector sum. */
+   b = builder();
+   nir_def *sum = nir_iadd(&b, nir_imm_ivec2(&b, 16, 64),
+                           nir_imm_ivec2(&b, 8, 16));
+   nir_alu_instr *wide = nir_alu_instr_create(b.shader, nir_op_u2u64);
+   nir_def_init(&wide->instr, &wide->def, 1, 64);
+   wide->src[0].src = nir_src_for_ssa(sum);
+   wide->src[0].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &wide->instr);
+   load(&b, nir_iadd(&b, &wide->def, nir_load_root_agx(&b)), 1, 32);
+   assert(hk_nir_root_size(b.shader, full) == 84);
+   assert(!hk_nir_root_reads_range(b.shader, 24, 28, full));
+   assert(hk_nir_root_reads_range(b.shader, 80, 84, full));
+   ralloc_free(b.shader);
+
+   /* Wrapping arithmetic, a reflected self pointer, and overly deep trees
+    * must not produce a short prefix. */
+   b = builder();
+   load_lowered(&b, nir_iadd_imm(&b, nir_imm_int(&b, -1), 81), 1);
+   assert(hk_nir_root_size(b.shader, full) == full);
+   assert(hk_nir_root_reads_range(b.shader, 0, 8, full));
+   ralloc_free(b.shader);
+
+   b = builder();
+   load_lowered(&b, nir_imm_int(&b, 0), 2);
+   assert(hk_nir_root_size(b.shader, full) == full);
+   ralloc_free(b.shader);
+
+   b = builder();
+   nir_def *offset = nir_imm_int(&b, 80);
+   for (unsigned i = 0; i < 5; ++i)
+      offset = nir_iadd_imm(&b, offset, 4);
+   load_lowered(&b, offset, 1);
+   assert(hk_nir_root_size(b.shader, full) == full);
+   ralloc_free(b.shader);
+}
+
 static void
 check_null_inputs(void)
 {
@@ -198,6 +285,8 @@ int main(int argc, char **argv)
       glsl_type_singleton_decref();
       return 0;
    }
+
+   check_lowered_root_offsets();
 
    const unsigned full = 8192;
    nir_builder b = builder();
@@ -703,16 +792,18 @@ int main(int argc, char **argv)
       assert(!hk_split_workgroup_size_ex(wg32x3, g2d_odd, 80, out) &&
              out[0] == 32 && out[1] == 3 && out[2] == 1);
 
-      /* All AGX3 path chips enable workgroup coalescing; AGX2 and unadmitted
+      /* AGX2 and all AGX3 path chips enable workgroup coalescing; unadmitted
        * chips stay off. */
       for (int chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          const enum agx_chip c = (enum agx_chip)chip;
          const bool expected_single = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
                                       c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
                                       c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                                      c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+                                      c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
+                                      c == AGX_CHIP_G18G;
          assert(agx_chip_is_agx3_single_die(c) == expected_single);
-         assert(hk_chip_coalesces_workgroups(c) == agx_chip_agx3_path(c));
+         assert(hk_chip_coalesces_workgroups(c) ==
+                (agx_chip_agx3_path(c) || agx_chip_is_agx2(c)));
       }
    }
 

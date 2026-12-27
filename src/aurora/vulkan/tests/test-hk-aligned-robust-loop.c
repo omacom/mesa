@@ -1273,6 +1273,150 @@ run_soft_fault_clone_cap_case(const char *name, unsigned num_loops,
    return ok;
 }
 
+static bool
+run_signed_modular_offset_case(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "signed_modular_offset");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 2);
+   nir_def *desc = nir_load_global_constant_offset(
+      &b, 4, 32, ds, nir_imm_int(&b, 64), .align_mul = 16, .align_offset = 0,
+      .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_DESCRIPTOR_AGX |
+                ACCESS_BUFFER_BINDING_AGX);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                          nir_channel(&b, desc, 1));
+   nir_def *bound = nir_channel(&b, desc, 2);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *idx_ptr = nir_imm_int64(&b, 0x300000000ULL);
+   nir_def *limit = nir_load_global(&b, 1, 32, idx_ptr, .align_mul = 4);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+   nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_def *iv = &iv_phi->def;
+
+   nir_push_if(&b, nir_uge(&b, iv, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *raw_ib = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, idx_ptr, nir_u2u64(&b, nir_ishl_imm(&b, iv, 2))),
+      .align_mul = 4);
+   nir_def *ib = nir_iand_imm(&b, raw_ib, 0x7ff); /* <= 2047 */
+   nir_def *word_base = nir_ishl_imm(&b, ib, 5);  /* ib * 32 */
+
+   /* Positive modular cancellations: ((ib << 5) + 11) * 4 + {-12, -8, -4}
+    * = ib * 128 + {32, 36, 40}, plus ((ib << 5) + 13) * 4 + (-4) = +48,
+    * plus direct +0 and +44. */
+   nir_def *off44 = nir_amul_imm(&b, nir_iadd_imm(&b, word_base, 11), 4);
+   nir_def *off52 = nir_amul_imm(&b, nir_iadd_imm(&b, word_base, 13), 4);
+   nir_def *off0 = nir_ishl_imm(&b, ib, 7);
+   nir_def *off32 = nir_iadd_imm(&b, off44, (uint32_t)-12);
+   nir_def *off36 = nir_iadd_imm(&b, off44, (uint32_t)-8);
+   nir_def *off40 = nir_iadd_imm(&b, off44, (uint32_t)-4);
+   nir_def *off48 = nir_iadd_imm(&b, off52, (uint32_t)-4);
+
+   /* Negative cases that must NOT be rewritten:
+    * 1) pure negative offset with no positive base to cancel it
+    * 2) uadd_sat + negative offset (saturation is not modular) */
+   nir_def *bad_neg = nir_iadd_imm(&b, off0, (uint32_t)-12);
+   nir_def *bad_sat =
+      nir_iadd_imm(&b, nir_uadd_sat(&b, off0, nir_imm_int(&b, 128)),
+                   (uint32_t)-12);
+
+   nir_def *sum = nir_load_global_bounded(&b, 1, 32, base, off0, bound,
+                                          .align_mul = 4);
+   for (unsigned f = 1; f <= 4; f++) {
+      nir_def *off_f = nir_iadd_imm(&b, off0, f * 4);
+      sum = nir_iadd(&b, sum,
+                     nir_load_global_bounded(&b, 1, 32, base, off_f, bound,
+                                             .align_mul = 4));
+   }
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, off44, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, off32, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, off36, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, off40, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, off48, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, bad_neg, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, bad_sat, bound,
+                                          .align_mul = 4));
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(iv_phi, latch, iv_next);
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before signed_modular_offset");
+   bool changed = hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, true);
+   nir_validate_shader(b.shader, "after signed_modular_offset");
+
+   nir_if *ver_if = NULL;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if) {
+         ver_if = nir_cf_node_as_if(node);
+         break;
+      }
+   }
+
+   unsigned fast_in_bounds = 0, fast_bounded = 0;
+   if (ver_if) {
+      foreach_list_typed(nir_cf_node, cn, node, &ver_if->then_list) {
+         nir_foreach_block_in_cf_node(block, cn) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global &&
+                   (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+                  fast_in_bounds++;
+               else if (intr->intrinsic == nir_intrinsic_load_global_bounded)
+                  fast_bounded++;
+            }
+         }
+      }
+   }
+
+   /* 10 valid modular offsets (+0,+4,+8,+12,+16,+32,+36,+40,+44,+48) rewritten
+    * to in-bounds; 2 invalid offsets (bad_neg, bad_sat) kept bounded. */
+   bool ok = changed && ver_if != NULL && fast_in_bounds == 10 &&
+             fast_bounded == 2;
+   if (!ok) {
+      fprintf(stderr,
+              "FAIL signed_modular_offset: changed=%d fast_in_bounds=%u "
+              "fast_bounded=%u (want 10, 2)\n",
+              changed, fast_in_bounds, fast_bounded);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1305,8 +1449,9 @@ main(void)
                                        2, 9, 850, 1, 1);
    ok &= run_soft_fault_clone_cap_case("soft_fault_clone_cap_over_2400_rejected",
                                        3, 18, 820, 2, 1);
+   ok &= run_signed_modular_offset_case();
    if (!ok)
       return 1;
-   printf("hk_aligned_robust_loop_test: PASS (20/20 cases)\n");
+   printf("hk_aligned_robust_loop_test: PASS (21/21 cases)\n");
    return 0;
 }

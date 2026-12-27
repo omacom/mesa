@@ -324,6 +324,9 @@ place_src_cb(nir_src *src, void *state)
 static bool
 hoist_fanin_impl(nir_function_impl *impl)
 {
+   if (exec_list_is_singular(&impl->body))
+      return false;
+
    nir_metadata_require(impl, nir_metadata_dominance |
                                  nir_metadata_block_index |
                                  nir_metadata_instr_index);
@@ -334,173 +337,225 @@ hoist_fanin_impl(nir_function_impl *impl)
    if (nr_blocks < 2 || ssa_alloc == 0)
       return false;
 
-   unsigned *loop_depth = calloc(nr_blocks, sizeof(*loop_depth));
-   nir_block **earliest = calloc(ssa_alloc, sizeof(*earliest));
-   bool *in_cone = calloc(ssa_alloc, sizeof(*in_cone));
-   nir_instr *cone[MAX_CONE_INSTRS];
-   nir_def *ext_inputs[MAX_CONE_INSTRS];
+   unsigned stack_loop_depth[256];
+   uint32_t stack_block_next_idx[256];
+   nir_block *stack_earliest[2048];
+   bool stack_in_cone[2048];
 
-   if (!loop_depth || !earliest || !in_cone) {
-      free(loop_depth);
-      free(earliest);
-      free(in_cone);
+   unsigned *loop_depth = nr_blocks <= ARRAY_SIZE(stack_loop_depth)
+                             ? stack_loop_depth
+                             : malloc(nr_blocks * sizeof(*loop_depth));
+   uint32_t *block_next_idx =
+      nr_blocks <= ARRAY_SIZE(stack_block_next_idx)
+         ? stack_block_next_idx
+         : malloc(nr_blocks * sizeof(*block_next_idx));
+   nir_block **earliest = ssa_alloc <= ARRAY_SIZE(stack_earliest)
+                             ? stack_earliest
+                             : calloc(ssa_alloc, sizeof(*earliest));
+   bool *in_cone = ssa_alloc <= ARRAY_SIZE(stack_in_cone)
+                      ? stack_in_cone
+                      : calloc(ssa_alloc, sizeof(*in_cone));
+
+   if (!loop_depth || !block_next_idx || !earliest || !in_cone) {
+      if (loop_depth != stack_loop_depth)
+         free(loop_depth);
+      if (block_next_idx != stack_block_next_idx)
+         free(block_next_idx);
+      if (earliest != stack_earliest)
+         free(earliest);
+      if (in_cone != stack_in_cone)
+         free(in_cone);
       return false;
    }
 
-   nir_foreach_block(block, impl)
+   if (in_cone == stack_in_cone)
+      memset(in_cone, 0, ssa_alloc * sizeof(*in_cone));
+
+   nir_instr *cone[MAX_CONE_INSTRS];
+   nir_def *ext_inputs[MAX_CONE_INSTRS];
+
+   /* Hoisting only moves existing instructions across existing blocks without
+    * adding blocks or SSA definitions, so loop depth, SSA indices, and the
+    * per-block next instruction index counter remain valid across iterations.
+    */
+   nir_foreach_block(block, impl) {
       loop_depth[block->index] = cf_node_loop_depth(&block->cf_node);
+      nir_instr *last = nir_block_last_instr(block);
+      block_next_idx[block->index] = last ? last->index + 1 : 0;
+   }
 
    nir_block *entry = nir_start_block(impl);
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         nir_def *def = nir_instr_def(instr);
-         if (!def)
-            continue;
-         if (!is_hoistable_pure(instr) || loop_depth[block->index] > 0) {
-            earliest[def->index] = block;
-            continue;
+   struct util_dynarray work = UTIL_DYNARRAY_INIT;
+   bool impl_progress = false;
+
+   /* Run up to four passes so hoisted packs expose enclosing selection
+    * chains whose selector can now hoist together with them. */
+   for (unsigned iter = 0; iter < 4; ++iter) {
+      if (iter > 0 || earliest == stack_earliest)
+         memset(earliest, 0, ssa_alloc * sizeof(*earliest));
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def)
+               continue;
+            if (!is_hoistable_pure(instr) || loop_depth[block->index] > 0) {
+               earliest[def->index] = block;
+               continue;
+            }
+            struct earliest_ctx ec = {
+               .earliest = earliest,
+               .cur_best = entry,
+               .orig_blk = block,
+               .ok = true,
+            };
+            nir_foreach_src(instr, earliest_src_cb, &ec);
+            if (!ec.ok ||
+                loop_depth[ec.cur_best->index] > loop_depth[block->index] ||
+                !nir_block_dominates(ec.cur_best, block))
+               earliest[def->index] = block;
+            else
+               earliest[def->index] = ec.cur_best;
          }
-         struct earliest_ctx ec = {
-            .earliest = earliest,
-            .cur_best = entry,
-            .orig_blk = block,
-            .ok = true,
-         };
-         nir_foreach_src(instr, earliest_src_cb, &ec);
-         if (!ec.ok || loop_depth[ec.cur_best->index] > loop_depth[block->index] ||
-             !nir_block_dominates(ec.cur_best, block))
-            earliest[def->index] = block;
-         else
-            earliest[def->index] = ec.cur_best;
       }
-   }
 
-   bool progress = false;
+      bool iter_progress = false;
 
-   /* Collect candidate blocks (outside loops, strictly dominated by entry). */
-   nir_foreach_block(block, impl) {
-      if (block == entry || loop_depth[block->index] > 0)
-         continue;
-
-      /* Snapshot instructions in this block because hoisting moves instructions
-       * out of the block (and possibly out of dominating intermediate blocks). */
-      struct util_dynarray work = UTIL_DYNARRAY_INIT;
-      nir_foreach_instr(instr, block)
-         util_dynarray_append(&work, instr);
-
-      util_dynarray_foreach(&work, nir_instr *, ip) {
-         nir_instr *root = *ip;
-         if (root->block != block)
+      /* Collect candidate blocks (outside loops, strictly dominated by entry). */
+      nir_foreach_block(block, impl) {
+         if (block == entry || loop_depth[block->index] > 0)
             continue;
 
-         nir_def *rdef = nir_instr_def(root);
-         if (!rdef || !is_hoistable_pure(root) || is_cheap_invariant(root))
-            continue;
+         /* Snapshot instructions in this block because hoisting moves
+          * instructions out of the block (and possibly out of dominating
+          * intermediate blocks). */
+         util_dynarray_clear(&work);
+         nir_foreach_instr(instr, block)
+            util_dynarray_append(&work, instr);
 
-         nir_block *target = earliest[rdef->index];
-         if (!target || target == block || loop_depth[target->index] > 0 ||
-             !nir_block_dominates(target, block))
-            continue;
+         util_dynarray_foreach(&work, nir_instr *, ip) {
+            nir_instr *root = *ip;
+            if (root->block != block)
+               continue;
 
-         struct cone_build_ctx cb = {
-            .target = target,
-            .earliest = earliest,
-            .cone = cone,
-            .cone_count = 0,
-            .ext_inputs = ext_inputs,
-            .ext_count = 0,
-            .in_cone = in_cone,
-            .ssa_alloc = ssa_alloc,
-            .ok = true,
-         };
+            nir_def *rdef = nir_instr_def(root);
+            if (!rdef || !is_hoistable_pure(root) || is_cheap_invariant(root))
+               continue;
 
-         in_cone[rdef->index] = true;
-         cone[cb.cone_count++] = root;
+            nir_block *target = earliest[rdef->index];
+            if (!target || target == block || loop_depth[target->index] > 0 ||
+                !nir_block_dominates(target, block))
+               continue;
 
-         for (unsigned qi = 0; qi < cb.cone_count && cb.ok; ++qi)
-            nir_foreach_src(cone[qi], cone_src_cb, &cb);
+            struct cone_build_ctx cb = {
+               .target = target,
+               .earliest = earliest,
+               .cone = cone,
+               .cone_count = 0,
+               .ext_inputs = ext_inputs,
+               .ext_count = 0,
+               .in_cone = in_cone,
+               .ssa_alloc = ssa_alloc,
+               .ok = true,
+            };
 
-         if (cb.ok && cb.ext_count > 0) {
-            unsigned killed_halves = 0;
-            for (unsigned i = 0; i < cb.ext_count; ++i) {
-               nir_def *x = cb.ext_inputs[i];
-               if (is_cheap_invariant(nir_def_instr(x)))
-                  continue;
-               if (!has_use_outside_cone_after(x, in_cone, target))
-                  killed_halves += def_halves(x);
-            }
+            in_cone[rdef->index] = true;
+            cone[cb.cone_count++] = root;
 
-            unsigned added_halves = 0;
-            for (unsigned i = 0; i < cb.cone_count; ++i) {
-               nir_instr *ci = cb.cone[i];
-               if (is_cheap_invariant(ci))
-                  continue;
-               nir_def *cd = nir_instr_def(ci);
-               if (cd && has_any_use_outside_cone(cd, in_cone))
-                  added_halves += def_halves(cd);
-            }
+            for (unsigned qi = 0; qi < cb.cone_count && cb.ok; ++qi)
+               nir_foreach_src(cone[qi], cone_src_cb, &cb);
 
-            if (killed_halves >= added_halves + 2) {
-               /* Sort cone in original (block->index, instr->index) order so
-                * every definition moves before its consumers. */
-               for (unsigned i = 1; i < cb.cone_count; ++i) {
-                  nir_instr *key = cb.cone[i];
-                  unsigned j = i;
-                  while (j > 0) {
-                     nir_instr *prev = cb.cone[j - 1];
-                     bool prev_after =
-                        prev->block->index > key->block->index ||
-                        (prev->block->index == key->block->index &&
-                         prev->index > key->index);
-                     if (!prev_after)
-                        break;
-                     cb.cone[j] = prev;
-                     j--;
-                  }
-                  cb.cone[j] = key;
+            if (cb.ok && cb.ext_count > 0) {
+               unsigned killed_halves = 0;
+               for (unsigned i = 0; i < cb.ext_count; ++i) {
+                  nir_def *x = cb.ext_inputs[i];
+                  if (is_cheap_invariant(nir_def_instr(x)))
+                     continue;
+                  if (!has_use_outside_cone_after(x, in_cone, target))
+                     killed_halves += def_halves(x);
                }
 
-               bool moved_any = false;
+               unsigned added_halves = 0;
                for (unsigned i = 0; i < cb.cone_count; ++i) {
                   nir_instr *ci = cb.cone[i];
-                  struct place_ctx pc = {
-                     .best = entry,
-                     .orig_blk = ci->block,
-                     .ok = true,
-                  };
-                  nir_foreach_src(ci, place_src_cb, &pc);
-                  nir_block *dest_blk =
-                     (pc.ok && loop_depth[pc.best->index] <=
-                                  loop_depth[ci->block->index] &&
-                      nir_block_dominates(pc.best, ci->block))
-                        ? pc.best
-                        : ci->block;
-                  if (ci->block != dest_blk) {
-                     nir_instr_move(nir_after_block_before_jump(dest_blk), ci);
-                     moved_any = true;
+                  if (is_cheap_invariant(ci))
+                     continue;
+                  nir_def *cd = nir_instr_def(ci);
+                  if (cd && has_any_use_outside_cone(cd, in_cone))
+                     added_halves += def_halves(cd);
+               }
+
+               if (killed_halves >= added_halves + 2) {
+                  /* Sort cone in original (block->index, instr->index) order so
+                   * every definition moves before its consumers. */
+                  for (unsigned i = 1; i < cb.cone_count; ++i) {
+                     nir_instr *key = cb.cone[i];
+                     unsigned j = i;
+                     while (j > 0) {
+                        nir_instr *prev = cb.cone[j - 1];
+                        bool prev_after =
+                           prev->block->index > key->block->index ||
+                           (prev->block->index == key->block->index &&
+                            prev->index > key->index);
+                        if (!prev_after)
+                           break;
+                        cb.cone[j] = prev;
+                        j--;
+                     }
+                     cb.cone[j] = key;
+                  }
+
+                  bool moved_any = false;
+                  for (unsigned i = 0; i < cb.cone_count; ++i) {
+                     nir_instr *ci = cb.cone[i];
+                     struct place_ctx pc = {
+                        .best = entry,
+                        .orig_blk = ci->block,
+                        .ok = true,
+                     };
+                     nir_foreach_src(ci, place_src_cb, &pc);
+                     nir_block *dest_blk =
+                        (pc.ok && loop_depth[pc.best->index] <=
+                                     loop_depth[ci->block->index] &&
+                         nir_block_dominates(pc.best, ci->block))
+                           ? pc.best
+                           : ci->block;
+                     if (ci->block != dest_blk) {
+                        nir_instr_move(nir_after_block_before_jump(dest_blk),
+                                       ci);
+                        ci->index = block_next_idx[dest_blk->index]++;
+                        moved_any = true;
+                     }
+                  }
+                  if (moved_any) {
+                     iter_progress = true;
+                     impl_progress = true;
                   }
                }
-               if (moved_any) {
-                  nir_index_instrs(impl);
-                  progress = true;
-               }
             }
-         }
 
-         for (unsigned i = 0; i < cb.cone_count; ++i) {
-            nir_def *cd = nir_instr_def(cb.cone[i]);
-            if (cd)
-               in_cone[cd->index] = false;
+            for (unsigned i = 0; i < cb.cone_count; ++i) {
+               nir_def *cd = nir_instr_def(cb.cone[i]);
+               if (cd)
+                  in_cone[cd->index] = false;
+            }
          }
       }
 
-      util_dynarray_fini(&work);
+      if (!iter_progress)
+         break;
    }
 
-   free(loop_depth);
-   free(earliest);
-   free(in_cone);
-   return progress;
+   util_dynarray_fini(&work);
+   if (loop_depth != stack_loop_depth)
+      free(loop_depth);
+   if (block_next_idx != stack_block_next_idx)
+      free(block_next_idx);
+   if (earliest != stack_earliest)
+      free(earliest);
+   if (in_cone != stack_in_cone)
+      free(in_cone);
+   return impl_progress;
 }
 
 bool
@@ -509,19 +564,12 @@ agx_nir_opt_hoist_fanin_alu(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble)
+      if (impl->function->is_preamble || exec_list_is_singular(&impl->body)) {
+         nir_no_progress(impl);
          continue;
-
-      bool impl_progress = false;
-      /* Run up to four passes so hoisted packs expose enclosing selection
-       * chains whose selector can now hoist together with them. */
-      for (unsigned iter = 0; iter < 4; ++iter) {
-         if (!hoist_fanin_impl(impl))
-            break;
-         nir_progress(true, impl, nir_metadata_control_flow);
-         impl_progress = true;
       }
 
+      bool impl_progress = hoist_fanin_impl(impl);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 

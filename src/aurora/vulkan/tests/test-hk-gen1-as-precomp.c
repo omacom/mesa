@@ -4,7 +4,7 @@
  *
  * Verify that every Gen1 acceleration-structure precompiled kernel (including
  * rebase and instance-record restore used by compaction/clone/serialization)
- * is compiled for both G17P and G16G with valid launch metadata and zero
+ * is compiled for all native AGX3 Gen1 RT chips (G15G, G15S, G16G, G17P) with valid launch metadata and zero
  * scratch spills.
  */
 #include "aurora/compiler/agx_compile.h"
@@ -50,11 +50,13 @@ main(void)
    };
 
    for (unsigned i = 0; i < sizeof(kernels) / sizeof(kernels[0]); ++i) {
-      check_kernel(libagx_g17p[kernels[i].prog], kernels[i].name, kernels[i].wg_x);
+      check_kernel(libagx_g15g[kernels[i].prog], kernels[i].name, kernels[i].wg_x);
+      check_kernel(libagx_g15s[kernels[i].prog], kernels[i].name, kernels[i].wg_x);
       check_kernel(libagx_g16g[kernels[i].prog], kernels[i].name, kernels[i].wg_x);
+      check_kernel(libagx_g17p[kernels[i].prog], kernels[i].name, kernels[i].wg_x);
    }
 
-   printf("hk_gen1_as_precomp: ok (%zu kernels x G17P/G16G)\n",
+   printf("hk_gen1_as_precomp: ok (%zu kernels x G15G/G15S/G16G/G17P)\n",
           sizeof(kernels) / sizeof(kernels[0]));
    return 0;
 }

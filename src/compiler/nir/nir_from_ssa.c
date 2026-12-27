@@ -1195,3 +1195,53 @@ nir_lower_ssa_defs_to_regs_block(nir_block *block)
 
    return state.progress;
 }
+
+bool
+nir_rematerialize_barycentric_in_use_blocks(nir_intrinsic_instr *instr)
+{
+   assert(nir_intrinsic_is_load_barycentric(instr->intrinsic));
+
+   if (nir_def_is_unused(&instr->def)) {
+      nir_instr_remove(&instr->instr);
+      return true;
+   }
+
+   nir_shader *shader = instr->instr.block->impl->function->shader;
+   bool progress = false;
+
+   nir_foreach_use_including_if_safe(use, &instr->def) {
+      if (nir_src_is_if(use))
+         continue;
+
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type == nir_instr_type_phi ||
+          user->block == instr->instr.block)
+         continue;
+
+      nir_instr *clone = nir_instr_clone(shader, &instr->instr);
+      nir_instr_insert(nir_before_instr(user), clone);
+      nir_src_rewrite(use, &nir_instr_as_intrinsic(clone)->def);
+      progress = true;
+   }
+
+   if (nir_def_is_unused(&instr->def))
+      nir_instr_remove(&instr->instr);
+
+   return progress;
+}
+
+bool
+nir_rematerialize_barycentrics_in_use_blocks_impl(nir_function_impl *impl)
+{
+   bool progress = false;
+   nir_foreach_block_unstructured(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_is_load_barycentric(intr->intrinsic))
+               progress |= nir_rematerialize_barycentric_in_use_blocks(intr);
+         }
+      }
+   }
+   return progress;
+}

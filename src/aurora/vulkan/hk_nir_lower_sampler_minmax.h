@@ -22,6 +22,7 @@ hk_chip_has_native_sampler_minmax(enum agx_chip chip)
 
 bool hk_nir_tex_is_minmax_op(const nir_tex_instr *tex);
 bool hk_nir_has_minmax_candidates(const nir_shader *nir);
+uint16_t hk_nir_minmax_candidate_set_mask(const nir_shader *nir);
 bool hk_nir_mark_weighted_average_samplers(
    nir_shader *nir, uint32_t set_layout_count,
    struct vk_descriptor_set_layout *const *set_layouts);

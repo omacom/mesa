@@ -723,4 +723,213 @@ TEST(U8x4Hsum, NormalLoopHoistsMaskToPreheader)
    ralloc_free(b.shader);
 }
 
+TEST(U8x4Hsum, SharedLoad8x4And16BitSum)
+{
+   for (unsigned sum_bits : {16u, 32u}) {
+      for (int mode = 0; mode < 2; ++mode) {
+         nir_builder b = make_compute_shader("u8x4_hsum_shared");
+         b.shader->info.shared_size = 64;
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *soff0 = nir_u2u16(&b, idx);
+         nir_def *soff1 = nir_iadd_imm(&b, soff0, 4);
+
+         nir_def *v0 = nir_load_shared(&b, 4, 8, soff0, .base = 0, .align_mul = 4);
+         nir_def *v1 = nir_load_shared(&b, 4, 8, soff1, .base = 0, .align_mul = 4);
+
+         auto widen = [&](nir_def *ch) {
+            return sum_bits == 32 ? nir_u2u32(&b, ch) : nir_u2u16(&b, ch);
+         };
+
+         nir_def *acc = widen(nir_channel(&b, v0, 0));
+         acc = nir_iadd(&b, acc, widen(nir_channel(&b, v0, 1)));
+         acc = nir_iadd(&b, acc, widen(nir_channel(&b, v0, 2)));
+         if (mode == 0)
+            acc = nir_iadd(&b, acc, widen(nir_channel(&b, v0, 3)));
+         acc = nir_iadd(&b, acc, widen(nir_channel(&b, v1, 0)));
+         acc = nir_iadd(&b, acc, widen(nir_channel(&b, v1, 1)));
+         acc = nir_iadd(&b, acc, widen(nir_channel(&b, v1, 2)));
+         if (mode == 0)
+            acc = nir_iadd(&b, acc, widen(nir_channel(&b, v1, 3)));
+
+         nir_store_agx(&b, sum_bits == 32 ? acc : nir_u2u32(&b, acc), out, idx,
+                       .format = PIPE_FORMAT_R32_UINT);
+
+         NIR_PASS(_, b.shader, nir_opt_copy_prop);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         bool changed = agx_nir_opt_u8x4_hsum(b.shader);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         nir_validate_shader(b.shader, "u8x4 hsum shared");
+
+         if (mode == 0) {
+            EXPECT_TRUE(changed);
+            EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 2u);
+
+            for (unsigned t = 0; t < 2; ++t) {
+               nir_shader *clone = nir_shader_clone(NULL, b.shader);
+               struct agx_shader_key key = {};
+               key.dev.chip = t == 0 ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+               key.dev.encoding = t == 0 ? AGX_ISA_ENCODING_AGX3B
+                                         : AGX_ISA_ENCODING_AGX3C;
+               key.no_preamble = true;
+               agx_preprocess_nir(clone);
+               struct agx_shader_part part = {};
+               EXPECT_TRUE(agx_compile_shader_nir(clone, &key, &part));
+               EXPECT_EQ(part.info.scratch_size, 0u);
+               free(part.binary);
+               ralloc_free(clone);
+            }
+         } else {
+            EXPECT_FALSE(changed);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(U8x4Hsum, RawPacked32BitWordByteSums)
+{
+   /* Test summing bytes from:
+    *  - a cross-block preamble word via extract_u8(w_pre, 0..3)
+    *  - both channels of an in-block vec2 32-bit load via (w >> 8*k) & 0xff
+    *    and (w >> 24) (verifying same-def multi-channel dominance ordering)
+    *  - a post-half_bitfield_extract unpack_32_2x16_split_x/y word */
+   nir_builder b = make_compute_shader("u8x4_hsum_raw_words");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *w_pre = nir_load_preamble(&b, 1, 32, .base = 10);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 0);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   {
+      nir_def *v2 =
+         nir_load_agx(&b, 2, 32, base, idx, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *wx = nir_channel(&b, v2, 0);
+      nir_def *wy = nir_channel(&b, v2, 1);
+      nir_def *w3 = nir_load_agx(&b, 1, 32, base, nir_iadd_imm(&b, idx, 8),
+                                 .format = PIPE_FORMAT_R32_UINT);
+
+      /* w_pre via extract_u8 (cross-block def). */
+      nir_def *acc = nir_extract_u8(&b, w_pre, nir_imm_int(&b, 0));
+      acc = nir_iadd(&b, acc, nir_extract_u8(&b, w_pre, nir_imm_int(&b, 1)));
+      acc = nir_iadd(&b, acc, nir_extract_u8(&b, w_pre, nir_imm_int(&b, 2)));
+      acc = nir_iadd(&b, acc, nir_extract_u8(&b, w_pre, nir_imm_int(&b, 3)));
+
+      /* wx and wy via shift+mask (same vec2 defining instr). */
+      for (nir_def *w : {wx, wy}) {
+         acc = nir_iadd(&b, acc, nir_iand_imm(&b, w, 0xff));
+         acc = nir_iadd(&b, acc, nir_iand_imm(&b, nir_ushr_imm(&b, w, 8), 0xff));
+         acc = nir_iadd(&b, acc, nir_iand_imm(&b, nir_ushr_imm(&b, w, 16), 0xff));
+         acc = nir_iadd(&b, acc, nir_ushr_imm(&b, w, 24));
+      }
+
+      /* w3 via post-half_bitfield_extract unpack_32_2x16_split_x/y. */
+      nir_def *q = nir_ushr_imm(&b, w3, 8);
+      acc = nir_iadd(&b, acc,
+                     nir_u2u32(&b, nir_iand_imm(&b, nir_unpack_32_2x16_split_x(&b, w3), 0xff)));
+      acc = nir_iadd(&b, acc,
+                     nir_u2u32(&b, nir_iand_imm(&b, nir_unpack_32_2x16_split_x(&b, q), 0xff)));
+      acc = nir_iadd(&b, acc,
+                     nir_u2u32(&b, nir_iand_imm(&b, nir_unpack_32_2x16_split_y(&b, w3), 0xff)));
+      acc = nir_iadd(&b, acc, nir_u2u32(&b, nir_unpack_32_2x16_split_y(&b, q)));
+
+      nir_store_agx(&b, acc, out, idx, .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, nif);
+
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "before raw word hsum");
+
+   ASSERT_TRUE(agx_nir_opt_u8x4_hsum(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after raw word hsum");
+
+   /* All 4 words collapse into 1 SWAR pair_sum with zero pack_32_4x8, zero
+    * extract_u8, and a single final unpack_32_2x16_split_x/y. */
+   EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 0u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_extract_u8), 0u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_x), 1u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 1u);
+
+   /* Verify idempotence and clean AGX3B/AGX3C compilation. */
+   EXPECT_FALSE(agx_nir_opt_u8x4_hsum(b.shader));
+   for (unsigned t = 0; t < 2; ++t) {
+      nir_shader *clone = nir_shader_clone(NULL, b.shader);
+      struct agx_shader_key key = {};
+      key.dev.chip = t == 0 ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+      key.dev.encoding = t == 0 ? AGX_ISA_ENCODING_AGX3B
+                                : AGX_ISA_ENCODING_AGX3C;
+      key.no_preamble = true;
+      agx_preprocess_nir(clone);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(clone, &key, &part));
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(clone);
+   }
+   ralloc_free(b.shader);
+}
+
+TEST(U8x4Hsum, RawWordByteCastAndMaskedArithmeticRightShift)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "raw_word_u2u8_and_ishr");
+   nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_def *w0 = nir_load_agx(&b, 1, 32, in, idx, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *w1 = nir_load_agx(&b, 1, 32, in, nir_iadd_imm(&b, idx, 1),
+                              .format = PIPE_FORMAT_R32_UINT);
+
+   /* w0: uint8_t(w >> 8*k) casts (u2u32(u2u8(ushr/ishr(w, 8*k)))). */
+   nir_def *s0 = nir_u2u32(&b, nir_u2u8(&b, w0));
+   s0 = nir_iadd(&b, s0, nir_u2u32(&b, nir_u2u8(&b, nir_ushr_imm(&b, w0, 8))));
+   s0 = nir_iadd(&b, s0, nir_u2u32(&b, nir_u2u8(&b, nir_ishr_imm(&b, w0, 16))));
+   s0 = nir_iadd(&b, s0, nir_u2u32(&b, nir_u2u8(&b, nir_ishr_imm(&b, w0, 24))));
+
+   /* w1: 16-bit masked u2u16(w >> 8*k) & 0xff and ishr-masked forms. */
+   nir_def *s1 = nir_u2u32(&b, nir_iand_imm(&b, nir_u2u16(&b, w1), 0xff));
+   s1 = nir_iadd(
+      &b, s1,
+      nir_u2u32(&b, nir_iand_imm(&b, nir_u2u16(&b, nir_ushr_imm(&b, w1, 8)), 0xff)));
+   s1 = nir_iadd(&b, s1, nir_iand_imm(&b, nir_ishr_imm(&b, w1, 16), 0xff));
+   s1 = nir_iadd(&b, s1, nir_iand_imm(&b, nir_ishr_imm(&b, w1, 24), 0xff));
+
+   nir_store_agx(&b, nir_iadd(&b, s0, s1), out, idx,
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before u2u8/ishr raw word hsum");
+   ASSERT_TRUE(agx_nir_opt_u8x4_hsum(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after u2u8/ishr raw word hsum");
+
+   EXPECT_EQ(count_alu(b.shader, nir_op_u2u8), 0u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_ishr), 0u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_x), 1u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 1u);
+   EXPECT_FALSE(agx_nir_opt_u8x4_hsum(b.shader));
+   ralloc_free(b.shader);
+
+   /* Negative control: unmasked ishr(w, 24) sign-extends bit 31 and must NOT
+    * match as unsigned byte 3. */
+   nir_builder bn = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "raw_word_unmasked_ishr_neg");
+   nir_def *nin = nir_load_preamble(&bn, 1, 64, .base = 0);
+   nir_def *nout = nir_load_preamble(&bn, 1, 64, .base = 4);
+   nir_def *nidx = nir_channel(&bn, nir_load_global_invocation_id(&bn, 32), 0);
+   nir_def *nw =
+      nir_load_agx(&bn, 1, 32, nin, nidx, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ns = nir_iand_imm(&bn, nw, 0xff);
+   ns = nir_iadd(&bn, ns, nir_iand_imm(&bn, nir_ushr_imm(&bn, nw, 8), 0xff));
+   ns = nir_iadd(&bn, ns, nir_iand_imm(&bn, nir_ushr_imm(&bn, nw, 16), 0xff));
+   ns = nir_iadd(&bn, ns, nir_ishr_imm(&bn, nw, 24));
+   nir_store_agx(&bn, ns, nout, nidx, .format = PIPE_FORMAT_R32_UINT);
+
+   EXPECT_FALSE(agx_nir_opt_u8x4_hsum(bn.shader));
+   ralloc_free(bn.shader);
+}
+
 } // namespace

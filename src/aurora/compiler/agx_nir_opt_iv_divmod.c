@@ -109,6 +109,15 @@ is_invariant_uniform_load(nir_scalar s, nir_intrinsic_op *op_out,
          *key_out = off + (uint64_t)s.comp * 4;
       return true;
    }
+   if (intr->intrinsic == nir_intrinsic_load_num_workgroups ||
+       intr->intrinsic == nir_intrinsic_load_workgroup_size ||
+       intr->intrinsic == nir_intrinsic_load_ray_launch_size) {
+      if (op_out)
+         *op_out = intr->intrinsic;
+      if (key_out)
+         *key_out = s.comp;
+      return true;
+   }
    return false;
 }
 
@@ -135,6 +144,62 @@ scalar_loop_invariant(nir_scalar s, nir_loop *loop, unsigned depth)
 }
 
 static bool
+divisor_is_hoistable(nir_scalar s, nir_loop *loop, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s) || def_dominates_preheader(s.def, loop) ||
+       is_invariant_uniform_load(s, NULL, NULL))
+      return true;
+   if (!depth || !nir_scalar_is_alu(s))
+      return false;
+
+   const nir_alu_instr *alu = nir_def_as_alu(s.def);
+   switch (alu->op) {
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_inot:
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+   case nir_op_ineg:
+   case nir_op_iabs:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_bcsel:
+   case nir_op_u2u32:
+   case nir_op_i2i32:
+   case nir_op_b2i32:
+      break;
+   default:
+      return false;
+   }
+
+   const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+   if (nsrcs == 0 || nsrcs > 3)
+      return false;
+   for (unsigned i = 0; i < nsrcs; ++i) {
+      if (nir_op_infos[alu->op].input_sizes[i] > 1)
+         return false;
+      if (!divisor_is_hoistable(nir_scalar_chase_alu_src(s, i), loop,
+                                depth - 1))
+         return false;
+   }
+   return true;
+}
+
+static bool
 same_divisor(nir_scalar a, nir_scalar b)
 {
    a = nir_scalar_chase_movs(a);
@@ -154,10 +219,33 @@ materialize_divisor_in_preheader(nir_builder *b_pre, nir_scalar div,
                                  nir_loop *loop)
 {
    div = nir_scalar_chase_movs(div);
+   if (nir_scalar_is_const(div))
+      return nir_imm_intN_t(b_pre, nir_scalar_as_uint(div), div.def->bit_size);
    if (def_dominates_preheader(div.def, loop))
       return nir_channel(b_pre, div.def, div.comp);
 
+   if (nir_scalar_is_alu(div)) {
+      nir_alu_instr *alu = nir_def_as_alu(div.def);
+      const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+      nir_def *srcs[3] = {NULL, NULL, NULL};
+      for (unsigned i = 0; i < nsrcs; ++i) {
+         srcs[i] = materialize_divisor_in_preheader(
+            b_pre, nir_scalar_chase_alu_src(div, i), loop);
+      }
+      if (nsrcs == 1)
+         return nir_build_alu1(b_pre, alu->op, srcs[0]);
+      if (nsrcs == 2)
+         return nir_build_alu2(b_pre, alu->op, srcs[0], srcs[1]);
+      return nir_build_alu3(b_pre, alu->op, srcs[0], srcs[1], srcs[2]);
+   }
+
    nir_intrinsic_instr *orig = nir_instr_as_intrinsic(nir_def_instr(div.def));
+   if (orig->intrinsic == nir_intrinsic_load_num_workgroups)
+      return nir_channel(b_pre, nir_load_num_workgroups(b_pre), div.comp);
+   if (orig->intrinsic == nir_intrinsic_load_workgroup_size)
+      return nir_channel(b_pre, nir_load_workgroup_size(b_pre), div.comp);
+   if (orig->intrinsic == nir_intrinsic_load_ray_launch_size)
+      return nir_channel(b_pre, nir_load_ray_launch_size(b_pre), div.comp);
    if (orig->intrinsic == nir_intrinsic_load_push_constant) {
       nir_scalar off = nir_scalar_resolved(orig->src[0].ssa, 0);
       nir_def *ld = nir_load_push_constant(
@@ -185,6 +273,162 @@ materialize_divisor_in_preheader(nir_builder *b_pre, nir_scalar div,
                                    orig->def.bit_size,
                                    .base = nir_intrinsic_base(orig));
    return nir_channel(b_pre, ld, div.comp);
+}
+
+static bool
+scalar_equal_pair(nir_scalar a, nir_scalar b)
+{
+   a = nir_scalar_chase_movs(a);
+   b = nir_scalar_chase_movs(b);
+   return a.def == b.def && a.comp == b.comp;
+}
+
+static struct hash_table *
+get_range_ht(struct hash_table **range_ht)
+{
+   if (!*range_ht)
+      *range_ht = _mesa_pointer_hash_table_create(NULL);
+   return *range_ht;
+}
+
+static bool
+cond_implies_nonneg(nir_shader *shader, struct hash_table **range_ht,
+                    nir_scalar cond, nir_scalar target, bool truth,
+                    unsigned depth)
+{
+   cond = nir_scalar_chase_movs(cond);
+   if (depth == 0 || !nir_scalar_is_alu(cond))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot) {
+      return cond_implies_nonneg(shader, range_ht,
+                                 nir_scalar_chase_alu_src(cond, 0), target,
+                                 !truth, depth - 1);
+   }
+   if ((truth && op == nir_op_iand) || (!truth && op == nir_op_ior)) {
+      return cond_implies_nonneg(shader, range_ht,
+                                 nir_scalar_chase_alu_src(cond, 0), target,
+                                 truth, depth - 1) ||
+             cond_implies_nonneg(shader, range_ht,
+                                 nir_scalar_chase_alu_src(cond, 1), target,
+                                 truth, depth - 1);
+   }
+
+   if (nir_op_infos[op].num_inputs != 2 ||
+       nir_op_infos[op].input_sizes[0] > 1 ||
+       nir_op_infos[op].input_sizes[1] > 1)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
+      return false;
+
+   switch (op) {
+   case nir_op_ige:
+      /* truth: s0 >= s1; !truth: s0 < s1 (s1 > s0) */
+      if (truth && scalar_equal_pair(s0, target) &&
+          ((nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 0) ||
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
+         return true;
+      if (!truth && scalar_equal_pair(s1, target) &&
+          ((nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= -1) ||
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s0) <=
+              INT32_MAX))
+         return true;
+      return false;
+
+   case nir_op_ilt:
+      /* truth: s0 < s1 (s1 > s0); !truth: s0 >= s1 */
+      if (truth && scalar_equal_pair(s1, target) &&
+          ((nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= -1) ||
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s0) <=
+              INT32_MAX))
+         return true;
+      if (!truth && scalar_equal_pair(s0, target) &&
+          ((nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 0) ||
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
+         return true;
+      return false;
+
+   case nir_op_ult:
+      if (truth && scalar_equal_pair(s0, target) &&
+          ((nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0x80000000u) ||
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
+         return true;
+      return false;
+
+   case nir_op_uge:
+      if (!truth && scalar_equal_pair(s0, target) &&
+          ((nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0x80000000u) ||
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
+         return true;
+      return false;
+
+   case nir_op_ieq:
+   case nir_op_ine: {
+      const bool is_eq = (op == nir_op_ieq) ? truth : !truth;
+      if (!is_eq)
+         return false;
+      return (scalar_equal_pair(s0, target) &&
+              nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+                 INT32_MAX) ||
+             (scalar_equal_pair(s1, target) &&
+              nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s0) <=
+                 INT32_MAX);
+   }
+
+   default:
+      return false;
+   }
+}
+
+/* True when a dominating `if` guard or range analysis proves 32-bit `target`
+ * is nonnegative (0 <= target <= INT32_MAX) at `block`. */
+static bool
+divisor_is_known_nonneg(nir_shader *shader, struct hash_table **range_ht,
+                        nir_scalar target, nir_block *block)
+{
+   target = nir_scalar_chase_movs(target);
+   if (target.def->bit_size != 32)
+      return false;
+   if (nir_unsigned_upper_bound(shader, get_range_ht(range_ht), target) <=
+       INT32_MAX)
+      return true;
+
+   for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node->parent);
+      bool in_then = false;
+      bool in_else = false;
+      foreach_list_typed(nir_cf_node, child, node, &nif->then_list) {
+         if (child == node) {
+            in_then = true;
+            break;
+         }
+      }
+      if (!in_then) {
+         foreach_list_typed(nir_cf_node, child, node, &nif->else_list) {
+            if (child == node) {
+               in_else = true;
+               break;
+            }
+         }
+      }
+      if (!in_then && !in_else)
+         continue;
+      if (cond_implies_nonneg(shader, range_ht,
+                              nir_scalar_resolved(nif->condition.ssa, 0),
+                              target, in_then, 6))
+         return true;
+   }
+   return false;
 }
 
 static void
@@ -247,7 +491,9 @@ struct unit_iv_loop {
    nir_block *header;
    nir_block *latch;
    nir_phi_instr *iv;
+   nir_scalar init;
    nir_scalar bound;
+   bool init_is_zero;
    bool is_unsigned_cmp;
    bool bottom_tested;
 };
@@ -256,10 +502,11 @@ struct unit_iv_loop {
  * preheader and latch), a single top exit `if (iv >= bound) break` (or
  * `if (!(iv < bound)) break`) or rotated bottom exit `if (iv_next >= bound)
  * break` (or `if (!(iv_next < bound)) break`) (signed or unsigned), and a
- * 32-bit header phi `iv` initialized to 0 and incremented by +1 on the back
- * edge. */
+ * 32-bit header phi `iv` initialized to a non-wrapping start value (0 or a
+ * preheader-dominating value) and incremented by +1 on the back edge. */
 static bool
-match_zero_unit_loop(nir_loop *loop, struct unit_iv_loop *out)
+match_unit_loop(nir_shader *shader, struct hash_table **range_ht,
+                nir_loop *loop, struct unit_iv_loop *out)
 {
    if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
       return false;
@@ -358,8 +605,24 @@ match_zero_unit_loop(nir_loop *loop, struct unit_iv_loop *out)
          continue;
 
       nir_scalar init_s = nir_scalar_resolved(init_src->src.ssa, 0);
-      if (!nir_scalar_is_const(init_s) || nir_scalar_as_uint(init_s) != 0)
-         continue;
+      const bool init_is_zero =
+         nir_scalar_is_const(init_s) && nir_scalar_as_uint(init_s) == 0;
+      if (!init_is_zero) {
+         if (!def_dominates_preheader(init_s.def, loop))
+            continue;
+         if (!is_unsigned_cmp) {
+            if (!divisor_is_known_nonneg(shader, range_ht, init_s, preheader))
+               continue;
+            if (bottom &&
+                nir_unsigned_upper_bound(shader, get_range_ht(range_ht),
+                                         init_s) >= INT32_MAX)
+               continue;
+         } else if (bottom &&
+                    nir_unsigned_upper_bound(shader, get_range_ht(range_ht),
+                                             init_s) >= UINT32_MAX) {
+            continue;
+         }
+      }
 
       /* Verify back_src == iv + 1 (and matches lhs for bottom-tested loops). */
       nir_scalar back_s = nir_scalar_resolved(back_src->src.ssa, 0);
@@ -386,7 +649,9 @@ match_zero_unit_loop(nir_loop *loop, struct unit_iv_loop *out)
          .header = header,
          .latch = latch,
          .iv = iv,
+         .init = init_s,
          .bound = rhs,
+         .init_is_zero = init_is_zero,
          .is_unsigned_cmp = is_unsigned_cmp,
          .bottom_tested = bottom,
       };
@@ -398,76 +663,10 @@ match_zero_unit_loop(nir_loop *loop, struct unit_iv_loop *out)
 
 /* --- Pass 2: Unit-stepped IV div/mod strength reduction --- */
 
-static bool
-scalar_equal_pair(nir_scalar a, nir_scalar b)
-{
-   a = nir_scalar_chase_movs(a);
-   b = nir_scalar_chase_movs(b);
-   return a.def == b.def && a.comp == b.comp;
-}
-
-/* True when a dominating `if` guard or range analysis proves 32-bit `target`
- * is nonnegative (0 <= target <= INT32_MAX) at `block`. */
-static bool
-divisor_is_known_nonneg(nir_shader *shader, struct hash_table *range_ht,
-                        nir_scalar target, nir_block *block)
-{
-   target = nir_scalar_chase_movs(target);
-   if (target.def->bit_size != 32)
-      return false;
-   if (nir_unsigned_upper_bound(shader, range_ht, target) <= INT32_MAX)
-      return true;
-
-   for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
-      if (node->parent->type != nir_cf_node_if)
-         continue;
-      nir_if *nif = nir_cf_node_as_if(node->parent);
-      bool in_then = false;
-      foreach_list_typed(nir_cf_node, child, node, &nif->then_list) {
-         if (child == node) {
-            in_then = true;
-            break;
-         }
-      }
-      nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
-      bool truth = in_then;
-      while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
-         cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
-         truth = !truth;
-      }
-      if (!nir_scalar_is_alu(cond))
-         continue;
-      const nir_op op = nir_scalar_alu_op(cond);
-      if (op != nir_op_ige && op != nir_op_ilt)
-         continue;
-      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
-      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
-      if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
-         continue;
-      if (op == nir_op_ige) {
-         /* truth: s0 >= s1; !truth: s0 < s1 (s1 > s0) */
-         if (truth && scalar_equal_pair(s0, target) &&
-             nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 0)
-            return true;
-         if (!truth && scalar_equal_pair(s1, target) &&
-             nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= -1)
-            return true;
-      } else {
-         /* ilt: truth: s0 < s1 (s1 > s0); !truth: s0 >= s1 */
-         if (truth && scalar_equal_pair(s1, target) &&
-             nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= -1)
-            return true;
-         if (!truth && scalar_equal_pair(s0, target) &&
-             nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 0)
-            return true;
-      }
-   }
-   return false;
-}
-
 struct divmod_group {
    nir_scalar divisor;
    bool is_unsigned;
+   bool needs_q;
    nir_phi_instr *q_phi;
    nir_phi_instr *r_phi;
    nir_def *d_def;
@@ -475,30 +674,93 @@ struct divmod_group {
    nir_def *zero;
 };
 
+static bool
+loop_has_int32_divmod(nir_loop *loop)
+{
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+            continue;
+         switch (alu->op) {
+         case nir_op_udiv:
+         case nir_op_umod:
+         case nir_op_idiv:
+         case nir_op_imod:
+         case nir_op_irem:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+cf_list_has_loop_with_int32_divmod(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_with_int32_divmod(&nif->then_list) ||
+             cf_list_has_loop_with_int32_divmod(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         if (loop_has_int32_divmod(nir_cf_node_as_loop(node)))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_iv_divmod(nir_shader *shader)
 {
    bool any = false;
-   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *range_ht = NULL;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_dominance);
-      bool progress = false;
+      if (!cf_list_has_loop_with_int32_divmod(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       struct util_dynarray loops;
       util_dynarray_init(&loops, NULL);
       collect_loops_rec(&impl->body, &loops);
 
+      if (util_dynarray_num_elements(&loops, nir_loop *) == 0) {
+         util_dynarray_fini(&loops);
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+      if (range_ht)
+         _mesa_hash_table_clear(range_ht, NULL);
+      bool progress = false;
+
       util_dynarray_foreach(&loops, nir_loop *, lp) {
          struct unit_iv_loop ul;
-         if (!match_zero_unit_loop(*lp, &ul))
+         if (!match_unit_loop(shader, &range_ht, *lp, &ul))
             continue;
 
-         /* For signed idiv/imod/irem, we need 0 <= iv <= INT32_MAX inside the
-          * loop body. A signed `<` exit (iv < bound) proves 0 <= iv < INT32_MAX
-          * unconditionally; an unsigned `<` exit proves it when bound <= INT32_MAX. */
+         /* For signed idiv/imod/irem, we need 0 <= iv <= INT32_MAX at every
+          * lowered site. A signed `<` exit (with init >= 0) proves it
+          * unconditionally; an unsigned `<` exit proves it after the top exit
+          * when bound <= INT32_MAX, while ul.header (which runs before the top
+          * exit) and bottom-tested loops also require init <= INT32_MAX. */
+         const bool init_nonneg_signed =
+            ul.init_is_zero ||
+            divisor_is_known_nonneg(shader, &range_ht, ul.init, ul.preheader);
          const bool iv_nonneg_signed =
             !ul.is_unsigned_cmp ||
-            nir_unsigned_upper_bound(shader, range_ht, ul.bound) <= INT32_MAX;
+            (nir_unsigned_upper_bound(shader, get_range_ht(&range_ht),
+                                      ul.bound) <= INT32_MAX &&
+             (!ul.bottom_tested || init_nonneg_signed));
 
          /* Collect matching div/mod instructions inside `ul.loop`. */
          struct util_dynarray targets;
@@ -518,7 +780,10 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
                   (op == nir_op_idiv || op == nir_op_imod || op == nir_op_irem);
                if (!is_u && !is_s)
                   continue;
-               if (is_s && !iv_nonneg_signed)
+               if (is_s &&
+                   (!iv_nonneg_signed ||
+                    (block == ul.header && !ul.bottom_tested &&
+                     ul.is_unsigned_cmp && !init_nonneg_signed)))
                   continue;
 
                nir_scalar num = nir_scalar_resolved(alu->src[0].src.ssa,
@@ -529,8 +794,7 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
                   continue;
                /* Leave compile-time constant divisors to nir_opt_idiv_const. */
                if (nir_scalar_is_const(div) ||
-                   (!def_dominates_preheader(div.def, ul.loop) &&
-                    !is_invariant_uniform_load(div, NULL, NULL)))
+                   !divisor_is_hoistable(div, ul.loop, 6))
                   continue;
 
                util_dynarray_append(&targets, alu);
@@ -545,11 +809,117 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
          struct divmod_group groups[8];
          unsigned ngroups = 0;
 
+         /* Pre-create group metadata so we know whether each group needs q_phi
+          * and share one group when signed & unsigned ops use the same
+          * provably-nonnegative divisor. */
+         util_dynarray_foreach(&targets, nir_alu_instr *, alup) {
+            nir_alu_instr *alu = *alup;
+            const nir_op op = alu->op;
+            const bool is_u = (op == nir_op_udiv || op == nir_op_umod);
+            const bool needs_q = (op == nir_op_udiv || op == nir_op_idiv);
+            nir_scalar div = nir_scalar_resolved(alu->src[1].src.ssa,
+                                                 alu->src[1].swizzle[0]);
+            const bool eff_u =
+               is_u || divisor_is_known_nonneg(shader, &range_ht, div, ul.header);
+
+            struct divmod_group *grp = NULL;
+            for (unsigned g = 0; g < ngroups; ++g) {
+               if (groups[g].is_unsigned == eff_u &&
+                   same_divisor(groups[g].divisor, div)) {
+                  grp = &groups[g];
+                  break;
+               }
+            }
+            if (!grp) {
+               if (ngroups >= ARRAY_SIZE(groups))
+                  continue;
+               grp = &groups[ngroups++];
+               memset(grp, 0, sizeof(*grp));
+               grp->divisor = div;
+               grp->is_unsigned = eff_u;
+            }
+            grp->needs_q |= needs_q;
+         }
+
          nir_builder b_pre =
             nir_builder_at(nir_after_block_before_jump(ul.preheader));
          nir_builder b_latch =
             nir_builder_at(nir_after_block_before_jump(ul.latch));
          nir_builder b_use = nir_builder_create(impl);
+
+         for (unsigned g = 0; g < ngroups; ++g) {
+            struct divmod_group *grp = &groups[g];
+            grp->zero = nir_imm_int(&b_pre, 0);
+            grp->d_def =
+               materialize_divisor_in_preheader(&b_pre, grp->divisor, ul.loop);
+
+            nir_def *abs_d = grp->d_def;
+            nir_def *q_step = NULL;
+            grp->d_neg = NULL;
+            if (!grp->is_unsigned) {
+               grp->d_neg = nir_ilt_imm(&b_pre, grp->d_def, 0);
+               abs_d = nir_bcsel(&b_pre, grp->d_neg,
+                                 nir_ineg(&b_pre, grp->d_def), grp->d_def);
+               if (grp->needs_q) {
+                  q_step = nir_bcsel(&b_pre, grp->d_neg,
+                                     nir_imm_int(&b_pre, -1),
+                                     nir_imm_int(&b_pre, 1));
+               }
+            }
+
+            nir_def *q_init = grp->zero;
+            nir_def *r_init = grp->zero;
+            if (!ul.init_is_zero) {
+               if (nir_scalar_is_const(ul.init) &&
+                   nir_scalar_as_uint(ul.init) == 1) {
+                  if (grp->needs_q) {
+                     nir_def *q1_mag =
+                        nir_b2i32(&b_pre, nir_ieq_imm(&b_pre, abs_d, 1));
+                     q_init = grp->d_neg
+                                 ? nir_bcsel(&b_pre, grp->d_neg,
+                                             nir_ineg(&b_pre, q1_mag), q1_mag)
+                                 : q1_mag;
+                  }
+                  r_init = nir_b2i32(&b_pre, nir_ine_imm(&b_pre, abs_d, 1));
+               } else {
+                  nir_def *init_def =
+                     nir_channel(&b_pre, ul.init.def, ul.init.comp);
+                  if (grp->needs_q) {
+                     nir_def *q_mag = nir_udiv(&b_pre, init_def, abs_d);
+                     q_init = grp->d_neg
+                                 ? nir_bcsel(&b_pre, grp->d_neg,
+                                             nir_ineg(&b_pre, q_mag), q_mag)
+                                 : q_mag;
+                  }
+                  r_init = nir_umod(&b_pre, init_def, abs_d);
+               }
+            }
+
+            nir_phi_instr *r_phi = nir_phi_instr_create(shader);
+            nir_def_init(&r_phi->instr, &r_phi->def, 1, 32);
+            nir_phi_instr_add_src(r_phi, ul.preheader, r_init);
+
+            nir_def *r1 = nir_iadd_imm(&b_latch, &r_phi->def, 1);
+            nir_def *wrap = nir_ieq(&b_latch, r1, abs_d);
+            nir_def *r_next = nir_bcsel(&b_latch, wrap, grp->zero, r1);
+            nir_phi_instr_add_src(r_phi, ul.latch, r_next);
+            nir_instr_insert(nir_before_block(ul.header), &r_phi->instr);
+            grp->r_phi = r_phi;
+
+            if (grp->needs_q) {
+               nir_phi_instr *q_phi = nir_phi_instr_create(shader);
+               nir_def_init(&q_phi->instr, &q_phi->def, 1, 32);
+               nir_phi_instr_add_src(q_phi, ul.preheader, q_init);
+
+               nir_def *q_inc = q_step ? nir_iadd(&b_latch, &q_phi->def, q_step)
+                                       : nir_iadd_imm(&b_latch, &q_phi->def, 1);
+               nir_def *q_next =
+                  nir_bcsel(&b_latch, wrap, q_inc, &q_phi->def);
+               nir_phi_instr_add_src(q_phi, ul.latch, q_next);
+               nir_instr_insert(nir_before_block(ul.header), &q_phi->instr);
+               grp->q_phi = q_phi;
+            }
+         }
 
          util_dynarray_foreach(&targets, nir_alu_instr *, alup) {
             nir_alu_instr *alu = *alup;
@@ -557,74 +927,28 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
             const bool is_u = (op == nir_op_udiv || op == nir_op_umod);
             nir_scalar div = nir_scalar_resolved(alu->src[1].src.ssa,
                                                  alu->src[1].swizzle[0]);
+            const bool eff_u =
+               is_u || divisor_is_known_nonneg(shader, &range_ht, div, ul.header);
 
             struct divmod_group *grp = NULL;
             for (unsigned g = 0; g < ngroups; ++g) {
-               if (groups[g].is_unsigned == is_u &&
+               if (groups[g].is_unsigned == eff_u &&
                    same_divisor(groups[g].divisor, div)) {
                   grp = &groups[g];
                   break;
                }
             }
-
-            if (!grp) {
-               if (ngroups >= ARRAY_SIZE(groups))
-                  continue;
-               grp = &groups[ngroups++];
-               grp->divisor = div;
-               grp->is_unsigned = is_u;
-               grp->zero = nir_imm_int(&b_pre, 0);
-               grp->d_def =
-                  materialize_divisor_in_preheader(&b_pre, div, ul.loop);
-
-               nir_def *abs_d = grp->d_def;
-               nir_def *q_step = NULL;
-               grp->d_neg = NULL;
-               if (!is_u &&
-                   !divisor_is_known_nonneg(shader, range_ht, div, ul.header)) {
-                  grp->d_neg = nir_ilt_imm(&b_pre, grp->d_def, 0);
-                  abs_d = nir_bcsel(&b_pre, grp->d_neg,
-                                    nir_ineg(&b_pre, grp->d_def), grp->d_def);
-                  q_step = nir_bcsel(&b_pre, grp->d_neg,
-                                     nir_imm_int(&b_pre, -1),
-                                     nir_imm_int(&b_pre, 1));
-               }
-
-               nir_phi_instr *q_phi = nir_phi_instr_create(shader);
-               nir_def_init(&q_phi->instr, &q_phi->def, 1, 32);
-               nir_phi_instr_add_src(q_phi, ul.preheader, grp->zero);
-
-               nir_phi_instr *r_phi = nir_phi_instr_create(shader);
-               nir_def_init(&r_phi->instr, &r_phi->def, 1, 32);
-               nir_phi_instr_add_src(r_phi, ul.preheader, grp->zero);
-
-               nir_def *r1 = nir_iadd_imm(&b_latch, &r_phi->def, 1);
-               nir_def *wrap = nir_ieq(&b_latch, r1, abs_d);
-               nir_def *r_next = nir_bcsel(&b_latch, wrap, grp->zero, r1);
-               nir_def *q_inc = q_step ? nir_iadd(&b_latch, &q_phi->def, q_step)
-                                       : nir_iadd_imm(&b_latch, &q_phi->def, 1);
-               nir_def *q_next =
-                  nir_bcsel(&b_latch, wrap, q_inc, &q_phi->def);
-
-               nir_phi_instr_add_src(q_phi, ul.latch, q_next);
-               nir_phi_instr_add_src(r_phi, ul.latch, r_next);
-
-               nir_instr_insert(nir_before_block(ul.header), &q_phi->instr);
-               nir_instr_insert(nir_before_block(ul.header), &r_phi->instr);
-
-               grp->q_phi = q_phi;
-               grp->r_phi = r_phi;
-            }
+            if (!grp)
+               continue;
 
             b_use.cursor = nir_before_instr(&alu->instr);
-            nir_def *q = &grp->q_phi->def;
             nir_def *r = &grp->r_phi->def;
             nir_def *res = NULL;
 
             switch (op) {
             case nir_op_udiv:
             case nir_op_idiv:
-               res = q;
+               res = &grp->q_phi->def;
                break;
             case nir_op_umod:
             case nir_op_irem:
@@ -660,7 +984,8 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
       }
    }
 
-   _mesa_hash_table_destroy(range_ht, NULL);
+   if (range_ht)
+      _mesa_hash_table_destroy(range_ht, NULL);
 
    if (any) {
       NIR_PASS(_, shader, nir_opt_copy_prop);

@@ -634,6 +634,34 @@ test_vertex_inline_imm_programs(void)
          AGX_CHIP_G17P, &desc, valid_half, NULL, 1, &bad_prog));
    }
 
+   /* G18G (AGX3D) inline-imm vertex program generates canonical G17G form
+    * with ldimm offsets before the state prefix and refuses scratch shaders. */
+   {
+      const struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = UINT64_C(0x10000100000),
+         .shader_va = UINT64_C(0x10000200480),
+         .shader_binary_size = 128,
+         .nr_gprs = 16,
+         .compiler_d_valid = true,
+         .compiler_d = 32,
+      };
+      const uint16_t halfs[3] = {8, 10, 128};
+      const uint32_t init_vals[3] = {0x00010000u, 0x00010000u, 0x3f800000u};
+      struct agx3_inline_imm_program prog;
+      CHECK(agx3_g17g_vertex_inline_imm_program_generate(
+         AGX_CHIP_G18G, &desc, halfs, init_vals, 3, &prog));
+      CHECK(prog.dword_count == 3);
+      for (unsigned i = 0; i < 3; ++i)
+         CHECK(prog.ldimm_offset[i] == 8u * i);
+
+      /* Scratch-bearing G18G vertex shaders are refused by inline-imm. */
+      struct agx3_g17p_graphics_program_desc bad_desc = desc;
+      bad_desc.scratch_size = 64;
+      struct agx3_inline_imm_program bad_prog;
+      CHECK(!agx3_g17g_vertex_inline_imm_program_generate(
+         AGX_CHIP_G18G, &bad_desc, halfs, init_vals, 3, &bad_prog));
+   }
+
    return 0;
 }
 

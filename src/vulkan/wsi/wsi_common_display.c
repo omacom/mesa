@@ -186,6 +186,9 @@ typedef struct wsi_display_connector {
    uint32_t                     property[CONNECTOR_PROPERTY_MAX];
    uint32_t                     crtc_property[CRTC_PROPERTY_MAX];
    uint32_t                     plane_property[PLANE_PROPERTY_MAX];
+   bool                         black_background;
+   uint32_t                     opaque_blend_property;
+   uint64_t                     opaque_blend_value;
    uint32_t                     colorspace_enum[COLORSPACE_ENUM_MAX];
    uint64_t                     color_outcome_serial;
 #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
@@ -318,6 +321,29 @@ wsi_display_parse_edid(struct wsi_display_connector *connector, drmModePropertyB
 #endif
 }
 
+/* KHR_display exposes only opaque composition. Prefer ignoring pixel alpha.
+ * On a full-screen primary plane over black, pre-multiplied blending also
+ * gives src.rgb + (1 - src.a) * 0. Coverage would multiply RGB by src.a.
+ */
+bool
+wsi_display_select_opaque_blend(const drmModePropertyRes *prop,
+                                bool black_background, uint64_t *value)
+{
+   bool found = false;
+   for (int i = 0; i < prop->count_enums; i++) {
+      const struct drm_mode_property_enum *mode = &prop->enums[i];
+      if (!strcmp(mode->name, "None")) {
+         *value = mode->value;
+         return true;
+      }
+      if (black_background && !strcmp(mode->name, "Pre-multiplied")) {
+         *value = mode->value;
+         found = true;
+      }
+   }
+   return found;
+}
+
 /**
  * Creates the mapping from our property enums to the KMS property ID for that
  * property associated with the object.
@@ -357,13 +383,19 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props,
     * verification at the bottom.
     */
    if (type == DRM_MODE_OBJECT_CRTC) {
+      /* Without BACKGROUND_COLOR, KMS specifies a black background. */
+      connector->black_background = true;
       prop_id[GAMMA_LUT] = -1;
       prop_id[DEGAMMA_LUT] = -1;
       prop_id[CTM] = -1;
+   } else if (type == DRM_MODE_OBJECT_PLANE) {
+      connector->opaque_blend_property = 0;
    } else if (type == DRM_MODE_OBJECT_CONNECTOR) {
       prop_id[HDR_OUTPUT_METADATA] = -1;
       prop_id[Colorspace] = -1;
    }
+
+   bool opaque_plane = true;
 
    /* Walk the list of properties seeing if their names match one of the
     * properties we care about controlling.
@@ -377,6 +409,10 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props,
                *oom_out = true;
             return false;
          }
+         if (type == DRM_MODE_OBJECT_CRTC)
+            connector->black_background = false;
+         if (type == DRM_MODE_OBJECT_PLANE)
+            opaque_plane = false;
          if (transient_err_out)
             *transient_err_out = true;
          continue;
@@ -397,6 +433,8 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props,
          PROPERTY(GAMMA_LUT);
          PROPERTY(DEGAMMA_LUT);
          PROPERTY(CTM);
+         if (!strcmp(prop->name, "BACKGROUND_COLOR"))
+            connector->black_background = false;
          break;
       case DRM_MODE_OBJECT_PLANE:
          PROPERTY(FB_ID);
@@ -409,6 +447,12 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props,
          PROPERTY(SRC_Y);
          PROPERTY(SRC_W);
          PROPERTY(SRC_H);
+         if (!strcmp(prop->name, "alpha") && prop_values[p] != UINT16_MAX)
+            opaque_plane = false;
+         if (!strcmp(prop->name, "pixel blend mode") &&
+             wsi_display_select_opaque_blend(prop, connector->black_background,
+                                             &connector->opaque_blend_value))
+            connector->opaque_blend_property = props[p];
          break;
       }
 #undef PROPERTY
@@ -439,6 +483,9 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props,
 
       drmModeFreeProperty(prop);
    }
+
+   if (type == DRM_MODE_OBJECT_PLANE && !opaque_plane)
+      connector->opaque_blend_property = 0;
 
    /* verify that all required properties were found */
    for (int i = 0; i < prop_count; i++) {
@@ -527,6 +574,7 @@ struct wsi_display_swapchain {
    struct wsi_swapchain            base;
    struct wsi_display              *wsi;
    VkIcdSurfaceDisplay             *surface;
+   bool                            use_alpha_format;
    uint64_t                        flip_sequence;
    VkResult                        status;
 
@@ -1523,6 +1571,7 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
 struct wsi_display_surface_format {
    VkSurfaceFormatKHR surface_format;
    uint32_t           drm_format;
+   uint32_t           alpha_format;
 };
 
 static const struct wsi_display_surface_format
@@ -1546,28 +1595,32 @@ static const struct wsi_display_surface_format
          .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
-      .drm_format = DRM_FORMAT_XBGR2101010
+      .drm_format = DRM_FORMAT_XBGR2101010,
+      .alpha_format = DRM_FORMAT_ABGR2101010,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
       },
-      .drm_format = DRM_FORMAT_XBGR2101010
+      .drm_format = DRM_FORMAT_XBGR2101010,
+      .alpha_format = DRM_FORMAT_ABGR2101010,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_A2R10G10B10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
-      .drm_format = DRM_FORMAT_XRGB2101010
+      .drm_format = DRM_FORMAT_XRGB2101010,
+      .alpha_format = DRM_FORMAT_ARGB2101010,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_A2R10G10B10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
       },
-      .drm_format = DRM_FORMAT_XRGB2101010
+      .drm_format = DRM_FORMAT_XRGB2101010,
+      .alpha_format = DRM_FORMAT_ARGB2101010,
    },
    {
       .surface_format = {
@@ -1588,14 +1641,16 @@ static const struct wsi_display_surface_format
          .format = VK_FORMAT_R16G16B16A16_SFLOAT,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
-      .drm_format = DRM_FORMAT_XBGR16161616F
+      .drm_format = DRM_FORMAT_XBGR16161616F,
+      .alpha_format = DRM_FORMAT_ABGR16161616F,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_R16G16B16A16_SFLOAT,
          .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
       },
-      .drm_format = DRM_FORMAT_XBGR16161616F
+      .drm_format = DRM_FORMAT_XBGR16161616F,
+      .alpha_format = DRM_FORMAT_ABGR16161616F,
    },
 };
 
@@ -1620,40 +1675,59 @@ get_sorted_vk_formats(struct wsi_device *wsi_device, VkSurfaceFormatKHR *sorted_
 static bool
 wsi_display_setup_crtc(wsi_display_connector *connector);
 
+uint32_t
+wsi_display_select_drm_format(VkSurfaceFormatKHR format,
+                              const uint32_t *formats, uint32_t count,
+                              bool allow_alpha, bool *use_alpha)
+{
+   *use_alpha = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(available_surface_formats); i++) {
+      const struct wsi_display_surface_format *candidate = &available_surface_formats[i];
+      if (format.format != candidate->surface_format.format ||
+          format.colorSpace != candidate->surface_format.colorSpace)
+         continue;
+
+      bool has_alpha = false;
+      for (uint32_t j = 0; j < count; j++) {
+         if (formats[j] == candidate->drm_format)
+            return candidate->drm_format;
+         if (formats[j] == candidate->alpha_format)
+            has_alpha = true;
+      }
+
+      if (allow_alpha && candidate->alpha_format && has_alpha) {
+         *use_alpha = true;
+         return candidate->alpha_format;
+      }
+      break;
+   }
+
+   return DRM_FORMAT_INVALID;
+}
+
+static uint32_t
+select_surface_format(wsi_display_connector *connector, VkSurfaceFormatKHR format,
+                      bool *use_alpha)
+{
+   if (format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+       !connector->metadata.supports_st2084)
+      return DRM_FORMAT_INVALID;
+
+   return wsi_display_select_drm_format(format, connector->formats,
+                                        connector->count_formats,
+                                        connector->opaque_blend_property != 0,
+                                        use_alpha);
+}
+
 static bool
 surface_format_supported(VkIcdSurfaceBase *icd_surface, VkSurfaceFormatKHR surface_format)
 {
    VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *) icd_surface;
    wsi_display_mode *mode = wsi_display_mode_from_handle(surface->displayMode);
-   uint32_t i, drm_format = DRM_FORMAT_INVALID;
+   bool use_alpha;
 
-   for (i = 0; i < ARRAY_SIZE(available_surface_formats); i++) {
-      if (surface_format.format == available_surface_formats[i].surface_format.format &&
-          surface_format.colorSpace == available_surface_formats[i].surface_format.colorSpace) {
-         drm_format = available_surface_formats[i].drm_format;
-         break;
-      }
-   }
-
-   assert(i != ARRAY_SIZE(available_surface_formats));
-
-   if (!wsi_display_setup_crtc(mode->connector))
-      return false;
-
-   for (i = 0; i < mode->connector->count_formats; i++) {
-      if (mode->connector->formats[i] == drm_format)
-         break;
-   }
-   if (i == mode->connector->count_formats)
-      return false;
-
-   if (surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-      return true;
-
-   if (surface_format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
-      return mode->connector->metadata.supports_st2084;
-
-   return false;
+   return wsi_display_setup_crtc(mode->connector) &&
+          select_surface_format(mode->connector, surface_format, &use_alpha) != DRM_FORMAT_INVALID;
 }
 
 static VkResult
@@ -3081,6 +3155,13 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
       connector->color_outcome_serial = image->chain->color_outcome_serial;
    }
 
+   if (image->chain->use_alpha_format) {
+      ret = drmModeAtomicAddProperty(req, plane_id, connector->opaque_blend_property,
+                                     connector->opaque_blend_value);
+      if (ret < 0)
+         goto out;
+   }
+
    const uint32_t *prop = connector->plane_property;
    drmModeAtomicAddProperty(req, plane_id, prop[FB_ID], image->fb_id);
    drmModeAtomicAddProperty(req, plane_id, prop[CRTC_ID], crtc_id);
@@ -3499,19 +3580,8 @@ wsi_display_surface_create_swapchain(
 
    assert(create_info->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
 
-   uint32_t drm_format = 0;
-
-   for (unsigned i = 0; i < ARRAY_SIZE(available_surface_formats); i++) {
-      if (create_info->imageFormat == available_surface_formats[i].surface_format.format &&
-          create_info->imageColorSpace == available_surface_formats[i].surface_format.colorSpace) {
-         drm_format = available_surface_formats[i].drm_format;
-         break;
-      }
-   }
-
-   /* the application provided an invalid format, bail */
-   if (drm_format == 0)
-      return VK_ERROR_DEVICE_LOST;
+   if (create_info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+      return VK_ERROR_INITIALIZATION_FAILED;
 
    const unsigned num_images = create_info->minImageCount;
    struct wsi_display_swapchain *chain =
@@ -3543,6 +3613,17 @@ wsi_display_surface_create_swapchain(
       wsi_display_setup_connector(display_mode->connector, display_mode);
    if (result != VK_SUCCESS)
       goto fail_cond_destroy;
+
+   const VkSurfaceFormatKHR format = {
+      .format = create_info->imageFormat,
+      .colorSpace = create_info->imageColorSpace,
+   };
+   uint32_t drm_format = select_surface_format(display_mode->connector, format,
+                                               &chain->use_alpha_format);
+   if (drm_format == DRM_FORMAT_INVALID) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      goto fail_cond_destroy;
+   }
 
    uint32_t num_modifiers = 0;
    const uint64_t *modifiers = NULL;

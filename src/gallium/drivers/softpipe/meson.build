@@ -71,3 +71,17 @@ driver_softpipe = declare_dependency(
   compile_args : '-DGALLIUM_SOFTPIPE',
   link_with : libsoftpipe
 )
+
+if with_tests
+  test(
+    'softpipe_tex_cache_test',
+    executable(
+      'softpipe_tex_cache_test',
+      'sp_tex_cache_test.c',
+      include_directories : [inc_gallium_aux, inc_gallium, inc_gallium_winsys, inc_include, inc_src],
+      link_with : [libsoftpipe, libws_null, libgallium, libgalliumvl_stub],
+      dependencies : [idep_nir, idep_mesautil, dep_llvm, dep_m, dep_thread, dep_dl],
+    ),
+    suite : ['softpipe'],
+  )
+endif

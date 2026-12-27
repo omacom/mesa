@@ -283,6 +283,52 @@ check_shim_paths(void)
       pipe_resource_reference(&tex3d, NULL);
       pipe_resource_reference(&pbo, NULL);
       pipe_resource_reference(&tex, NULL);
+   } else if (agx_chip_g17_m5(dev->chip)) {
+      CHECK(pctx->image_copy_buffer != NULL);
+      CHECK(screen->shader_caps[MESA_SHADER_VERTEX].max_texture_samplers ==
+            PIPE_MAX_SAMPLERS);
+      CHECK(screen->shader_caps[MESA_SHADER_FRAGMENT].max_texture_samplers ==
+            PIPE_MAX_SAMPLERS);
+      CHECK(screen->shader_caps[MESA_SHADER_COMPUTE].max_texture_samplers ==
+            PIPE_MAX_SAMPLERS);
+
+      struct pipe_resource buf_templ = {
+         .target = PIPE_BUFFER,
+         .format = PIPE_FORMAT_R8_UNORM,
+         .width0 = 64 * 64 * 2 * 4,
+         .height0 = 1,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *pbo = screen->resource_create(screen, &buf_templ);
+      CHECK(pbo != NULL);
+
+      struct pipe_resource tex3d_templ = {
+         .target = PIPE_TEXTURE_3D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 2,
+         .array_size = 1,
+         .last_level = 0,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE,
+      };
+      struct pipe_resource *tex3d = screen->resource_create(screen, &tex3d_templ);
+      CHECK(tex3d != NULL);
+      CHECK(agx_resource(tex3d)->layout.tiling == AIL_TILING_GPU);
+      CHECK(!agx_resource(tex3d)->layout.compressed);
+      struct pipe_box box3d = {.width = 64, .height = 64, .depth = 2};
+      pctx->image_copy_buffer(pctx, tex3d, pbo, 0, 64 * 4, 64 * 64 * 4, 0, &box3d);
+      CHECK(ctx->batch != NULL && agx_batch_is_compute(ctx->batch));
+      CHECK(!ctx->batch->native_rejected);
+      CHECK(ctx->batch->cdm.current >
+            (uint8_t *)agx_bo_map(ctx->batch->cdm.bo));
+      CHECK(agx_resource_valid(agx_resource(tex3d), 0));
+
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&tex3d, NULL);
+      pipe_resource_reference(&pbo, NULL);
    }
 
    pctx->destroy(pctx);

@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_shader.h"
 #include "aurora/compiler/agx_compiler.h"
@@ -73,7 +74,7 @@ lower_for_agx_passes(nir_shader *s, struct hk_descriptor_set_layout *layout)
    NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_ssbo,
             hk_buffer_addr_format(
                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false,
-               true));
+               true, false));
    NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_ubo,
             hk_ubo_addr_format(
                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT));
@@ -287,9 +288,105 @@ check_ssbo_addr_format_matches_descriptor_gen(void)
 
    const nir_address_format g18_fmt = hk_buffer_addr_format(
       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false,
-      hk_ssbo_addr_has_map(AGX_CHIP_G18G));
+      hk_ssbo_addr_has_map(AGX_CHIP_G18G), false);
    CHECK(g18_fmt == nir_address_format_64bit_global_32bit_offset_map);
    CHECK(nir_address_format_num_components(g18_fmt) == 5);
+
+   CHECK(hk_buffer_addr_format(
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false, true,
+            true) == nir_address_format_64bit_global_64bit_offset);
+   CHECK(hk_buffer_addr_format(
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+            false, true, true) ==
+         nir_address_format_64bit_bounded_global_64bit_offset);
+   CHECK(hk_buffer_addr_format(
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, true, false,
+            true) == nir_address_format_64bit_bounded_global_64bit_offset);
+}
+
+static void
+check_ssbo_64bit_indexing_array_length(void)
+{
+   const VkPipelineRobustnessBufferBehaviorEXT behaviors[] = {
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+   };
+
+   for (unsigned bi = 0; bi < ARRAY_SIZE(behaviors); bi++) {
+      for (unsigned null_desc = 0; null_desc < 2; null_desc++) {
+         for (unsigned len_bits = 32; len_bits <= 64; len_bits += 32) {
+            struct hk_descriptor_set_layout *layout =
+               make_layout(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            layout->binding[0].stride = sizeof(struct hk_storage_buffer_address);
+
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options,
+               "hk-ssbo-64bit-array-length");
+            b.shader->info.shader_64bit_indexing = true;
+
+            nir_def *idx = nir_vulkan_resource_index(
+               &b, 4, 64, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+               .desc_type = nir_descriptor_type_storage_buffer,
+               .resource_type = nir_resource_type_read_write_storage_buffer);
+            nir_def *desc = nir_load_vulkan_descriptor(
+               &b, 4, 64, idx,
+               .desc_type = nir_descriptor_type_storage_buffer);
+            nir_deref_instr *root = nir_build_deref_cast(
+               &b, desc, nir_var_mem_ssbo,
+               glsl_array_type(glsl_uint_type(), 0, 4), 4);
+            nir_def *len = nir_deref_buffer_array_length(
+               &b, len_bits, &root->def, .access = 0);
+            nir_def *out =
+               len_bits == 64 ? len : nir_u2u64(&b, len);
+            nir_store_global(&b, out, nir_imm_int64(&b, 0x200000),
+                             .align_mul = 8);
+
+            struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+            rs.storage_buffers = behaviors[bi];
+            rs.null_storage_buffer_descriptor = null_desc != 0;
+            rs.shader_64bit_indexing = true;
+
+            struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+            CHECK(hk_nir_lower_descriptors(b.shader, &rs, 1, layouts, false,
+                                           false, 0, true, false, false, false,
+                                           false, false, false));
+
+            const nir_address_format fmt = hk_buffer_addr_format(
+               behaviors[bi], null_desc != 0, true, true);
+            NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo, fmt);
+            NIR_PASS(_, b.shader, nir_opt_constant_folding);
+            NIR_PASS(_, b.shader, nir_opt_dce);
+            nir_validate_shader(b.shader, "64bit ssbo array length");
+
+            bool saw_size64_load = false;
+            nir_foreach_function_impl(impl, b.shader) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if ((intr->intrinsic == nir_intrinsic_load_global_constant_offset ||
+                          intr->intrinsic == nir_intrinsic_load_global_constant_bounded) &&
+                         intr->def.bit_size == 64 &&
+                         nir_src_is_const(intr->src[1]) &&
+                         nir_src_as_uint(intr->src[1]) ==
+                            offsetof(struct hk_storage_buffer_address, size64)) {
+                        saw_size64_load = true;
+                     }
+                     if (intr->intrinsic == nir_intrinsic_store_global) {
+                        CHECK(intr->src[0].ssa->bit_size == 64);
+                     }
+                  }
+               }
+            }
+            CHECK(saw_size64_load);
+
+            ralloc_free(b.shader);
+            free(layout);
+         }
+      }
+   }
 }
 
 
@@ -955,7 +1052,7 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
       CHECK(hk_nir_lower_descriptors_ex(
          b.shader, &vk_robustness_disabled, 1, layouts, false, false, false,
          false, 0, false, false, false, false, false, false, false,
-         cases[i].soft_fault));
+         cases[i].soft_fault, false, false));
 
       unsigned tagged_descs = 0;
       nir_foreach_block(blk, b.impl) {
@@ -1071,6 +1168,7 @@ main(int argc, char **argv)
    check_zero_array_clamp();
    check_ssbo_binding_size_wrap();
    check_ssbo_addr_format_matches_descriptor_gen();
+   check_ssbo_64bit_indexing_array_length();
    const VkDescriptorBindingFlags pb = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
    check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, 0, 0);
    check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, 0, 0);

@@ -17,9 +17,10 @@
  * The algorithm walks the shader backwards and:
  * - marks sources of non-removable instructions as live
  * - if an instruction is live, mark all its sources as live as well
- * - if a loop header phi source is marked as live and the source is not in
- *   the block preceding the loop, the loop is walked backwards again
- *   (beucase the phi source is likely after the phi)
+ * - if a loop header phi source is marked as live and the source is not from
+ *   the loop preheader, push its defining instruction onto a back-edge
+ *   worklist drained once at the outermost loop to mark transitive live defs
+ *   without rescanning the entire loop body
  *
  * Why looking only at the number of uses of each instruction doesn't work:
  * There could be a loop in the def-use graph where every instructions has
@@ -38,6 +39,7 @@
  */
 
 #include "nir.h"
+#include "util/u_dynarray.h"
 
 static inline bool
 is_def_live(const nir_def *def, const BITSET_WORD *defs_live)
@@ -51,27 +53,32 @@ mark_src_live_fast(const nir_src *src, BITSET_WORD *defs_live)
    BITSET_SET(defs_live, src->ssa->index);
 }
 
-static inline bool
-mark_src_live(const nir_src *src, BITSET_WORD *defs_live)
-{
-   unsigned idx = src->ssa->index;
-   if (!BITSET_TEST(defs_live, idx)) {
-      BITSET_SET(defs_live, idx);
-      return true;
-   }
-   return false;
-}
-
 struct loop_state {
-   bool header_phis_changed;
-   bool first_iter;
-   bool any_dead;
    nir_block *preheader;
+   nir_block *header;
+   struct util_dynarray *worklist;
+   struct util_dynarray *maybe_dead;
 };
+
+static inline void
+worklist_mark_src(const nir_src *src, BITSET_WORD *defs_live,
+                  struct util_dynarray *worklist)
+{
+   nir_def *def = src->ssa;
+   if (!BITSET_TEST(defs_live, def->index)) {
+      BITSET_SET(defs_live, def->index);
+      nir_instr *parent = nir_def_instr(def);
+      parent->pass_flags = 1;
+      /* load_const and undef have no sources; marking them live suffices. */
+      if (parent->type != nir_instr_type_load_const &&
+          parent->type != nir_instr_type_undef)
+         util_dynarray_append(worklist, parent);
+   }
+}
 
 static ALWAYS_INLINE bool
 is_live_and_mark_sources(BITSET_WORD *defs_live, nir_instr *instr,
-                         struct loop_state *loop, bool *phis_changed)
+                         struct loop_state *header_loop)
 {
    switch (instr->type) {
    case nir_instr_type_alu: {
@@ -122,10 +129,12 @@ is_live_and_mark_sources(BITSET_WORD *defs_live, nir_instr *instr,
       nir_phi_instr *phi = nir_instr_as_phi(instr);
       if (!is_def_live(&phi->def, defs_live))
          return false;
-      if (loop) {
+      if (header_loop) {
          nir_foreach_phi_src(src, phi) {
-            *phis_changed |= mark_src_live(&src->src, defs_live) &&
-                             src->pred != loop->preheader;
+            if (src->pred != header_loop->preheader)
+               worklist_mark_src(&src->src, defs_live, header_loop->worklist);
+            else
+               mark_src_live_fast(&src->src, defs_live);
          }
       } else {
          nir_foreach_phi_src(src, phi)
@@ -163,6 +172,55 @@ is_live_and_mark_sources(BITSET_WORD *defs_live, nir_instr *instr,
 }
 
 static void
+drain_backedge_worklist(BITSET_WORD *defs_live, struct util_dynarray *worklist)
+{
+   while (worklist->size > 0) {
+      nir_instr *instr = util_dynarray_pop(worklist, nir_instr *);
+      switch (instr->type) {
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+         for (unsigned i = 0; i < num_inputs; ++i)
+            worklist_mark_src(&alu->src[i].src, defs_live, worklist);
+         break;
+      }
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         const nir_intrinsic_info *info =
+            &nir_intrinsic_infos[intrin->intrinsic];
+         const unsigned num_srcs = info->num_srcs;
+         for (unsigned i = 0; i < num_srcs; ++i)
+            worklist_mark_src(&intrin->src[i], defs_live, worklist);
+         break;
+      }
+      case nir_instr_type_tex: {
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         for (unsigned i = 0; i < tex->num_srcs; ++i)
+            worklist_mark_src(&tex->src[i].src, defs_live, worklist);
+         break;
+      }
+      case nir_instr_type_deref: {
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type != nir_deref_type_var)
+            worklist_mark_src(&deref->parent, defs_live, worklist);
+         if (deref->deref_type == nir_deref_type_array ||
+             deref->deref_type == nir_deref_type_ptr_as_array)
+            worklist_mark_src(&deref->arr.index, defs_live, worklist);
+         break;
+      }
+      case nir_instr_type_phi: {
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         nir_foreach_phi_src(src, phi)
+            worklist_mark_src(&src->src, defs_live, worklist);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+static void
 remove_instr(nir_instr *instr, struct exec_list *dead_instrs)
 {
 #ifndef NDEBUG
@@ -186,7 +244,7 @@ dce_block_no_loop(nir_block *block, BITSET_WORD *defs_live,
 {
    bool progress = false;
    nir_foreach_instr_reverse_safe(instr, block) {
-      if (!is_live_and_mark_sources(defs_live, instr, NULL, NULL)) {
+      if (!is_live_and_mark_sources(defs_live, instr, NULL)) {
          remove_instr(instr, dead_instrs);
          progress = true;
       }
@@ -201,24 +259,14 @@ dce_block(nir_block *block, BITSET_WORD *defs_live, struct loop_state *loop,
    if (!loop->preheader)
       return dce_block_no_loop(block, defs_live, dead_instrs);
 
-   const bool first_iter = loop->first_iter;
-   bool phis_changed = false;
-   bool any_dead = false;
+   struct loop_state *header_loop = block == loop->header ? loop : NULL;
+   struct util_dynarray *maybe_dead = loop->maybe_dead;
    nir_foreach_instr_reverse_safe(instr, block) {
-      if (!first_iter && instr->pass_flags)
-         continue;
-      bool live = is_live_and_mark_sources(defs_live, instr, loop,
-                                           &phis_changed);
+      bool live = is_live_and_mark_sources(defs_live, instr, header_loop);
       instr->pass_flags = live;
-      any_dead |= !live;
+      if (!live)
+         util_dynarray_append(maybe_dead, instr);
    }
-
-   /* Because blocks are visited in reverse and this stomps header_phis_changed,
-    * we don't have to check whether the current block is a loop header before
-    * setting header_phis_changed.
-    */
-   loop->header_phis_changed = phis_changed;
-   loop->any_dead |= any_dead;
 
    return false;
 }
@@ -344,11 +392,6 @@ dce_cf_list(struct exec_list *cf_list, BITSET_WORD *defs_live,
          nir_loop *loop = nir_cf_node_as_loop(cf_node);
          assert(!nir_loop_has_continue_construct(loop));
 
-         struct loop_state inner_state;
-         inner_state.preheader = nir_cf_node_as_block(nir_cf_node_prev(cf_node));
-         inner_state.header_phis_changed = false;
-         inner_state.first_iter = !parent_loop->preheader || parent_loop->first_iter;
-
          /* Fast path if the loop has no continues: we can remove instructions
           * as we mark the others live.
           */
@@ -357,33 +400,34 @@ dce_cf_list(struct exec_list *cf_list, BITSET_WORD *defs_live,
             break;
          }
 
-         /* Mark instructions as live until there is no more progress. */
-         do {
-            /* dce_cf_list() resets inner_state.header_phis_changed itself, so
-             * it doesn't have to be done here.
-             */
-            inner_state.any_dead = false;
-            dce_cf_list(&loop->body, defs_live, &inner_state, dead_instrs);
-            inner_state.first_iter = false;
-         } while (inner_state.header_phis_changed);
+         struct util_dynarray local_worklist = UTIL_DYNARRAY_INIT;
+         struct util_dynarray local_maybe_dead = UTIL_DYNARRAY_INIT;
+         struct loop_state inner_state = {
+            .preheader = nir_cf_node_as_block(nir_cf_node_prev(cf_node)),
+            .header = nir_loop_first_block(loop),
+            .worklist =
+               parent_loop->preheader ? parent_loop->worklist : &local_worklist,
+            .maybe_dead =
+               parent_loop->preheader ? parent_loop->maybe_dead
+                                      : &local_maybe_dead,
+         };
 
-         /* We don't know how many times mark_cf_list() will repeat, so
-          * remove instructions separately.
-          *
-          * By checking parent_loop->preheader, we ensure that we only do this
-          * walk for the outer-most loops so it only happens once.
-          */
-         if (parent_loop->preheader) {
-            parent_loop->any_dead |= inner_state.any_dead;
-         } else if (inner_state.any_dead) {
-            nir_foreach_block_in_cf_node(block, cf_node) {
-               nir_foreach_instr_safe(instr, block) {
-                  if (!instr->pass_flags) {
-                     remove_instr(instr, dead_instrs);
-                     progress = true;
-                  }
+         /* Walk the loop body once in cache-friendly reverse order; any
+          * newly live loop-header back-edge sources are pushed onto the
+          * worklist and drained once at the outermost loop. */
+         dce_cf_list(&loop->body, defs_live, &inner_state, dead_instrs);
+
+         if (!parent_loop->preheader) {
+            drain_backedge_worklist(defs_live, &local_worklist);
+            util_dynarray_fini(&local_worklist);
+            util_dynarray_foreach(&local_maybe_dead, nir_instr *, ip) {
+               nir_instr *instr = *ip;
+               if (!instr->pass_flags) {
+                  remove_instr(instr, dead_instrs);
+                  progress = true;
                }
             }
+            util_dynarray_fini(&local_maybe_dead);
          }
          break;
       }
@@ -419,10 +463,7 @@ nir_opt_dce_impl(nir_function_impl *impl)
          defs_live = BITSET_RZALLOC(NULL, impl->ssa_alloc);
       }
 
-      struct loop_state loop;
-      loop.preheader = NULL;
-      loop.first_iter = true;
-      loop.any_dead = false;
+      struct loop_state loop = {0};
       progress = dce_cf_list(&impl->body, defs_live, &loop, &dead_instrs);
 
       if (defs_live != stack_live)

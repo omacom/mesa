@@ -1,0 +1,40 @@
+#version 460
+// Loads and stores through storage texel buffers of the UINT formats that G17P
+// reads and writes as memory in a view past 2^28 - 16384 texels
+// (AGX_G17P_BUFFER_TEXTURE_RAW_LONG_*).
+// divergent == 0: one dispatch per format, the view index is uniform.
+// divergent == 1: one dispatch for all formats, thread t uses view t % 10.
+// Even texels are stored back: plainly, or (texel & 2) with bits above every
+// channel width set, so that the store saturates. Odd texels are not stored.
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform uimageBuffer src[10];
+layout(set = 0, binding = 1) writeonly uniform uimageBuffer dst[10];
+layout(set = 0, binding = 2) writeonly uniform uimageBuffer dst2[10];
+layout(std430, set = 0, binding = 3) writeonly buffer Out { uvec4 v[]; } o;
+layout(push_constant) uniform P { uint fmt; uint divergent; } pc;
+
+const uint TEXELS = 64u;
+
+void main()
+{
+   const uint t = gl_GlobalInvocationID.x;
+   uint r, i;
+   uvec4 v;
+   if (pc.divergent == 0u) {
+      r = pc.fmt;
+      i = t;
+      v = imageLoad(src[r], int(i));
+      if ((i & 1u) == 0u)
+         imageStore(dst[r], int(i), (i & 2u) != 0u ? v | 0xffff0000u : v);
+   } else {
+      r = t % 10u;
+      i = t / 10u;
+      v = imageLoad(src[nonuniformEXT(r)], int(i));
+      if ((i & 1u) == 0u)
+         imageStore(dst2[nonuniformEXT(r)], int(i),
+                    (i & 2u) != 0u ? v | 0xffff0000u : v);
+   }
+   o.v[(pc.divergent * 10u + r) * TEXELS + i] = v;
+}

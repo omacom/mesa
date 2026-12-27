@@ -71,6 +71,10 @@ struct hk_descriptor_set_layout {
     * permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_uab_vs_images;
 
+   /* Precomputed at layout creation: true if any graphics-visible image
+    * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_gfx_images;
+
    /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
     * binding without layout or binding flags is visible to compute shaders and
     * needs CPU backing provenance (hk_descriptor_set::storage_backings). */
@@ -79,6 +83,10 @@ struct hk_descriptor_set_layout {
    /* Precomputed at layout creation: true if any binding carries immutable
     * samplers that must be initialized on vkAllocateDescriptorSets(). */
    bool has_immutable_samplers;
+
+   /* Precomputed at layout creation: true if any immutable sampler requires
+    * software MIN/MAX reduction emulation (sampler->minmax_flags != 0). */
+   bool has_minmax_immutable_sampler;
 
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */

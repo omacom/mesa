@@ -282,6 +282,201 @@ test_chain_past_step_cap(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_flattens_subtractive_chain_and_rejects_lhs_uniform_sub(void)
+{
+   /* Subtractive chain v1 = base - s, v2 = v1 - s, ... flattens to
+    * base - (j * s) with independent isubs reading base directly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sub_chain");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_channel(&b, gid, 0);
+      nir_def *stride = uniform_u32(&b, 0);
+
+      nir_def *v1 = nir_isub(&b, base, stride);
+      nir_def *v2 = nir_isub(&b, v1, stride);
+      nir_def *v3 = nir_isub(&b, v2, stride);
+      nir_def *v4 = nir_isub(&b, v3, stride);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, v1, v2), nir_iadd(&b, v3, v4));
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000), .write_mask = 1,
+                       .align_mul = 4);
+      nir_validate_shader(b.shader, "sub_before");
+
+      CHECK(agx_nir_opt_uniform_stride_chains(b.shader, false));
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "sub_after");
+
+      unsigned base_subs = 0, muls = 0, shls = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_imul)
+               muls++;
+            if (alu->op == nir_op_ishl)
+               shls++;
+            if (alu->op == nir_op_isub && alu->src[0].src.ssa == gid)
+               base_subs++;
+         }
+      }
+      CHECK(muls == 1);
+      CHECK(shls == 2);
+      CHECK(base_subs == 4);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: uniform on LHS of isub (`s - v`) is NOT a stride chain. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sub_lhs_uniform");
+      nir_def *base = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *stride = uniform_u32(&b, 0);
+      nir_def *v1 = nir_isub(&b, stride, base);
+      nir_def *v2 = nir_isub(&b, stride, v1);
+      nir_def *v3 = nir_isub(&b, stride, v2);
+      nir_store_global(&b, nir_iadd(&b, v1, nir_iadd(&b, v2, v3)),
+                       nir_imm_int64(&b, 0x1000), .write_mask = 1,
+                       .align_mul = 4);
+      CHECK(!agx_nir_opt_uniform_stride_chains(b.shader, false));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_flattens_64bit_and_16bit_chains(void)
+{
+   /* 64-bit pointer stride chain (10 steps -> 8 + 2 cap). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "chain_64");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_u2u64(&b, nir_channel(&b, gid, 0));
+      nir_def *stride = nir_u2u64(&b, uniform_u32(&b, 0));
+      nir_def *p = base;
+      for (unsigned i = 0; i < 10; ++i)
+         p = nir_iadd(&b, p, stride);
+      nir_store_global(&b, nir_u2u32(&b, p), nir_imm_int64(&b, 0x1000),
+                       .write_mask = 1, .align_mul = 4);
+      nir_validate_shader(b.shader, "chain64_before");
+
+      CHECK(agx_nir_opt_uniform_stride_chains(b.shader, false));
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "chain64_after");
+
+      /* 10 = 8 + 1 + 1 (tail of length 2 stays unflattened): 3 64-bit adds
+       * instead of 10 serial adds. */
+      unsigned adds64 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_iadd &&
+                nir_instr_as_alu(instr)->def.bit_size == 64)
+               adds64++;
+         }
+      }
+      CHECK(adds64 == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* 16-bit index stride chain. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "chain_16");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_u2u16(&b, nir_channel(&b, gid, 0));
+      nir_def *stride = nir_u2u16(&b, uniform_u32(&b, 0));
+      nir_def *v1 = nir_iadd(&b, base, stride);
+      nir_def *v2 = nir_iadd(&b, v1, stride);
+      nir_def *v3 = nir_iadd(&b, v2, stride);
+      nir_def *sum = nir_iadd(&b, v1, nir_iadd(&b, v2, v3));
+      nir_store_global(&b, nir_u2u32(&b, sum), nir_imm_int64(&b, 0x1000),
+                       .write_mask = 1, .align_mul = 4);
+      nir_validate_shader(b.shader, "chain16_before");
+
+      CHECK(agx_nir_opt_uniform_stride_chains(b.shader, false));
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "chain16_after");
+
+      unsigned base_adds = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_iadd && alu->def.bit_size == 16 &&
+                (alu->src[0].src.ssa == base || alu->src[1].src.ssa == base))
+               base_adds++;
+         }
+      }
+      CHECK(base_adds == 3);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_flattens_scaled_seed_and_preserves_2s_stride(void)
+{
+   /* Chain seeded from `base + (stride << 1)` followed by `+ stride`, `+ stride`
+    * flattens v3 -> base + 3*stride and v4 -> base + 4*stride. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "scaled_seed");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_channel(&b, gid, 0);
+      nir_def *stride = uniform_u32(&b, 0);
+
+      nir_def *v2 = nir_iadd(&b, base, nir_ishl_imm(&b, stride, 1));
+      nir_def *v3 = nir_iadd(&b, v2, stride);
+      nir_def *v4 = nir_iadd(&b, v3, stride);
+      nir_def *sum = nir_iadd(&b, v2, nir_iadd(&b, v3, v4));
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000), .write_mask = 1,
+                       .align_mul = 4);
+      nir_validate_shader(b.shader, "seed_before");
+
+      CHECK(agx_nir_opt_uniform_stride_chains(b.shader, false));
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "seed_after");
+
+      unsigned base_adds = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_iadd &&
+                (alu->src[0].src.ssa == gid || alu->src[1].src.ssa == gid))
+               base_adds++;
+         }
+      }
+      CHECK(base_adds == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: mismatched sign (`base - (stride << 1)` then `+ stride`, `+ stride`)
+    * must not be mis-seeded as an additive chain. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "mismatched_seed");
+      nir_def *base = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *stride = uniform_u32(&b, 0);
+
+      nir_def *v2 = nir_isub(&b, base, nir_ishl_imm(&b, stride, 1));
+      nir_def *v3 = nir_iadd(&b, v2, stride);
+      nir_def *v4 = nir_iadd(&b, v3, stride);
+      nir_store_global(&b, nir_iadd(&b, v2, nir_iadd(&b, v3, v4)),
+                       nir_imm_int64(&b, 0x1000), .write_mask = 1,
+                       .align_mul = 4);
+      CHECK(!agx_nir_opt_uniform_stride_chains(b.shader, false));
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -290,6 +485,9 @@ main(void)
    test_skips_short_const_and_divergent_chains();
    test_skips_non_hoistable_uniform_strides();
    test_chain_past_step_cap();
+   test_flattens_subtractive_chain_and_rejects_lhs_uniform_sub();
+   test_flattens_64bit_and_16bit_chains();
+   test_flattens_scaled_seed_and_preserves_2s_stride();
    glsl_type_singleton_decref();
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -22,6 +22,27 @@ agx_vdm_mesh_threadgroup_pack(const uint32_t size[3], uint32_t *word)
 }
 
 bool
+agx_vdm_mesh_ti_template(uint32_t ti_spill_bytes, uint32_t *raw_template)
+{
+   if (!raw_template)
+      return false;
+   if (!ti_spill_bytes) {
+      *raw_template = 0;
+      return true;
+   }
+
+   const uint64_t aligned = ((uint64_t)ti_spill_bytes + 15u) & ~UINT64_C(15);
+   const uint64_t dwords = aligned / 4u;
+   if (dwords > UINT32_C(0x3ffff)) {
+      *raw_template = 0;
+      return false;
+   }
+
+   *raw_template = (uint32_t)(dwords << 3);
+   return true;
+}
+
+bool
 agx_vdm_m5_mesh_set_output_limits(struct agx_vdm_mesh_state_info *info,
                                   uint32_t max_vertices,
                                   uint32_t max_primitives,
