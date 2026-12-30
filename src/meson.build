@@ -118,7 +118,10 @@ if with_gfxstream_vk
   endif
   subdir('gfxstream')
 endif
-if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
+if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi') or host_machine.system() == 'darwin'
+  # On darwin the asahi subtree resolves through dep_iokit ("just enough for
+  # libwrap.dylib"): genxml, layout and lib — which also lets the libasahi_tests
+  # gtest build without the compiler/clc chain the asahi tool pulls in.
   subdir('asahi')
 endif
 if with_kosmickrisp_vk

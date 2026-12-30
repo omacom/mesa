@@ -22,8 +22,10 @@ if with_gallium_asahi or with_asahi_vk
    subdir('layout')
    subdir('lib')
 elif dep_iokit.found()
-   # Just build enough for libwrap.dylib
+   # Just build enough for libwrap.dylib; layout too, so the libasahi_tests
+   # gtest has both static libs it links on this path as well.
    subdir('genxml')
+   subdir('layout')
    subdir('lib')
 endif
 

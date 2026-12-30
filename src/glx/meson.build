@@ -154,7 +154,11 @@ if not with_glvnd
   )
 endif
 
-if with_symbols_check
+# libgl-symbols.txt models the X11-GLX export surface. On the AppleGL path
+# (glx=dri on darwin) glXImportContextEXT, glXQueryGLXPbufferSGIX and the
+# MesaGLInterop* entrypoints are compiled out under GLX_USE_APPLEGL, and
+# darwin's linker does not hide the _glapi_* helpers a version script would.
+if with_symbols_check and with_dri_platform != 'apple'
   libgl_symbols_file = with_glvnd ? 'glvnd-symbols.txt' : 'libgl-symbols.txt'
 
   test(

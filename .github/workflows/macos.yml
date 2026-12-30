@@ -9,13 +9,20 @@ jobs:
     strategy:
       matrix:
         glx_option: ['dri', 'xlib']
-    runs-on: macos-11
+    runs-on: macos-15
+    timeout-minutes: 60
     env:
       GALLIUM_DUMP_CPU: true
-      MESON_EXEC: /Users/runner/Library/Python/3.11/bin/meson
+      MESON_EXEC: /Users/runner/Library/Python/3.12/bin/meson
+      # Homebrew no longer builds bottles for x86_64 macOS, so llvm on
+      # macos-15-intel compiled from source past the 60m timeout. macos-15
+      # (arm64) pours everything. Keep the anti-stall pins anyway.
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
     - name: Checkout
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
     - name: Install Dependencies
       run: |
         cat > Brewfile <<EOL
@@ -26,23 +33,30 @@ jobs:
         brew "libxcb"
         brew "libxdamage"
         brew "libxext"
+        brew "libxrandr"
+        brew "llvm"
         brew "molten-vk"
         brew "ninja"
         brew "pkg-config"
-        brew "python@3.10"
+        brew "python@3.12"
         EOL
 
-        brew update
-        brew bundle --verbose
+        brew bundle --verbose --no-upgrade
     - name: Install Mako and meson
-      run: pip3 install --user mako meson
+      run: |
+        python3.12 -m venv meson-env
+        ./meson-env/bin/pip install mako meson packaging pyyaml
+        echo "$PWD/meson-env/bin" >> "$GITHUB_PATH"
+        echo "MESON_EXEC=$PWD/meson-env/bin/meson" >> "$GITHUB_ENV"
+        # keg-only: /usr/bin/bison is 2.3 and glcpp-parse.y needs a modern one
+        echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
     - name: Configure
       run: |
         cat > native_config <<EOL
         [binaries]
-        llvm-config = '/usr/local/opt/llvm/bin/llvm-config'
+        llvm-config = '$(brew --prefix llvm)/bin/llvm-config'
         EOL
-        $MESON_EXEC . build --native-file=native_config -Dmoltenvk-dir=$(brew --prefix molten-vk) -Dbuild-tests=true -Dgallium-drivers=swrast,zink -Dglx=${{ matrix.glx_option }}
+        $MESON_EXEC . build --native-file=native_config -Dmoltenvk-dir=$(brew --prefix molten-vk) -Dbuild-tests=true -Dgallium-drivers=llvmpipe,zink -Dglx=${{ matrix.glx_option }}
     - name: Build
       run: $MESON_EXEC compile -C build
     - name: Test
@@ -51,7 +65,7 @@ jobs:
       run: $MESON_EXEC install -C build --destdir $PWD/install
     - name: 'Upload Artifact'
       if: always()
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: macos-${{ matrix.glx_option }}-result
         path: |
