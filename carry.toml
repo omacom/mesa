@@ -22,3 +22,42 @@ commit = "1158188b3a82d6ab88cc4fea7c97dc42b60b9556"
 commits = ["bf3abfc17e2896de346d8ecc16312ac37ee0fc6b", "63227ec1f4961e7328558306e12fbe90dd67bb07", "f3c8b27c4a31c622ef80928e39f59c350cf8cb76", "1158188b3a82d6ab88cc4fea7c97dc42b60b9556"]
 why = "defer strong CDM flushes across coherent global-store transfers (excluding generic non-transfer MEMORY_READ consumers) and batch consecutive same-block-size AGX3/M5 native tiled uploads (including small mip tiles < 64 elements) into one compute dispatch; merged upstream (c0d0b8b6807b), carried until rtb-1 intake includes it"
 note = "clean 4-commit rebase of merged upstream aurora-silicon/mesa#2905 (f29fa37019c..0251f213196) onto rtb-1 bf3dbbe67b2d (tag carry-input/2905-1158188b3a82; drops hk_g17p_block_upload_supported drain hunk absent in bf3dbbe67b2d); cherry-picks cleanly with zero conflicts"
+
+[[carry]]
+pr = "aurora-silicon/mesa#3004"
+commit = "d0212ddeb48575186e3cd37b2942f6cb5d8c52a1"
+why = "wire drm/aurora GEM_MADVISE (graceful -ENOTTY fallback on older kernels) and clamp VK_EXT_memory_budget to cgroup v2 memory limits; prerequisite for the UMA swap/zram headroom series"
+note = "clean rebase of merged upstream aurora-silicon/mesa#3004 (481eac2611c3) onto carry/aurora-7.3.0-16 (tag carry-input/3004-d0212ddeb485; drops adjacent unrelated SCRATCH_HELPERS and alias-bind test hunks); retired automatically once intake includes 31cd8f72b079"
+
+[[carry]]
+pr = "aurora-silicon/mesa#3214"
+commit = "2fa3953f5c58a7a56ac03283a6b48c8a6dacc770"
+why = "separate swapless UMA heap size reporting from allocation limits and charge reserve deficits against idle BOs before live usage; prerequisite for swap-aware UMA budgeting"
+note = "clean rebase of merged upstream aurora-silicon/mesa#3214 (9f6fdd6fbb93) onto carry/aurora-7.3.0-16 + #3004 (tag carry-input/3214-2fa3953f5c58; preserves #1631 cached_weights_type and hk_cached_binds_supported); retired automatically once intake includes 31cd8f72b079"
+
+[[carry]]
+pr = "aurora-silicon/mesa#3339"
+commit = "c47785e542e331fdff342981802f73753cdfea0c"
+why = "account for swap/zram headroom in Borealis vkAllocateMemory() admission and VK_EXT_memory_budget instead of rejecting >= 1 MiB allocations whenever physical MemAvailable dips below 1 GiB"
+note = "clean rebase of merged upstream aurora-silicon/mesa#3339 (2961acd6fd67) onto #3004 + #3214 (tag carry-input/3339-c47785e542e3; includes missing hk_memory_budget.h include in test-hk-uma-heap-sizing.c); retired automatically once intake includes 31cd8f72b079"
+
+[[carry]]
+pr = "aurora-silicon/mesa#4604"
+commit = "3da7367f41655e55883d8d965fbb7ff4293e650c"
+commits = ["c824856b0781d306d77c41aaebf73ea294960d4f", "3da7367f41655e55883d8d965fbb7ff4293e650c"]
+why = "cache cgroup v2 mount lookups and tier VK_EXT_memory_budget sample TTLs to avoid per-frame /proc/self/mountinfo overhead under Vulkan clients, and report DEDICATED_ONLY_BIT for non-sparse non-disjoint DMA-BUF images"
+note = "clean 2-commit rebase of merged upstream aurora-silicon/mesa#4604 (76cb6cf634c0, 3fcf771be7e5) onto #3339 (tag carry-input/4604-3da7367f4165; initializes pdev.vk.base.type in test-hk-memory-types.c for debug builds)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#4605"
+commit = "731e0ad407a4ea99ed3f766b9de6e1c5b2fae3e1"
+commits = ["69ca682274959983754a87cfedb0173072dcad07", "731e0ad407a4ea99ed3f766b9de6e1c5b2fae3e1"]
+why = "lower swap-backed physical RAM floor from 128 MiB to 16 MiB and raise zram swap credit to 2/3 so 8 GiB Macs under active kswapd/zram reclaim do not hit premature VK_ERROR_OUT_OF_DEVICE_MEMORY"
+note = "clean 2-commit rebase of merged upstream aurora-silicon/mesa#4605 (a1b54f01216a, bc625ea5fb21) onto #4604 (tag carry-input/4605-731e0ad407a4)"
+
+[[carry]]
+pr = "aurora-silicon/mesa#5104"
+commit = "c9245f82b00dda32e83fb5abaad4f5f544d6046e"
+commits = ["10eb02512c2f06562e293b2d4467161b1a7eb042", "c9245f82b00dda32e83fb5abaad4f5f544d6046e"]
+why = "support dynamic swap daemons (aurora-pagerd), replace the 16 MiB budget cliff with a smooth concave taper down to reserve/256, and factor MemFree into the taper when pinned shmem depresses MemAvailable"
+note = "clean 2-commit rebase of merged upstream aurora-silicon/mesa#5104 (2987b9c91754, 872bc7b33683) onto #4605 (tag carry-input/5104-c9245f82b00d)"
